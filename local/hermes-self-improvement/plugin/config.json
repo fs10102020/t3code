@@ -1,0 +1,10 @@
+{
+  "memory_char_limit": 2200,
+  "user_char_limit": 1375,
+  "memory_nudge_interval": 10,
+  "skill_nudge_interval": 15,
+  "stale_after_days": 14,
+  "archive_after_days": 30,
+  "auto_review_enabled": true,
+  "backup_keep": 4
+}

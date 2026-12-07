@@ -1,0 +1,12 @@
+{
+  "name": "hermes-self-improvement",
+  "displayName": "Hermes Self-Improvement",
+  "version": "1.0.0",
+  "description": "Hermes-inspired self-improvement loop for Antigravity: frozen session-start bounded memory (MEMORY.md/USER.md), cadenced review hooks, skill linter, usage telemetry, recoverable archival, audit ledger, and rollback.",
+  "author": "frontstreet",
+  "suggestedPrompts": [
+    "Review this session and persist any durable lessons into skills or bounded memory",
+    "Run skill_curator lint and sync-check across my Antigravity and Hermes skills",
+    "Show my bounded MEMORY.md and USER.md usage and entries"
+  ]
+}

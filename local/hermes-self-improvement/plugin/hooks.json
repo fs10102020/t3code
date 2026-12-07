@@ -1,0 +1,18 @@
+{
+  "hermes-self-improvement": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/hook_session_start.py",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/hook_stop_review.py",
+        "timeout": 10
+      }
+    ]
+  }
+}

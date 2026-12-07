@@ -1,0 +1,26 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 $HOME/.gemini/config/plugins/hermes-self-improvement/scripts/hook_claude_codex_session_start.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 $HOME/.gemini/config/plugins/hermes-self-improvement/scripts/hook_claude_codex_stop_review.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

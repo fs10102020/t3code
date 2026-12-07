@@ -1,0 +1,6 @@
+# Never commit personal bounded memory, runtime telemetry state, backups, or bytecode.
+plugin/memory/
+plugin/state/
+**/__pycache__/
+*.pyc
+*.bak
