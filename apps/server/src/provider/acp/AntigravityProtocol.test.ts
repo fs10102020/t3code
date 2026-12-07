@@ -10,6 +10,7 @@ import {
   antigravitySubagentOutput,
   antigravityToolOutlivesPrompt,
   classifyAntigravitySubagentToolCall,
+  createAntigravityPromptSteerBoundary,
   isAntigravityUserInputRequest,
   makeAntigravityUserInputResponse,
   normalizeAntigravitySessionUpdate,
@@ -878,5 +879,131 @@ describe("Antigravity served reads", () => {
       }).toolCall,
     );
     expect(foreignCall.data.rawInput).toEqual({ message: "Hello", toolSummary: "Send greeting" });
+  });
+});
+
+describe("Antigravity prompt steer boundary", () => {
+  const usageNotification: EffectAcpSchema.SessionNotification = {
+    sessionId: "session-1",
+    update: { sessionUpdate: "usage_update", used: 100, size: 1000 },
+  };
+  const thoughtNotification: EffectAcpSchema.SessionNotification = {
+    sessionId: "session-1",
+    update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Thinking." } },
+  };
+  const toolUpdateNotification: EffectAcpSchema.SessionNotification = {
+    sessionId: "session-1",
+    update: { sessionUpdate: "tool_call_update", toolCallId: "call_1", status: "completed" },
+  };
+
+  it("defers normally before first usage_update, then arms defer_after_step between steps", () => {
+    const boundary = createAntigravityPromptSteerBoundary();
+
+    // Before any usage_update, steer defers without pre-arming a completed step.
+    expect(
+      boundary.onSteerQueued({
+        previousPromptSettled: false,
+        hasPendingSteers: false,
+        hasAssistantReply: false,
+      }),
+    ).toBe("defer");
+
+    // Step 1 starts and completes with usage_update (no assistant reply).
+    expect(
+      boundary.onSessionUpdate({
+        notification: thoughtNotification,
+        ingestsOutput: true,
+        hasPendingSteers: false,
+        hasCompletedPreSteerReply: false,
+        isKnownToolCall: false,
+      }),
+    ).toBe("none");
+    expect(
+      boundary.onSessionUpdate({
+        notification: usageNotification,
+        ingestsOutput: false,
+        hasPendingSteers: false,
+        hasCompletedPreSteerReply: false,
+        isKnownToolCall: false,
+      }),
+    ).toBe("none");
+
+    // Known tool_call_update while tool executes keeps betweenSteps intact.
+    expect(
+      boundary.onSessionUpdate({
+        notification: toolUpdateNotification,
+        ingestsOutput: true,
+        hasPendingSteers: false,
+        hasCompletedPreSteerReply: false,
+        isKnownToolCall: true,
+      }),
+    ).toBe("none");
+
+    // Steer arriving between steps on an unsettled prompt pre-arms defer_after_step.
+    expect(
+      boundary.onSteerQueued({
+        previousPromptSettled: false,
+        hasPendingSteers: false,
+        hasAssistantReply: false,
+      }),
+    ).toBe("defer_after_step");
+
+    // A second steer while already pending defers normally and joins the armed batch.
+    expect(
+      boundary.onSteerQueued({
+        previousPromptSettled: false,
+        hasPendingSteers: true,
+        hasAssistantReply: false,
+      }),
+    ).toBe("defer");
+
+    // Next model step releases the deferred steers immediately.
+    expect(
+      boundary.onSessionUpdate({
+        notification: thoughtNotification,
+        ingestsOutput: true,
+        hasPendingSteers: true,
+        hasCompletedPreSteerReply: true,
+        isKnownToolCall: false,
+      }),
+    ).toBe("release_deferred");
+  });
+
+  it("does not defer when previousPromptSettled is true and resets betweenSteps on finalize_prior_reply", () => {
+    const boundary = createAntigravityPromptSteerBoundary();
+
+    // Step completes with usage_update.
+    boundary.onSessionUpdate({
+      notification: usageNotification,
+      ingestsOutput: false,
+      hasPendingSteers: false,
+      hasCompletedPreSteerReply: false,
+      isKnownToolCall: false,
+    });
+
+    // If the prior prompt already settled with no assistant reply, steer starts immediately.
+    expect(
+      boundary.onSteerQueued({
+        previousPromptSettled: true,
+        hasPendingSteers: false,
+        hasAssistantReply: false,
+      }),
+    ).toBe("none");
+
+    // Finalizing a prior assistant reply clears betweenSteps so a back-to-back steer defers.
+    expect(
+      boundary.onSteerQueued({
+        previousPromptSettled: false,
+        hasPendingSteers: false,
+        hasAssistantReply: true,
+      }),
+    ).toBe("finalize_prior_reply");
+    expect(
+      boundary.onSteerQueued({
+        previousPromptSettled: false,
+        hasPendingSteers: false,
+        hasAssistantReply: false,
+      }),
+    ).toBe("defer");
   });
 });

@@ -1143,19 +1143,22 @@ export function antigravitySubagentOutput(toolCall: AcpToolCallState): string | 
 }
 
 /**
- * Antigravity ends each model reply with `usage_update`. When a prompt-steer arrives while a
- * reply is in flight, `agy acp` can finish that reply first and then handle the steer in a
- * follow-up reply within the same turn.
+ * Antigravity ends each model step (both tool-calling steps and final text replies) with
+ * `usage_update`. When a prompt-steer arrives while a step is in flight or while a tool call
+ * runs between steps, `agy acp` finishes that step/tool first and reads the steer at the start
+ * of the next model step within the same turn.
  */
 export function createAntigravityPromptSteerBoundary(): AcpPromptSteerBoundary {
   let replyOpen = false;
+  let betweenSteps = false;
   return {
     onSteerQueued: ({ previousPromptSettled, hasPendingSteers, hasAssistantReply }) => {
       if (!replyOpen && !hasPendingSteers && hasAssistantReply) {
+        betweenSteps = false;
         return "finalize_prior_reply";
       }
       if (replyOpen || hasPendingSteers || !previousPromptSettled) {
-        return "defer";
+        return !replyOpen && betweenSteps && !hasPendingSteers ? "defer_after_step" : "defer";
       }
       return "none";
     },
@@ -1169,6 +1172,7 @@ export function createAntigravityPromptSteerBoundary(): AcpPromptSteerBoundary {
       const update = notification.update;
       if (update.sessionUpdate === "usage_update") {
         replyOpen = false;
+        betweenSteps = true;
         return hasPendingSteers ? "mark_reply_complete" : "none";
       }
       if (
@@ -1179,19 +1183,23 @@ export function createAntigravityPromptSteerBoundary(): AcpPromptSteerBoundary {
         return "none";
       }
       replyOpen = true;
+      betweenSteps = false;
       return hasCompletedPreSteerReply && hasPendingSteers ? "release_deferred" : "none";
     },
     onPermissionRequest: ({ hasPendingSteers, hasCompletedPreSteerReply, isKnownToolCall }) => {
       if (isKnownToolCall) return "none";
       replyOpen = true;
+      betweenSteps = false;
       return hasCompletedPreSteerReply && hasPendingSteers ? "release_deferred" : "none";
     },
     onUserInputRequest: ({ hasPendingSteers, hasCompletedPreSteerReply }) => {
       replyOpen = true;
+      betweenSteps = false;
       return hasCompletedPreSteerReply && hasPendingSteers ? "release_deferred" : "none";
     },
     onReplyResumed: () => {
       replyOpen = true;
+      betweenSteps = false;
     },
   };
 }

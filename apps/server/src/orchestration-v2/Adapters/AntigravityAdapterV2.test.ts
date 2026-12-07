@@ -3091,6 +3091,284 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
           assert.deepEqual(steerEvents(run), [[steerId, "pending", false]]);
         }).pipe(Effect.provide(layerSession)),
     );
+
+    it.effect.each([
+      {
+        label: "releases a mid-tool-call steer before usage_update on the next model step",
+        steerAfterUsage: false,
+      },
+      {
+        label:
+          "releases a between-steps steer (after usage_update while tool executes) on the next model step",
+        steerAfterUsage: true,
+      },
+    ])("$label", ({ steerAfterUsage }) =>
+      Effect.gen(function* () {
+        const opened = yield* openSessionWithRunningCommand(
+          {},
+          undefined,
+          { agentVersion: "1.5.11", holdsFirstPrompt: true },
+          { initialToolCalls: [], skipInitialReply: true, skipInitialUsage: true },
+        );
+        const { session, providerThread, usage, send, startTurn, until } = opened;
+        const threadId = ThreadId.make("thread-antigravity-wake");
+        const runId = RunId.make("run-antigravity-wake-1");
+        const steerId = MessageId.make(
+          steerAfterUsage
+            ? "message-antigravity-between-steps-steer"
+            : "message-antigravity-mid-tool-steer",
+        );
+        const firstTool = { toolCallId: "call_check_1", kind: "execute", title: "git status" };
+        const secondTool = { toolCallId: "call_check_2", kind: "execute", title: "vp test run" };
+
+        yield* startTurn(1, false);
+        yield* send({
+          sessionUpdate: "agent_thought_chunk",
+          content: { type: "text", text: "Checking repository state first." },
+        });
+        yield* send({ sessionUpdate: "tool_call", ...firstTool, status: "in_progress" });
+        const beforeSteer = yield* until(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.nativeItemRef?.nativeId === firstTool.toolCallId,
+        );
+        const providerTurnId = beforeSteer.flatMap((event) =>
+          event.type === "provider_turn.updated" ? [event.providerTurn.id] : [],
+        )[0]!;
+
+        if (steerAfterUsage) {
+          yield* send(usage);
+        }
+
+        yield* session.steerTurn({
+          threadId,
+          runId,
+          providerThread,
+          providerTurnId,
+          message: makeSteerMessage(steerId, "Skip git status and run tests directly"),
+        });
+
+        if (!steerAfterUsage) {
+          yield* send(usage);
+        }
+
+        // Known tool_call_update for the in-flight tool must NOT release the steer yet;
+        // once the next model step begins (reasoning + second tool, still zero assistant text),
+        // the steer must release immediately rather than waiting until turn end.
+        yield* send({
+          sessionUpdate: "tool_call_update",
+          ...firstTool,
+          status: "completed",
+          rawOutput: { output: "clean", exit_code: 0 },
+        });
+        yield* send({
+          sessionUpdate: "agent_thought_chunk",
+          content: { type: "text", text: "Adjusting to run tests per the steer." },
+        });
+        yield* send({ sessionUpdate: "tool_call", ...secondTool, status: "in_progress" });
+        const throughSecondTool = yield* until(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.nativeItemRef?.nativeId === secondTool.toolCallId,
+        );
+
+        // Verified BEFORE any assistant text or turn end: steer already flipped to completed!
+        assert.deepEqual(steerEvents(throughSecondTool), [
+          [steerId, "pending", false],
+          [steerId, "completed", true],
+        ]);
+
+        yield* send(usage);
+        yield* send({
+          sessionUpdate: "tool_call_update",
+          ...secondTool,
+          status: "completed",
+          rawOutput: { output: "pass", exit_code: 0 },
+        });
+        const finalAnswer = "Tests pass on the steered path.";
+        yield* send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: finalAnswer },
+        });
+        yield* send(usage);
+        // Simulate a post-reply Stop-hook continuation step: the already-released steer must
+        // neither emit duplicate updates nor move past the final answer.
+        yield* send({
+          sessionUpdate: "agent_thought_chunk",
+          content: { type: "text", text: "Nothing durable to save." },
+        });
+        yield* send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Done." },
+        });
+        yield* send(usage);
+        yield* opened.releaseSteer;
+        const remainder = yield* until((event) => event.type === "turn.terminal");
+        assert.deepEqual(steerEvents(remainder), []);
+
+        // Replay through ProviderEventIngestor + ProjectionStore to verify persisted ordering.
+        const now = yield* DateTime.now;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const providerSessionId = ProviderSessionId.make("provider-session-antigravity-wake");
+        const instanceId = ProviderInstanceId.make("antigravity-wake-test");
+        yield* eventSink.write({
+          events: [
+            {
+              id: yield* idAllocator.allocate.event({ threadId }),
+              type: "thread.created",
+              threadId,
+              occurredAt: now,
+              payload: {
+                createdBy: "user",
+                creationSource: "web",
+                id: threadId,
+                projectId: ProjectId.make("project-antigravity-wake"),
+                title: "Antigravity mid-tool steer",
+                providerInstanceId: instanceId,
+                modelSelection: { instanceId, model: "gemini-test-low" },
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                branch: null,
+                worktreePath: null,
+                branchPullRequest: null,
+                activeOrderKey: null,
+                activeProviderThreadId: providerThread.id,
+                lineage: {
+                  parentThreadId: null,
+                  relationshipToParent: null,
+                  rootThreadId: threadId,
+                },
+                forkedFrom: null,
+                createdAt: now,
+                updatedAt: now,
+                archivedAt: null,
+                settledOverride: null,
+                settledAt: null,
+                lastVisitedAt: null,
+                deletedAt: null,
+              },
+            },
+          ],
+        });
+        const ingest = (event: ProviderAdapter.ProviderAdapterV2Event) =>
+          ingestor.ingestNormalized({
+            providerSessionId,
+            providerInstanceId: instanceId,
+            threadId,
+            event,
+          });
+        for (const event of beforeSteer) yield* ingest(event);
+        const steerItem: OrchestrationV2TurnItem = {
+          id: idAllocator.derive.userTurnItem({ messageId: steerId }),
+          threadId,
+          runId,
+          nodeId: null,
+          providerThreadId: providerThread.id,
+          providerTurnId,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 0,
+          status: "completed",
+          title: null,
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          type: "user_message",
+          createdBy: "user",
+          creationSource: "web",
+          messageId: steerId,
+          inputIntent: "steer",
+          text: "Skip git status and run tests directly",
+          attachments: [],
+        };
+        yield* ingest({
+          type: "turn_item.updated",
+          driver: ProviderDriverKind.make("antigravity"),
+          turnItem: steerItem,
+        });
+        for (const event of [...throughSecondTool, ...remainder]) yield* ingest(event);
+
+        const snapshot = yield* projectionStore.getThreadSnapshot(threadId);
+        const items = [...snapshot.projection.turnItems].sort(
+          (left, right) => left.ordinal - right.ordinal,
+        );
+        const firstToolItem = items.find(
+          (item) => item.nativeItemRef?.nativeId === firstTool.toolCallId,
+        );
+        const persistedSteer = items.find(
+          (item) => item.type === "user_message" && item.messageId === steerId,
+        );
+        const secondToolItem = items.find(
+          (item) => item.nativeItemRef?.nativeId === secondTool.toolCallId,
+        );
+        const finalReplyItem = items.find(
+          (item) => item.type === "assistant_message" && item.text === finalAnswer,
+        );
+        assert.isDefined(firstToolItem);
+        assert.isDefined(persistedSteer);
+        assert.isDefined(secondToolItem);
+        assert.isDefined(finalReplyItem);
+        assert.equal(persistedSteer?.status, "completed");
+        assert.isBelow(firstToolItem!.ordinal, persistedSteer!.ordinal);
+        assert.isBelow(persistedSteer!.ordinal, secondToolItem!.ordinal);
+        assert.isBelow(secondToolItem!.ordinal, finalReplyItem!.ordinal);
+      }).pipe(Effect.provide(layerIngest)),
+    );
+
+    it.effect(
+      "leaves a between-steps steer pending on Stop before the next model step begins",
+      () =>
+        Effect.gen(function* () {
+          const opened = yield* openSessionWithRunningCommand(
+            {},
+            undefined,
+            { agentVersion: "1.5.11", holdsFirstPrompt: true },
+            { initialToolCalls: [], skipInitialReply: true, skipInitialUsage: true },
+          );
+          const { session, providerThread, usage, send, startTurn, until } = opened;
+          const steerId = MessageId.make("message-antigravity-between-steps-stop-steer");
+          const tool = { toolCallId: "call_long_cmd", kind: "execute", title: "sleep 30" };
+
+          yield* startTurn(1, false);
+          yield* send({
+            sessionUpdate: "agent_thought_chunk",
+            content: { type: "text", text: "Running long command." },
+          });
+          yield* send({ sessionUpdate: "tool_call", ...tool, status: "in_progress" });
+          const started = yield* until(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.nativeItemRef?.nativeId === tool.toolCallId,
+          );
+          const providerTurnId = started.flatMap((event) =>
+            event.type === "provider_turn.updated" ? [event.providerTurn.id] : [],
+          )[0]!;
+
+          // Step 1 closes with usage_update while the tool is still executing.
+          yield* send(usage);
+          yield* session.steerTurn({
+            threadId: ThreadId.make("thread-antigravity-wake"),
+            runId: RunId.make("run-antigravity-wake-1"),
+            providerThread,
+            providerTurnId,
+            message: makeSteerMessage(steerId, "Stop before next step"),
+          });
+          const stop = yield* session
+            .interruptTurn({
+              providerThread,
+              providerTurnId,
+              requestRuntimeRestart: true,
+            })
+            .pipe(Effect.forkScoped({ startImmediately: true }));
+          yield* opened.releaseSteer;
+          yield* Fiber.join(stop);
+          const run = yield* until((event) => event.type === "turn.terminal");
+          assert.deepEqual(steerEvents(run), [[steerId, "pending", false]]);
+        }).pipe(Effect.provide(layerSession)),
+    );
   });
 
   // Files as agy 1.5.12 wrote them: the launch sits in the child's inbox, and the child's report
