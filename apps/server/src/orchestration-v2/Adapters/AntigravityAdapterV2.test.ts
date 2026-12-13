@@ -26,7 +26,6 @@ import {
   acpTransportError,
   defaultAcpInitializeResult,
   makeFakeAcpRuntime,
-  type FakeAcpRuntimeAttachment,
   type FakeAcpRuntimeController,
   type FakeAcpRuntimeOptions,
 } from "@t3tools/provider-acp/testing";
@@ -74,6 +73,7 @@ import * as ProviderEventIngestor from "../ProviderEventIngestor.ts";
 import * as ThreadCommandExecutor from "../ThreadCommandExecutor.ts";
 import {
   type AntigravityAdapterV2Options,
+  type AntigravityAdapterV2RuntimeInput,
   makeAntigravityAcpAdapterFlavor,
   makeAntigravityAdapterV2,
 } from "./AntigravityAdapterV2.ts";
@@ -376,7 +376,7 @@ interface OpenAgyOptions {
   readonly ensureThread?: boolean;
   readonly runtime?:
     | FakeAcpRuntimeOptions
-    | ((index: number, input: FakeAcpRuntimeAttachment) => FakeAcpRuntimeOptions);
+    | ((index: number, input: AntigravityAdapterV2RuntimeInput) => FakeAcpRuntimeOptions);
 }
 
 const openAgyHarness = Effect.fn("openAgyHarness")(function* (options: OpenAgyOptions = {}) {
@@ -2763,6 +2763,42 @@ describe("AntigravityAdapterV2 session system prompt", () => {
         assert.include(sent, "through the Antigravity harness, as gemini-test-low");
         assert.include(sent, "<pull_request_linking>");
         assert.isUndefined(agy.controller().attachedInput().sessionMeta?.(agyInit("1.5.1")));
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect.each([
+    { withT3Mcp: true, expectedEagerMcpServers: ["t3-code"] },
+    { withT3Mcp: false, expectedEagerMcpServers: undefined },
+  ] as const)(
+    "wires eagerMcpServers=$expectedEagerMcpServers into makeRuntime when t3-code MCP session is $withT3Mcp",
+    ({ withT3Mcp, expectedEagerMcpServers }) =>
+      Effect.gen(function* () {
+        const instanceId = ProviderInstanceId.make(`antigravity-eager-mcp-${String(withT3Mcp)}`);
+        const threadId = ThreadId.make(`thread-antigravity-eager-mcp-${String(withT3Mcp)}`);
+        if (withT3Mcp) {
+          const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+          yield* mcpSessions.set({
+            environmentId: EnvironmentId.make("env-antigravity-eager-mcp"),
+            threadId,
+            providerSessionId: ProviderSessionId.make("provider-session-antigravity-eager-mcp"),
+            providerInstanceId: instanceId,
+            endpoint: "http://127.0.0.1:3773/mcp",
+            authorizationHeader: "Bearer antigravity-eager-mcp-token",
+            browserToolsAvailable: false,
+          });
+        }
+        const observedEager: Array<ReadonlyArray<string> | undefined> = [];
+        const agy = yield* openAgyHarness({
+          instanceId,
+          threadId,
+          agentVersion: "1.5.26",
+          runtime: (_index, runtimeInput) => {
+            observedEager.push(runtimeInput.eagerMcpServers);
+            return {};
+          },
+        });
+        yield* agy.thread.turn("delegate");
+        assert.deepEqual(observedEager, [expectedEagerMcpServers]);
       }).pipe(Effect.provide(layerSession)),
   );
 });

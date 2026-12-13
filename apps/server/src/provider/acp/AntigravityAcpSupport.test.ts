@@ -18,6 +18,7 @@ import {
   antigravityServesT3Code,
   antigravitySessionMeta,
   antigravitySessionMode,
+  antigravitySupportsEagerMcpServers,
   buildAntigravityPrompt,
   makeAntigravityAcpRuntime,
   readAntigravityProfileMcpNames,
@@ -70,7 +71,7 @@ describe("antigravityServesT3Code", () => {
   });
 });
 
-describe("Antigravity system prompt append", () => {
+describe("Antigravity session meta", () => {
   it.each([false, true])("advertised append %s", (advertisedAppend) => {
     const initialize = {
       protocolVersion: 1,
@@ -86,6 +87,86 @@ describe("Antigravity system prompt append", () => {
         : undefined,
     );
   });
+
+  it.each([
+    [undefined, false],
+    ["", false],
+    ["1.5", false],
+    ["not-a-version", false],
+    ["0.9.0", false],
+    ["1.5.25", false],
+    ["v1.5.25", false],
+    ["1.5.26", true],
+    ["agy_acp_server_1.5.26", true],
+    ["1.5.30", true],
+    ["2.0.0", true],
+  ] as const)("version %s eagerMcpServers support → %s", (version, supported) => {
+    const initialize: EffectAcpSchema.InitializeResponse = {
+      protocolVersion: 1,
+      ...(version === undefined ? {} : { agentInfo: { name: "Antigravity ACP Server", version } }),
+    };
+    expect(antigravitySupportsEagerMcpServers(initialize)).toBe(supported);
+  });
+
+  it.each([
+    {
+      version: undefined,
+      advertisedAppend: false,
+      eagerMcpServers: ["t3-code"],
+      expected: undefined,
+    },
+    {
+      version: "1.5.25",
+      advertisedAppend: false,
+      eagerMcpServers: ["t3-code"],
+      expected: undefined,
+    },
+    {
+      version: "1.5.25",
+      advertisedAppend: true,
+      eagerMcpServers: ["t3-code"],
+      expected: { antigravity: { systemPrompt: { append: "<pull_request_linking/>" } } },
+    },
+    {
+      version: "1.5.26",
+      advertisedAppend: false,
+      eagerMcpServers: [],
+      expected: undefined,
+    },
+    {
+      version: "1.5.26",
+      advertisedAppend: false,
+      eagerMcpServers: ["t3-code"],
+      expected: { antigravity: { eagerMcpServers: ["t3-code"] } },
+    },
+    {
+      version: "1.5.30",
+      advertisedAppend: true,
+      eagerMcpServers: ["t3-code"],
+      expected: {
+        antigravity: {
+          systemPrompt: { append: "<pull_request_linking/>" },
+          eagerMcpServers: ["t3-code"],
+        },
+      },
+    },
+  ] as const)(
+    "merges session meta for version=$version append=$advertisedAppend eager=$eagerMcpServers",
+    ({ version, advertisedAppend, eagerMcpServers, expected }) => {
+      const initialize: EffectAcpSchema.InitializeResponse = {
+        protocolVersion: 1,
+        ...(version === undefined
+          ? {}
+          : { agentInfo: { name: "Antigravity ACP Server", version } }),
+        ...(advertisedAppend
+          ? { agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } } }
+          : {}),
+      };
+      expect(
+        antigravitySessionMeta(initialize, "<pull_request_linking/>", eagerMcpServers),
+      ).toEqual(expected);
+    },
+  );
 });
 
 describe("Antigravity Auto", () => {
@@ -146,6 +227,9 @@ describe("Antigravity Auto", () => {
         options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
       });
       for (const t3Call of [
+        request("Run mcp_t3-code_orchestrator_capabilities?"),
+        request("Run mcp_t3-code_delegate_task?"),
+        request("Run mcp_t3-code_task_status?"),
         request("Run mcp_t3-code_t3_thread_list?"),
         request("Run mcp_t3-code_tool_search?"),
         request("Run mcp_t3-code_tool_call?", { name: "preview_status", arguments: {} }),
@@ -603,6 +687,85 @@ describe("readAntigravityProfileMcpNames", () => {
           ["t3-code", "other"],
           ["t3-code", "other"],
         ]);
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+});
+
+describe("Antigravity eager MCP runtime wiring", () => {
+  it.effect.each([
+    { agentVersion: "1.5.25", profileMcpNames: [] as ReadonlyArray<string>, expectsEager: false },
+    { agentVersion: "1.5.26", profileMcpNames: [] as ReadonlyArray<string>, expectsEager: true },
+    {
+      agentVersion: "1.5.26",
+      profileMcpNames: ["t3-code"] as ReadonlyArray<string>,
+      expectsEager: false,
+    },
+  ])(
+    "opts t3-code into eagerMcpServers on agy $agentVersion (profile=$profileMcpNames -> $expectsEager)",
+    ({ agentVersion, profileMcpNames, expectsEager }) =>
+      Effect.gen(function* () {
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const mockAgentPath = yield* path.fromFileUrl(
+          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+        );
+        const logs = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ag-eager-mcp-" });
+        const requestLog = path.join(logs, "requests.ndjson");
+        const t3 = { name: "t3-code", command: "t3", args: [], env: [] };
+        const runtime = yield* makeAntigravityAcpRuntime({
+          cwd: logs,
+          childProcessSpawner,
+          spawn: {
+            command: process.execPath,
+            args: [mockAgentPath],
+            cwd: logs,
+            env: {
+              T3_ACP_ANTIGRAVITY: "1",
+              T3_ACP_AGENT_VERSION: agentVersion,
+              T3_ACP_SESSION_LIFECYCLE: "1",
+              T3_ACP_AUTH_METHOD_ID: "oauth-personal",
+              T3_ACP_REQUEST_LOG_PATH: requestLog,
+            },
+          },
+          mcpServers: [t3],
+          eagerMcpServers: ["t3-code"],
+          profileMcpNames,
+        });
+        const started = yield* runtime.start();
+        yield* runtime.newSession({ mcpServers: [t3] });
+        yield* runtime.forkSession(
+          started.sessionId,
+          { mcpServers: [t3] },
+          { antigravity: { modelTier: "ultra" } },
+        );
+
+        const requests = (yield* fs.readFileString(requestLog))
+          .trim()
+          .split("\n")
+          .map(
+            (line) =>
+              JSON.parse(line) as {
+                method?: string;
+                params?: {
+                  _meta?: {
+                    antigravity?: { eagerMcpServers?: unknown; modelTier?: unknown };
+                  };
+                };
+              },
+          );
+        const sessionNews = requests.filter((request) => request.method === "session/new");
+        expect(sessionNews).toHaveLength(2);
+        for (const req of sessionNews) {
+          expect(req.params?._meta?.antigravity?.eagerMcpServers).toEqual(
+            expectsEager ? ["t3-code"] : undefined,
+          );
+        }
+        const sessionFork = requests.find((request) => request.method === "session/fork");
+        expect(sessionFork?.params?._meta?.antigravity).toEqual({
+          modelTier: "ultra",
+          ...(expectsEager ? { eagerMcpServers: ["t3-code"] } : {}),
+        });
       }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 });

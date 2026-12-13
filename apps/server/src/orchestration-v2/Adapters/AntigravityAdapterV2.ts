@@ -14,6 +14,7 @@ import * as Path from "effect/Path";
 import * as Exit from "effect/Exit";
 import * as Semaphore from "effect/Semaphore";
 import * as Scope from "effect/Scope";
+import type * as EffectAcpSchema from "effect-acp/compat";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
@@ -71,6 +72,14 @@ import {
 } from "@t3tools/provider-acp/server/adapter";
 
 const ANTIGRAVITY_PROVIDER = ProviderDriverKind.make("antigravity");
+const T3_CODE_MCP_SERVER = "t3-code";
+
+function hasMcpServer(
+  servers: ReadonlyArray<EffectAcpSchema.McpServer> | undefined,
+  name: string,
+): boolean {
+  return servers?.some((server) => "name" in server && server.name === name) === true;
+}
 
 const AntigravityProviderCapabilitiesV2 = {
   ...AcpProviderCapabilitiesV2,
@@ -184,6 +193,10 @@ export function makeAntigravityAcpAdapterFlavor(
             );
       let profileMcpChecked = false;
       let stopProfileMcpWait: Deferred.Deferred<void> | undefined;
+      const hasT3CodeMcp =
+        hasMcpServer(input.mcpServers, T3_CODE_MCP_SERVER) ||
+        hasMcpServer(input.acpMcpServers, T3_CODE_MCP_SERVER) ||
+        hasMcpServer(input.httpMcpServers, T3_CODE_MCP_SERVER);
       const runtime = yield* options
         .withProcess(
           Scope.close(scope, Exit.void),
@@ -191,6 +204,7 @@ export function makeAntigravityAcpAdapterFlavor(
             ...input,
             ...(profileMcpLogFile === undefined ? {} : { profileMcpLogFile }),
             clientFileReads: true,
+            ...(hasT3CodeMcp ? { eagerMcpServers: [T3_CODE_MCP_SERVER] } : {}),
             sessionSystemPromptAppend: PULL_REQUEST_LINKING_INSTRUCTIONS,
           }),
         )

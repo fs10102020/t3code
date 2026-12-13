@@ -71,6 +71,44 @@ function formatConfigOptionValue(value: string | boolean): string {
   return JSON.stringify(value);
 }
 
+type SessionMeta = EffectAcpSchema.ForkSessionRequest["_meta"];
+type SessionMetaRecord = NonNullable<SessionMeta>;
+type SessionMetaValue = SessionMetaRecord[string];
+
+function isPlainMetaRecord(value: unknown): value is Record<string, SessionMetaValue> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function mergeSessionMeta(base: SessionMeta, override: SessionMeta): SessionMeta {
+  if (override === undefined) return base;
+  if (override === null || !isPlainMetaRecord(base) || !isPlainMetaRecord(override)) {
+    return override;
+  }
+  const merged: Record<string, SessionMetaValue> = {};
+  for (const [key, value] of Object.entries(base)) {
+    if (key !== "__proto__" && value !== undefined) {
+      merged[key] = value;
+    }
+  }
+  for (const [key, value] of Object.entries(override)) {
+    if (key === "__proto__") continue;
+    const existing = merged[key];
+    if (isPlainMetaRecord(existing) && isPlainMetaRecord(value)) {
+      const nested = mergeSessionMeta(existing, value);
+      if (nested !== undefined) {
+        merged[key] = nested;
+      }
+    } else if (value !== undefined) {
+      merged[key] = value;
+    }
+  }
+  return merged;
+}
+
 export interface AcpSessionEventStreamBarrier {
   readonly _tag: "EventStreamBarrier";
   readonly acknowledge: Deferred.Deferred<void>;
@@ -2813,12 +2851,14 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       start.pipe(
         Effect.tap(() => cancelLateSessionLoad),
         Effect.flatMap((started) => {
+          const setupFields = sessionSetupFields(started.initializeResult);
+          const mergedMeta = mergeSessionMeta(setupFields._meta, meta);
           const requestPayload = {
             sessionId,
             cwd: options.cwd,
-            ...sessionSetupFields(started.initializeResult),
+            ...setupFields,
             mcpServers: sessionMcpServers(started.initializeResult, activationOptions),
-            ...(meta === undefined ? {} : { _meta: meta }),
+            ...(mergedMeta === undefined ? {} : { _meta: mergedMeta }),
           } satisfies EffectAcpSchema.ForkSessionRequest;
           return runLoggedRequest(
             "session/fork",

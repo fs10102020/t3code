@@ -20,6 +20,7 @@ import { describe, expect } from "vite-plus/test";
 
 import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import type * as EffectAcpSchema from "effect-acp/compat";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 const __dirname = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
@@ -989,6 +990,89 @@ describe("AcpSessionRuntime", () => {
       Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
     );
   });
+
+  it.effect(
+    "preserves sessionMeta alongside caller _meta and rejects __proto__ when forking a session",
+    () => {
+      const requestEvents: Array<AcpSessionRuntime.AcpSessionRequestLogEvent> = [];
+      return Effect.gen(function* () {
+        const runtime = yield* AcpSessionRuntime.AcpSessionRuntime;
+        const started = yield* runtime.start();
+        const untrustedCallerMeta = JSON.parse(
+          '{"__proto__":{"polluted":true},"antigravity":{"__proto__":{"nestedPolluted":true},"modelTier":"ultra"},"jetbrains":{"air":{"fork":{"checkpointId":"cp-1"}}}}',
+        ) as NonNullable<EffectAcpSchema.ForkSessionRequest["_meta"]>;
+        const forked = yield* runtime.forkSession(
+          started.sessionId,
+          undefined,
+          untrustedCallerMeta,
+        );
+        expect(forked.sessionId).toBe("mock-session-1-fork");
+        const forkPayload = requestEvents.find(
+          (event) => event.method === "session/fork" && event.status === "started",
+        )?.payload as { _meta?: Record<string, unknown> } | undefined;
+        expect(forkPayload).toMatchObject({
+          _meta: {
+            antigravity: {
+              systemPrompt: { append: "<pr/>" },
+              eagerMcpServers: ["t3-code"],
+              modelTier: "ultra",
+            },
+            jetbrains: { air: { fork: { checkpointId: "cp-1" } } },
+          },
+        });
+        expect(Object.hasOwn(forkPayload?._meta ?? {}, "__proto__")).toBe(false);
+        expect(
+          Object.hasOwn(
+            (forkPayload?._meta?.antigravity ?? {}) as Record<string, unknown>,
+            "__proto__",
+          ),
+        ).toBe(false);
+        expect("polluted" in {}).toBe(false);
+        expect("nestedPolluted" in {}).toBe(false);
+
+        const defaultForked = yield* runtime.forkSession(started.sessionId);
+        expect(defaultForked.sessionId).toBe("mock-session-1-fork");
+        const defaultForkPayload = requestEvents.findLast(
+          (event) => event.method === "session/fork" && event.status === "started",
+        )?.payload;
+        expect(defaultForkPayload).toMatchObject({
+          _meta: {
+            antigravity: {
+              systemPrompt: { append: "<pr/>" },
+              eagerMcpServers: ["t3-code"],
+            },
+          },
+        });
+      }).pipe(
+        Effect.provide(
+          AcpSessionRuntime.layer({
+            authMethodId: "test",
+            spawn: {
+              command: mockAgentCommand,
+              args: mockAgentArgs,
+              env: {
+                T3_ACP_SESSION_LIFECYCLE: "1",
+              },
+            },
+            sessionMeta: () => ({
+              antigravity: {
+                systemPrompt: { append: "<pr/>" },
+                eagerMcpServers: ["t3-code"],
+              },
+            }),
+            cwd: process.cwd(),
+            clientInfo: { name: "t3-test", version: "0.0.0" },
+            requestLogger: (event) =>
+              Effect.sync(() => {
+                requestEvents.push(event);
+              }),
+          }),
+        ),
+        Effect.scoped,
+        Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      );
+    },
+  );
 
   // regression: #3156 harden ACP resume with replay-idle load readiness
   it.effect("fails session startup when session/load returns an error", () =>
