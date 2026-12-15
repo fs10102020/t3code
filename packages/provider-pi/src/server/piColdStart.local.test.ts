@@ -212,15 +212,58 @@ describe("Pi cold-start local hardening", () => {
     { override: "60000", expectedTextGenTimeoutMs: 30_000 },
     { override: "2147483647", expectedTextGenTimeoutMs: Math.floor(2_147_483_647 / 2) },
   ] as const)(
-    "bounds a hung text-generation probe inside the outer deadline with T3CODE_PI_PROBE_TIMEOUT_MS=$override",
+    "keeps text-generation probe open up to expectedTextGenTimeoutMs - 1 with T3CODE_PI_PROBE_TIMEOUT_MS=$override",
+    ({ override, expectedTextGenTimeoutMs }) =>
+      Effect.gen(function* () {
+        const started = yield* Deferred.make<void>();
+        const spawner = yield* piDiscoverySpawner(
+          {
+            models: [
+              { provider: "anthropic", id: "claude-opus" },
+              { provider: "extension", id: "ext-only" },
+            ],
+          },
+          { models: [{ provider: "anthropic", id: "claude-opus" }] },
+          Deferred.succeed(started, undefined).pipe(
+            Effect.andThen(Effect.sleep(Duration.millis(expectedTextGenTimeoutMs - 1))),
+          ),
+        );
+        const env: NodeJS.ProcessEnv =
+          override === undefined ? {} : { T3CODE_PI_PROBE_TIMEOUT_MS: override };
+        const fiber = yield* checkPiProviderStatus(settings, env).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.forkChild,
+        );
+        yield* Deferred.await(started);
+        yield* Effect.yieldNow;
+        yield* TestClock.adjust(Duration.millis(expectedTextGenTimeoutMs - 1));
+        const snapshot = yield* Fiber.join(fiber);
+        const opus = snapshot.models.find((model) => model.slug === "anthropic/claude-opus");
+        const extOnly = snapshot.models.find((model) => model.slug === "extension/ext-only");
+        assert.strictEqual(snapshot.status, "ready");
+        assert.strictEqual(opus?.supportsTextGeneration, undefined);
+        assert.strictEqual(extOnly?.supportsTextGeneration, false);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each([
+    { override: undefined, expectedTextGenTimeoutMs: 5_000 },
+    { override: "2000", expectedTextGenTimeoutMs: 5_000 },
+    { override: "60000", expectedTextGenTimeoutMs: 30_000 },
+    { override: "2147483647", expectedTextGenTimeoutMs: Math.floor(2_147_483_647 / 2) },
+  ] as const)(
+    "bounds a hung text-generation probe at expectedTextGenTimeoutMs with T3CODE_PI_PROBE_TIMEOUT_MS=$override",
     ({ override, expectedTextGenTimeoutMs }) =>
       Effect.gen(function* () {
         const hung = yield* Deferred.make<void>();
         const spawner = yield* piDiscoverySpawner(
           {
-            models: [{ provider: "anthropic", id: "claude-opus" }],
+            models: [
+              { provider: "anthropic", id: "claude-opus" },
+              { provider: "extension", id: "ext-only" },
+            ],
           },
-          undefined,
+          { models: [{ provider: "anthropic", id: "claude-opus" }] },
           Deferred.succeed(hung, undefined).pipe(Effect.andThen(Effect.never)),
         );
         const env: NodeJS.ProcessEnv =
@@ -230,15 +273,16 @@ describe("Pi cold-start local hardening", () => {
           Effect.forkChild,
         );
         yield* Deferred.await(hung);
-        yield* TestClock.adjust(Duration.millis(expectedTextGenTimeoutMs - 1));
-        assert.isUndefined(fiber.pollUnsafe());
-        yield* TestClock.adjust(Duration.millis(1));
+        yield* Effect.yieldNow;
+        yield* TestClock.adjust(Duration.millis(expectedTextGenTimeoutMs));
         const snapshot = yield* Fiber.join(fiber);
+        const extOnly = snapshot.models.find((model) => model.slug === "extension/ext-only");
         assert.strictEqual(snapshot.status, "ready");
         assert.strictEqual(snapshot.auth.status, "authenticated");
+        assert.strictEqual(extOnly?.supportsTextGeneration, undefined);
         assert.deepEqual(
           snapshot.models.map((model) => model.slug),
-          ["default", "anthropic/claude-opus"],
+          ["default", "anthropic/claude-opus", "extension/ext-only"],
         );
       }).pipe(Effect.provide(NodeServices.layer)),
   );
