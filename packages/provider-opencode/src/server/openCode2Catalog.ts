@@ -1,18 +1,29 @@
 import type { OpenCodeClient } from "@opencode/client/effect";
+import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import * as Effect from "effect/Effect";
 
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
 import { openCodePrice, type OpenCode2Model } from "./status.ts";
 
 // Cold catalogs take seconds; model reads already retry empty catalogs.
-const PROVIDER_NAME_TIMEOUT = "3 seconds";
+const PROVIDER_NAME_TIMEOUT_MS = 3_000;
+const PROVIDER_NAME_MAX_TIMEOUT_MS = 20_000;
 
 const locationOf = (directory: string | undefined) =>
   directory === undefined ? {} : { location: { directory } };
 
-const listProviders = (client: OpenCodeClient, directory: string | undefined) =>
+const listProviders = (
+  client: OpenCodeClient,
+  directory: string | undefined,
+  environment?: NodeJS.ProcessEnv,
+) =>
   client.provider.list(locationOf(directory)).pipe(
-    Effect.timeout(PROVIDER_NAME_TIMEOUT),
+    Effect.timeout(
+      Math.min(
+        PROVIDER_NAME_MAX_TIMEOUT_MS,
+        resolveProviderProbeTimeoutMs("opencode", PROVIDER_NAME_TIMEOUT_MS, environment),
+      ),
+    ),
     Effect.map((list) => list.data),
   );
 
@@ -58,16 +69,20 @@ const readCatalog = <E>(
   );
 
 /** Provider names are optional decoration; bound their read so models cannot stall. */
-export const loadOpenCode2Catalog = (client: OpenCodeClient, directory: string | undefined) =>
+export const loadOpenCode2Catalog = (
+  client: OpenCodeClient,
+  directory: string | undefined,
+  environment?: NodeJS.ProcessEnv,
+) =>
   readCatalog(
     client,
     directory,
-    listProviders(client, directory).pipe(Effect.orElseSucceed(() => [])),
+    listProviders(client, directory, environment).pipe(Effect.orElseSucceed(() => [])),
   );
 
 /** Missing provider names would relabel every model, so a read nothing settles needs them. */
 export const loadOpenCode2DirectoryCatalog = Effect.fn(
   "OpenCodeRuntime.loadOpenCode2DirectoryCatalog",
-)((client: OpenCodeClient, directory: string | undefined) =>
-  readCatalog(client, directory, listProviders(client, directory)),
+)((client: OpenCodeClient, directory: string | undefined, environment?: NodeJS.ProcessEnv) =>
+  readCatalog(client, directory, listProviders(client, directory, environment)),
 );

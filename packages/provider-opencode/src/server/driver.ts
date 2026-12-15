@@ -40,6 +40,7 @@ import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import { openCodeUsageReader, type OpenCodeUsageReaderEnv } from "./usage.ts";
 import { withUsageAccess } from "@t3tools/provider-core/server/usageLimits";
 import { readOpenCodeGoUsageLimits } from "./usageLimits.ts";
+import { isServerUsageTimeout } from "./v2/usageLimits.ts";
 import { loadOpenCode2Catalog, loadOpenCode2DirectoryCatalog } from "./openCode2Catalog.ts";
 import {
   checkOpenCodeProviderStatus,
@@ -426,7 +427,7 @@ export const OpenCodeDriver: ProviderDriver<
       catalogWatch.follow(
         connection.url,
         connection.events,
-        loadOpenCode2DirectoryCatalog(connection.client, machineDirectory(connection)),
+        loadOpenCode2DirectoryCatalog(connection.client, machineDirectory(connection), processEnv),
       );
     // Locations whose scan T3 saw end on the current server; a scan is announced only once.
     let scans = { url: "", scanned: new Set<string>() };
@@ -495,7 +496,9 @@ export const OpenCodeDriver: ProviderDriver<
     const loadOpenCode2Models = yield* makeOpenCode2ModelLoader(
       openCode2Server.withConnection((connection) =>
         followMachineCatalog(connection).pipe(
-          Effect.andThen(loadOpenCode2Catalog(connection.client, machineDirectory(connection))),
+          Effect.andThen(
+            loadOpenCode2Catalog(connection.client, machineDirectory(connection), processEnv),
+          ),
         ),
       ),
       processEnv,
@@ -587,18 +590,49 @@ export const OpenCodeDriver: ProviderDriver<
       Effect.provideService(Digest.Digest, digest),
     );
     let unsupportedUsageVersion: string | undefined;
+    let hasPublishedWorkspaceLimits = false;
     const checkUsageLimits = Effect.gen(function* () {
-      if (!effectiveConfig.enabled) return yield* legacyUsageLimits;
-      const runtime = yield* runtimeProbe.get;
-      if (runtime.generation === "v1" || runtime.version === unsupportedUsageVersion)
+      if (!effectiveConfig.enabled) {
+        hasPublishedWorkspaceLimits = false;
         return yield* legacyUsageLimits;
+      }
+      const runtime = yield* runtimeProbe.get;
+      if (runtime.generation === "v1" || runtime.version === unsupportedUsageVersion) {
+        hasPublishedWorkspaceLimits = false;
+        return yield* legacyUsageLimits;
+      }
       const limits = yield* openCode2Server.withConnection((connection) =>
-        connection.usageLimits(machineDirectory(connection)),
+        connection.usageLimits(machineDirectory(connection), processEnv),
       );
-      if (limits === undefined) unsupportedUsageVersion = runtime.version;
-      if (limits !== undefined && limits.unavailable?.reason !== "unsupported") return limits;
-      // Without a Console workspace the server reports nothing, but a local Go key still has usage.
+      if (limits === undefined) {
+        unsupportedUsageVersion = runtime.version;
+        hasPublishedWorkspaceLimits = false;
+      }
+      if (limits?.unavailable?.reason === "unsupported") {
+        hasPublishedWorkspaceLimits = false;
+      }
+      if (limits !== undefined && limits.unavailable === undefined && limits.windows.length > 0) {
+        hasPublishedWorkspaceLimits = true;
+      }
+      const serverTimedOut = isServerUsageTimeout(limits);
+      if (limits !== undefined && limits.unavailable?.reason !== "unsupported" && !serverTimedOut)
+        return limits;
+      // If valid workspace limits were already published, retain them instead of overwriting with
+      // the local Go key on a transient timeout.
+      if (serverTimedOut && hasPublishedWorkspaceLimits) {
+        return limits;
+      }
+      // Without a Console workspace (or if the initial server usage read timed out), a local Go key
+      // still has usage. Preserve non-2xx Console error messages and never turn a timeout into an
+      // access prompt.
       const legacy = yield* legacyUsageLimits;
+      if (serverTimedOut) {
+        return !legacy.needsUsageAccess &&
+          legacy.unavailable === undefined &&
+          legacy.windows.length > 0
+          ? legacy
+          : limits;
+      }
       return limits !== undefined && legacy.unavailable?.reason === "unsupported" ? limits : legacy;
     }).pipe(
       // Each inner stage (version probe, server startup/verify, usage HTTP reads) bounds itself,
@@ -872,7 +906,7 @@ export const OpenCodeDriver: ProviderDriver<
                       // A project's opencode.jsonc can define its own providers.
                       openCode2Server
                         .withConnection(({ client, events, url }) => {
-                          const read = loadOpenCode2DirectoryCatalog(client, cwd);
+                          const read = loadOpenCode2DirectoryCatalog(client, cwd, processEnv);
                           return readSettledOpenCode2Catalog(read, processEnv).pipe(
                             Effect.tap((settled) =>
                               catalogWatch.follow(url, events, read, {
