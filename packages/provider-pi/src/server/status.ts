@@ -158,6 +158,7 @@ const makePiDiscoveryConnection = Effect.fnUntraced(function* (
     ephemeral: true,
     disableExtensions: textGenerationLaunch,
     disableTools: textGenerationLaunch,
+    disableResources: textGenerationLaunch,
     shortLived: true,
   });
   const connection = yield* makePiRpcConnection({
@@ -212,6 +213,7 @@ const discoverPiTextGenerationModelSlugs = Effect.fn(
   piSettings: PiSettings,
   environment: NodeJS.ProcessEnv,
   launchArgs: ReadonlyArray<string>,
+  timeoutMs: number,
   cwd?: string,
 ) {
   const connection = yield* makePiDiscoveryConnection(
@@ -221,7 +223,7 @@ const discoverPiTextGenerationModelSlugs = Effect.fn(
     cwd,
     true,
   );
-  const modelsData = yield* connection.request({ type: "get_available_models" });
+  const modelsData = yield* connection.request({ type: "get_available_models" }, timeoutMs);
   const models = yield* Effect.fromResult(parseDiscoveredModels(modelsData, undefined));
   return new Set(models.map((model) => model.slug));
 }, Effect.scoped);
@@ -233,12 +235,19 @@ const discoverPiViaRpc = Effect.fn("PiProviderStatus.discoverPiViaRpc")(function
   cwd?: string,
 ) {
   const timeoutMs = resolveProviderProbeTimeoutMs("pi", PI_RPC_DISCOVERY_TIMEOUT_MS, environment);
+  // Keep this optional probe strictly inside the outer discovery deadline so it can never push
+  // checkPiProviderStatus past its timeout even when T3CODE_PI_PROBE_TIMEOUT_MS is raised.
+  const textGenerationTimeoutMs = Math.min(
+    resolveProviderProbeTimeoutMs("pi", PI_TEXT_GENERATION_DISCOVERY_TIMEOUT_MS, environment),
+    Math.max(PI_TEXT_GENERATION_DISCOVERY_TIMEOUT_MS, Math.floor(timeoutMs / 2)),
+  );
   // This optional probe must finish before the normal discovery deadline so
   // it cannot discard an otherwise usable catalog and authentication state.
   const textGenerationModelSlugsFiber = yield* discoverPiTextGenerationModelSlugs(
     piSettings,
     environment,
     launchArgs,
+    textGenerationTimeoutMs,
     cwd,
   ).pipe(
     // Pi exits before answering when launch args name a provider only an extension registers.
@@ -249,7 +258,7 @@ const discoverPiViaRpc = Effect.fn("PiProviderStatus.discoverPiViaRpc")(function
     ),
     Effect.orElseSucceed(() => undefined),
     Effect.timeoutOrElse({
-      duration: PI_TEXT_GENERATION_DISCOVERY_TIMEOUT_MS,
+      duration: textGenerationTimeoutMs,
       orElse: () => Effect.void,
     }),
     Effect.forkScoped,
