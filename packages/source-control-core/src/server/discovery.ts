@@ -91,8 +91,24 @@ const DEFAULT_PROBE_TIMEOUT_MS = 5_000;
 /** An API host that stalls must not hold the whole discovery answer behind it. */
 const API_PROBE_TIMEOUT = "3 seconds";
 
-function probeTimeoutMs(spec: SourceControlCliDiscoverySpec): number {
-  return spec.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
+export function resolveSourceControlProbeTimeoutMs(
+  defaultTimeoutMs: number,
+  environment: NodeJS.ProcessEnv = process.env,
+): number {
+  const timeoutMs = Number(environment.T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS);
+  return Number.isInteger(timeoutMs) && timeoutMs > defaultTimeoutMs && timeoutMs <= 2_147_483_647
+    ? timeoutMs
+    : defaultTimeoutMs;
+}
+
+function probeTimeoutMs(
+  spec: SourceControlCliDiscoverySpec,
+  environment: NodeJS.ProcessEnv = process.env,
+): number {
+  return resolveSourceControlProbeTimeoutMs(
+    spec.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS,
+    environment,
+  );
 }
 
 interface DiscoveryProbeResult {
@@ -211,18 +227,19 @@ export const isExecutableOnPath = Effect.fnUntraced(function* (executable: strin
   return path !== undefined;
 });
 
-function probeCli(input: {
+const probeCli = Effect.fn("SourceControlDiscovery.probeCli")(function* (input: {
   readonly spec: SourceControlCliDiscoverySpec;
   readonly process: SourceControlHost.SourceControlHost["Service"]["process"];
   readonly cwd: string;
-}): Effect.Effect<DiscoveryProbeResult> {
-  return input.process
+}): Effect.fn.Return<DiscoveryProbeResult> {
+  const environment = yield* HostProcess.Environment;
+  return yield* input.process
     .run({
       operation: "source-control.discovery.probe",
       command: input.spec.executable,
       args: input.spec.versionArgs,
       cwd: input.cwd,
-      timeoutMs: probeTimeoutMs(input.spec),
+      timeoutMs: probeTimeoutMs(input.spec, environment),
       maxOutputBytes: 8_000,
       appendTruncationMarker: true,
     })
@@ -255,7 +272,7 @@ function probeCli(input: {
         }),
       ),
     );
-}
+});
 
 export function probeSourceControlProvider(input: {
   readonly spec: SourceControlProviderDiscoverySpec;
@@ -296,7 +313,7 @@ export function probeSourceControlProvider(input: {
         cwd: input.cwd,
         ...(spec.probeEnv ? { env: spec.probeEnv(args, environment) } : {}),
         allowNonZeroExit: true,
-        timeoutMs: probeTimeoutMs(spec),
+        timeoutMs: probeTimeoutMs(spec, environment),
         maxOutputBytes: 8_000,
         appendTruncationMarker: true,
       })
@@ -457,7 +474,7 @@ function refineWithSpec(input: {
         cwd: input.cwd,
         ...(spec.probeEnv ? { env: spec.probeEnv(args, environment) } : {}),
         allowNonZeroExit: true,
-        timeoutMs: probeTimeoutMs(spec),
+        timeoutMs: probeTimeoutMs(spec, environment),
         maxOutputBytes: 8_000,
         appendTruncationMarker: true,
       }),
