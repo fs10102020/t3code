@@ -1,0 +1,567 @@
+diff --git a/apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.test.ts b/apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.test.ts
+index 45ff1709bfb..f0d39346a1c 100644
+--- a/apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.test.ts
++++ b/apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.test.ts
+@@ -26,7 +26,6 @@ import {
+   acpTransportError,
+   defaultAcpInitializeResult,
+   makeFakeAcpRuntime,
+-  type FakeAcpRuntimeAttachment,
+   type FakeAcpRuntimeController,
+   type FakeAcpRuntimeOptions,
+ } from "@t3tools/provider-acp/testing";
+@@ -74,6 +73,7 @@ import * as ProviderEventIngestor from "../ProviderEventIngestor.ts";
+ import * as ThreadCommandExecutor from "../ThreadCommandExecutor.ts";
+ import {
+   type AntigravityAdapterV2Options,
++  type AntigravityAdapterV2RuntimeInput,
+   makeAntigravityAcpAdapterFlavor,
+   makeAntigravityAdapterV2,
+ } from "./AntigravityAdapterV2.ts";
+@@ -376,7 +376,7 @@ interface OpenAgyOptions {
+   readonly ensureThread?: boolean;
+   readonly runtime?:
+     | FakeAcpRuntimeOptions
+-    | ((index: number, input: FakeAcpRuntimeAttachment) => FakeAcpRuntimeOptions);
++    | ((index: number, input: AntigravityAdapterV2RuntimeInput) => FakeAcpRuntimeOptions);
+ }
+ 
+ const openAgyHarness = Effect.fn("openAgyHarness")(function* (options: OpenAgyOptions = {}) {
+@@ -2765,6 +2765,42 @@ describe("AntigravityAdapterV2 session system prompt", () => {
+         assert.isUndefined(agy.controller().attachedInput().sessionMeta?.(agyInit("1.5.1")));
+       }).pipe(Effect.provide(layerSession)),
+   );
++
++  it.effect.each([
++    { withT3Mcp: true, expectedEagerMcpServers: ["t3-code"] },
++    { withT3Mcp: false, expectedEagerMcpServers: undefined },
++  ] as const)(
++    "wires eagerMcpServers=$expectedEagerMcpServers into makeRuntime when t3-code MCP session is $withT3Mcp",
++    ({ withT3Mcp, expectedEagerMcpServers }) =>
++      Effect.gen(function* () {
++        const instanceId = ProviderInstanceId.make(`antigravity-eager-mcp-${String(withT3Mcp)}`);
++        const threadId = ThreadId.make(`thread-antigravity-eager-mcp-${String(withT3Mcp)}`);
++        if (withT3Mcp) {
++          const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
++          yield* mcpSessions.set({
++            environmentId: EnvironmentId.make("env-antigravity-eager-mcp"),
++            threadId,
++            providerSessionId: ProviderSessionId.make("provider-session-antigravity-eager-mcp"),
++            providerInstanceId: instanceId,
++            endpoint: "http://127.0.0.1:3773/mcp",
++            authorizationHeader: "Bearer antigravity-eager-mcp-token",
++            browserToolsAvailable: false,
++          });
++        }
++        const observedEager: Array<ReadonlyArray<string> | undefined> = [];
++        const agy = yield* openAgyHarness({
++          instanceId,
++          threadId,
++          agentVersion: "1.5.26",
++          runtime: (_index, runtimeInput) => {
++            observedEager.push(runtimeInput.eagerMcpServers);
++            return {};
++          },
++        });
++        yield* agy.thread.turn("delegate");
++        assert.deepEqual(observedEager, [expectedEagerMcpServers]);
++      }).pipe(Effect.provide(layerSession)),
++  );
+ });
+ 
+ describe("AntigravityAdapterV2 update_steps checklist", () => {
+diff --git a/apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.ts b/apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.ts
+index d089ab41cff..485b20f04aa 100644
+--- a/apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.ts
++++ b/apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.ts
+@@ -14,6 +14,7 @@ import * as Path from "effect/Path";
+ import * as Exit from "effect/Exit";
+ import * as Semaphore from "effect/Semaphore";
+ import * as Scope from "effect/Scope";
++import type * as EffectAcpSchema from "effect-acp/compat";
+ import * as EffectAcpErrors from "effect-acp/errors";
+ 
+ import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+@@ -71,6 +72,14 @@ import {
+ } from "@t3tools/provider-acp/server/adapter";
+ 
+ const ANTIGRAVITY_PROVIDER = ProviderDriverKind.make("antigravity");
++const T3_CODE_MCP_SERVER = "t3-code";
++
++function hasMcpServer(
++  servers: ReadonlyArray<EffectAcpSchema.McpServer> | undefined,
++  name: string,
++): boolean {
++  return servers?.some((server) => "name" in server && server.name === name) === true;
++}
+ 
+ const AntigravityProviderCapabilitiesV2 = {
+   ...AcpProviderCapabilitiesV2,
+@@ -184,6 +193,10 @@ export function makeAntigravityAcpAdapterFlavor(
+             );
+       let profileMcpChecked = false;
+       let stopProfileMcpWait: Deferred.Deferred<void> | undefined;
++      const hasT3CodeMcp =
++        hasMcpServer(input.mcpServers, T3_CODE_MCP_SERVER) ||
++        hasMcpServer(input.acpMcpServers, T3_CODE_MCP_SERVER) ||
++        hasMcpServer(input.httpMcpServers, T3_CODE_MCP_SERVER);
+       const runtime = yield* options
+         .withProcess(
+           Scope.close(scope, Exit.void),
+@@ -191,6 +204,7 @@ export function makeAntigravityAcpAdapterFlavor(
+             ...input,
+             ...(profileMcpLogFile === undefined ? {} : { profileMcpLogFile }),
+             clientFileReads: true,
++            ...(hasT3CodeMcp ? { eagerMcpServers: [T3_CODE_MCP_SERVER] } : {}),
+             sessionSystemPromptAppend: PULL_REQUEST_LINKING_INSTRUCTIONS,
+           }),
+         )
+diff --git a/apps/server/src/provider/acp/AcpJsonRpcConnection.test.ts b/apps/server/src/provider/acp/AcpJsonRpcConnection.test.ts
+index fc0d2e59009..1ef1a47068c 100644
+--- a/apps/server/src/provider/acp/AcpJsonRpcConnection.test.ts
++++ b/apps/server/src/provider/acp/AcpJsonRpcConnection.test.ts
+@@ -20,6 +20,7 @@ import { describe, expect } from "vite-plus/test";
+ 
+ import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
+ import { AgentScope } from "@t3tools/shared/AgentScope";
++import type * as EffectAcpSchema from "effect-acp/compat";
+ import * as EffectAcpErrors from "effect-acp/errors";
+ 
+ const __dirname = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
+@@ -990,6 +991,89 @@ describe("AcpSessionRuntime", () => {
+     );
+   });
+ 
++  it.effect(
++    "preserves sessionMeta alongside caller _meta and rejects __proto__ when forking a session",
++    () => {
++      const requestEvents: Array<AcpSessionRuntime.AcpSessionRequestLogEvent> = [];
++      return Effect.gen(function* () {
++        const runtime = yield* AcpSessionRuntime.AcpSessionRuntime;
++        const started = yield* runtime.start();
++        const untrustedCallerMeta = JSON.parse(
++          '{"__proto__":{"polluted":true},"antigravity":{"__proto__":{"nestedPolluted":true},"modelTier":"ultra"},"jetbrains":{"air":{"fork":{"checkpointId":"cp-1"}}}}',
++        ) as NonNullable<EffectAcpSchema.ForkSessionRequest["_meta"]>;
++        const forked = yield* runtime.forkSession(
++          started.sessionId,
++          undefined,
++          untrustedCallerMeta,
++        );
++        expect(forked.sessionId).toBe("mock-session-1-fork");
++        const forkPayload = requestEvents.find(
++          (event) => event.method === "session/fork" && event.status === "started",
++        )?.payload as { _meta?: Record<string, unknown> } | undefined;
++        expect(forkPayload).toMatchObject({
++          _meta: {
++            antigravity: {
++              systemPrompt: { append: "<pr/>" },
++              eagerMcpServers: ["t3-code"],
++              modelTier: "ultra",
++            },
++            jetbrains: { air: { fork: { checkpointId: "cp-1" } } },
++          },
++        });
++        expect(Object.hasOwn(forkPayload?._meta ?? {}, "__proto__")).toBe(false);
++        expect(
++          Object.hasOwn(
++            (forkPayload?._meta?.antigravity ?? {}) as Record<string, unknown>,
++            "__proto__",
++          ),
++        ).toBe(false);
++        expect("polluted" in {}).toBe(false);
++        expect("nestedPolluted" in {}).toBe(false);
++
++        const defaultForked = yield* runtime.forkSession(started.sessionId);
++        expect(defaultForked.sessionId).toBe("mock-session-1-fork");
++        const defaultForkPayload = requestEvents.findLast(
++          (event) => event.method === "session/fork" && event.status === "started",
++        )?.payload;
++        expect(defaultForkPayload).toMatchObject({
++          _meta: {
++            antigravity: {
++              systemPrompt: { append: "<pr/>" },
++              eagerMcpServers: ["t3-code"],
++            },
++          },
++        });
++      }).pipe(
++        Effect.provide(
++          AcpSessionRuntime.layer({
++            authMethodId: "test",
++            spawn: {
++              command: mockAgentCommand,
++              args: mockAgentArgs,
++              env: {
++                T3_ACP_SESSION_LIFECYCLE: "1",
++              },
++            },
++            sessionMeta: () => ({
++              antigravity: {
++                systemPrompt: { append: "<pr/>" },
++                eagerMcpServers: ["t3-code"],
++              },
++            }),
++            cwd: process.cwd(),
++            clientInfo: { name: "t3-test", version: "0.0.0" },
++            requestLogger: (event) =>
++              Effect.sync(() => {
++                requestEvents.push(event);
++              }),
++          }),
++        ),
++        Effect.scoped,
++        Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
++      );
++    },
++  );
++
+   // regression: #3156 harden ACP resume with replay-idle load readiness
+   it.effect("fails session startup when session/load returns an error", () =>
+     Effect.gen(function* () {
+diff --git a/apps/server/src/provider/acp/AntigravityAcpSupport.test.ts b/apps/server/src/provider/acp/AntigravityAcpSupport.test.ts
+index 5f2cff88d05..b6308809da0 100644
+--- a/apps/server/src/provider/acp/AntigravityAcpSupport.test.ts
++++ b/apps/server/src/provider/acp/AntigravityAcpSupport.test.ts
+@@ -18,6 +18,7 @@ import {
+   antigravityServesT3Code,
+   antigravitySessionMeta,
+   antigravitySessionMode,
++  antigravitySupportsEagerMcpServers,
+   buildAntigravityPrompt,
+   makeAntigravityAcpRuntime,
+   readAntigravityProfileMcpNames,
+@@ -70,7 +71,7 @@ describe("antigravityServesT3Code", () => {
+   });
+ });
+ 
+-describe("Antigravity system prompt append", () => {
++describe("Antigravity session meta", () => {
+   it.each([false, true])("advertised append %s", (advertisedAppend) => {
+     const initialize = {
+       protocolVersion: 1,
+@@ -86,6 +87,86 @@ describe("Antigravity system prompt append", () => {
+         : undefined,
+     );
+   });
++
++  it.each([
++    [undefined, false],
++    ["", false],
++    ["1.5", false],
++    ["not-a-version", false],
++    ["0.9.0", false],
++    ["1.5.25", false],
++    ["v1.5.25", false],
++    ["1.5.26", true],
++    ["agy_acp_server_1.5.26", true],
++    ["1.5.30", true],
++    ["2.0.0", true],
++  ] as const)("version %s eagerMcpServers support → %s", (version, supported) => {
++    const initialize: EffectAcpSchema.InitializeResponse = {
++      protocolVersion: 1,
++      ...(version === undefined ? {} : { agentInfo: { name: "Antigravity ACP Server", version } }),
++    };
++    expect(antigravitySupportsEagerMcpServers(initialize)).toBe(supported);
++  });
++
++  it.each([
++    {
++      version: undefined,
++      advertisedAppend: false,
++      eagerMcpServers: ["t3-code"],
++      expected: undefined,
++    },
++    {
++      version: "1.5.25",
++      advertisedAppend: false,
++      eagerMcpServers: ["t3-code"],
++      expected: undefined,
++    },
++    {
++      version: "1.5.25",
++      advertisedAppend: true,
++      eagerMcpServers: ["t3-code"],
++      expected: { antigravity: { systemPrompt: { append: "<pull_request_linking/>" } } },
++    },
++    {
++      version: "1.5.26",
++      advertisedAppend: false,
++      eagerMcpServers: [],
++      expected: undefined,
++    },
++    {
++      version: "1.5.26",
++      advertisedAppend: false,
++      eagerMcpServers: ["t3-code"],
++      expected: { antigravity: { eagerMcpServers: ["t3-code"] } },
++    },
++    {
++      version: "1.5.30",
++      advertisedAppend: true,
++      eagerMcpServers: ["t3-code"],
++      expected: {
++        antigravity: {
++          systemPrompt: { append: "<pull_request_linking/>" },
++          eagerMcpServers: ["t3-code"],
++        },
++      },
++    },
++  ] as const)(
++    "merges session meta for version=$version append=$advertisedAppend eager=$eagerMcpServers",
++    ({ version, advertisedAppend, eagerMcpServers, expected }) => {
++      const initialize: EffectAcpSchema.InitializeResponse = {
++        protocolVersion: 1,
++        ...(version === undefined
++          ? {}
++          : { agentInfo: { name: "Antigravity ACP Server", version } }),
++        ...(advertisedAppend
++          ? { agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } } }
++          : {}),
++      };
++      expect(
++        antigravitySessionMeta(initialize, "<pull_request_linking/>", eagerMcpServers),
++      ).toEqual(expected);
++    },
++  );
+ });
+ 
+ describe("Antigravity Auto", () => {
+@@ -146,6 +227,9 @@ describe("Antigravity Auto", () => {
+         options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+       });
+       for (const t3Call of [
++        request("Run mcp_t3-code_orchestrator_capabilities?"),
++        request("Run mcp_t3-code_delegate_task?"),
++        request("Run mcp_t3-code_task_status?"),
+         request("Run mcp_t3-code_t3_thread_list?"),
+         request("Run mcp_t3-code_tool_search?"),
+         request("Run mcp_t3-code_tool_call?", { name: "preview_status", arguments: {} }),
+@@ -606,3 +690,82 @@ describe("readAntigravityProfileMcpNames", () => {
+       }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+   );
+ });
++
++describe("Antigravity eager MCP runtime wiring", () => {
++  it.effect.each([
++    { agentVersion: "1.5.25", profileMcpNames: [] as ReadonlyArray<string>, expectsEager: false },
++    { agentVersion: "1.5.26", profileMcpNames: [] as ReadonlyArray<string>, expectsEager: true },
++    {
++      agentVersion: "1.5.26",
++      profileMcpNames: ["t3-code"] as ReadonlyArray<string>,
++      expectsEager: false,
++    },
++  ])(
++    "opts t3-code into eagerMcpServers on agy $agentVersion (profile=$profileMcpNames -> $expectsEager)",
++    ({ agentVersion, profileMcpNames, expectsEager }) =>
++      Effect.gen(function* () {
++        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
++        const fs = yield* FileSystem.FileSystem;
++        const path = yield* Path.Path;
++        const mockAgentPath = yield* path.fromFileUrl(
++          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
++        );
++        const logs = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ag-eager-mcp-" });
++        const requestLog = path.join(logs, "requests.ndjson");
++        const t3 = { name: "t3-code", command: "t3", args: [], env: [] };
++        const runtime = yield* makeAntigravityAcpRuntime({
++          cwd: logs,
++          childProcessSpawner,
++          spawn: {
++            command: process.execPath,
++            args: [mockAgentPath],
++            cwd: logs,
++            env: {
++              T3_ACP_ANTIGRAVITY: "1",
++              T3_ACP_AGENT_VERSION: agentVersion,
++              T3_ACP_SESSION_LIFECYCLE: "1",
++              T3_ACP_AUTH_METHOD_ID: "oauth-personal",
++              T3_ACP_REQUEST_LOG_PATH: requestLog,
++            },
++          },
++          mcpServers: [t3],
++          eagerMcpServers: ["t3-code"],
++          profileMcpNames,
++        });
++        const started = yield* runtime.start();
++        yield* runtime.newSession({ mcpServers: [t3] });
++        yield* runtime.forkSession(
++          started.sessionId,
++          { mcpServers: [t3] },
++          { antigravity: { modelTier: "ultra" } },
++        );
++
++        const requests = (yield* fs.readFileString(requestLog))
++          .trim()
++          .split("\n")
++          .map(
++            (line) =>
++              JSON.parse(line) as {
++                method?: string;
++                params?: {
++                  _meta?: {
++                    antigravity?: { eagerMcpServers?: unknown; modelTier?: unknown };
++                  };
++                };
++              },
++          );
++        const sessionNews = requests.filter((request) => request.method === "session/new");
++        expect(sessionNews).toHaveLength(2);
++        for (const req of sessionNews) {
++          expect(req.params?._meta?.antigravity?.eagerMcpServers).toEqual(
++            expectsEager ? ["t3-code"] : undefined,
++          );
++        }
++        const sessionFork = requests.find((request) => request.method === "session/fork");
++        expect(sessionFork?.params?._meta?.antigravity).toEqual({
++          modelTier: "ultra",
++          ...(expectsEager ? { eagerMcpServers: ["t3-code"] } : {}),
++        });
++      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
++  );
++});
+diff --git a/apps/server/src/provider/acp/AntigravityAcpSupport.ts b/apps/server/src/provider/acp/AntigravityAcpSupport.ts
+index 97f54284b10..5d5712cdb05 100644
+--- a/apps/server/src/provider/acp/AntigravityAcpSupport.ts
++++ b/apps/server/src/provider/acp/AntigravityAcpSupport.ts
+@@ -60,6 +60,8 @@ export interface AntigravityAcpRuntimeInput extends Omit<
+   readonly clientCapabilities?: AcpSessionRuntime.AcpSessionRuntimeOptions["clientCapabilities"];
+   /** Conversational sessions only; helpers and probes leave the system prompt untouched. */
+   readonly sessionSystemPromptAppend?: string;
++  /** MCP server names to request eagerly on agy >= 1.5.26 (conversational sessions only). */
++  readonly eagerMcpServers?: ReadonlyArray<string>;
+   readonly authMethod?: AntigravityAuthMethod;
+   /** Servers the profile's own config already loads; agy keeps a session copy as `<name>_<hash>`. */
+   readonly profileMcpNames?: ReadonlyArray<string>;
+@@ -82,6 +84,15 @@ function compareVersions(left: ReadonlyArray<number>, right: ReadonlyArray<numbe
+ export const OPEN_MODEL_ACCESS_RELEASE = [1, 5, 1] as const;
+ // `agy acp` 1.5.0 steers a running turn with the next prompt; the 1.4 harness queues it.
+ const PROMPT_STEERING_RELEASE = [1, 5, 0] as const;
++// `agy acp` 1.5.26 loads client MCP servers lazily unless opted in via `_meta.antigravity.eagerMcpServers`.
++const EAGER_MCP_SERVERS_RELEASE = [1, 5, 26] as const;
++
++export const antigravitySupportsEagerMcpServers = (
++  initializeResult: EffectAcpSchema.InitializeResponse,
++) => {
++  const parsed = parseAntigravityVersion(initializeResult.agentInfo?.version);
++  return parsed !== undefined && compareVersions(parsed, EAGER_MCP_SERVERS_RELEASE) >= 0;
++};
+ 
+ export const antigravitySteersWithPrompt = (
+   initializeResult: EffectAcpSchema.InitializeResponse,
+@@ -110,10 +121,27 @@ export const antigravityAppendsSystemPrompt = (
+ export function antigravitySessionMeta(
+   initializeResult: EffectAcpSchema.InitializeResponse,
+   systemPromptAppend?: string,
++  eagerMcpServers?: ReadonlyArray<string>,
+ ): EffectAcpSchema.NewSessionRequest["_meta"] | undefined {
+-  return systemPromptAppend !== undefined && antigravityAppendsSystemPrompt(initializeResult)
+-    ? { antigravity: { systemPrompt: { append: systemPromptAppend } } }
+-    : undefined;
++  const append =
++    systemPromptAppend !== undefined && antigravityAppendsSystemPrompt(initializeResult)
++      ? systemPromptAppend
++      : undefined;
++  const eager =
++    eagerMcpServers !== undefined &&
++    eagerMcpServers.length > 0 &&
++    antigravitySupportsEagerMcpServers(initializeResult)
++      ? [...eagerMcpServers]
++      : undefined;
++  if (append === undefined && eager === undefined) {
++    return undefined;
++  }
++  return {
++    antigravity: {
++      ...(append === undefined ? {} : { systemPrompt: { append } }),
++      ...(eager === undefined ? {} : { eagerMcpServers: eager }),
++    },
++  };
+ }
+ 
+ export const makeAntigravityAcpRuntime = Effect.fn("makeAntigravityAcpRuntime")(function* (
+@@ -124,6 +152,10 @@ export const makeAntigravityAcpRuntime = Effect.fn("makeAntigravityAcpRuntime")(
+   SecureRandom.SecureRandom | Scope.Scope
+ > {
+   const profileMcpNames = new Set(input.profileMcpNames);
++  const eagerMcpServers =
++    profileMcpNames.size === 0
++      ? input.eagerMcpServers
++      : input.eagerMcpServers?.filter((name) => !profileMcpNames.has(name));
+   const withoutProfileMcp = <Options extends AcpSessionRuntime.AcpSessionActivationOptions>(
+     options: Options,
+   ): Options => {
+@@ -151,7 +183,7 @@ export const makeAntigravityAcpRuntime = Effect.fn("makeAntigravityAcpRuntime")(
+       acceptsUnadvertisedHttpMcp: true,
+       clientInfo: { name: "t3-code", title: "T3 Code", version: packageJson.version },
+       sessionMeta: (initializeResult) =>
+-        antigravitySessionMeta(initializeResult, input.sessionSystemPromptAppend),
++        antigravitySessionMeta(initializeResult, input.sessionSystemPromptAppend, eagerMcpServers),
+       clientCapabilities: {
+         ...input.clientCapabilities,
+         // Advertising writes swaps the agent's diff edits for whole-file client_edit_file.
+diff --git a/packages/provider-acp/src/server/AcpSessionRuntime.ts b/packages/provider-acp/src/server/AcpSessionRuntime.ts
+index 43ae5f585ea..444236d4653 100644
+--- a/packages/provider-acp/src/server/AcpSessionRuntime.ts
++++ b/packages/provider-acp/src/server/AcpSessionRuntime.ts
+@@ -71,6 +71,44 @@ function formatConfigOptionValue(value: string | boolean): string {
+   return JSON.stringify(value);
+ }
+ 
++type SessionMeta = EffectAcpSchema.ForkSessionRequest["_meta"];
++type SessionMetaRecord = NonNullable<SessionMeta>;
++type SessionMetaValue = SessionMetaRecord[string];
++
++function isPlainMetaRecord(value: unknown): value is Record<string, SessionMetaValue> {
++  if (typeof value !== "object" || value === null || Array.isArray(value)) {
++    return false;
++  }
++  const proto = Object.getPrototypeOf(value);
++  return proto === Object.prototype || proto === null;
++}
++
++function mergeSessionMeta(base: SessionMeta, override: SessionMeta): SessionMeta {
++  if (override === undefined) return base;
++  if (override === null || !isPlainMetaRecord(base) || !isPlainMetaRecord(override)) {
++    return override;
++  }
++  const merged: Record<string, SessionMetaValue> = {};
++  for (const [key, value] of Object.entries(base)) {
++    if (key !== "__proto__" && value !== undefined) {
++      merged[key] = value;
++    }
++  }
++  for (const [key, value] of Object.entries(override)) {
++    if (key === "__proto__") continue;
++    const existing = merged[key];
++    if (isPlainMetaRecord(existing) && isPlainMetaRecord(value)) {
++      const nested = mergeSessionMeta(existing, value);
++      if (nested !== undefined) {
++        merged[key] = nested;
++      }
++    } else if (value !== undefined) {
++      merged[key] = value;
++    }
++  }
++  return merged;
++}
++
+ export interface AcpSessionEventStreamBarrier {
+   readonly _tag: "EventStreamBarrier";
+   readonly acknowledge: Deferred.Deferred<void>;
+@@ -2813,12 +2851,14 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
+       start.pipe(
+         Effect.tap(() => cancelLateSessionLoad),
+         Effect.flatMap((started) => {
++          const setupFields = sessionSetupFields(started.initializeResult);
++          const mergedMeta = mergeSessionMeta(setupFields._meta, meta);
+           const requestPayload = {
+             sessionId,
+             cwd: options.cwd,
+-            ...sessionSetupFields(started.initializeResult),
++            ...setupFields,
+             mcpServers: sessionMcpServers(started.initializeResult, activationOptions),
+-            ...(meta === undefined ? {} : { _meta: meta }),
++            ...(mergedMeta === undefined ? {} : { _meta: mergedMeta }),
+           } satisfies EffectAcpSchema.ForkSessionRequest;
+           return runLoggedRequest(
+             "session/fork",

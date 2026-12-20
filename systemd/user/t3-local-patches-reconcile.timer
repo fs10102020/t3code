@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodically reconcile local T3 Code patches (retries after reboot or transient sync failure)
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=30min
+Unit=t3-local-patches.service
+Persistent=false
+
+[Install]
+WantedBy=timers.target

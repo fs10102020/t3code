@@ -1,0 +1,10 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = t3code-nightly-bin
+
+[Action]
+Description = Checking and scheduling T3 Code local patches...
+When = PostTransaction
+Exec = /usr/local/sbin/t3-patches-pacman-hook

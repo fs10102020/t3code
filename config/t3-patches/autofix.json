@@ -1,0 +1,117 @@
+{
+  "schema_version": 2,
+  "enabled": true,
+  "healer_chain": [
+    {
+      "backend": "hermes",
+      "provider_family": "deepseek",
+      "provider": "opencode-go",
+      "model": "deepseek-v4.1-flash",
+      "effort": "max",
+      "timeout_s": 480,
+      "enabled": true
+    },
+    {
+      "backend": "agy",
+      "provider_family": "google",
+      "model": "gemini-4-neon-xhigh",
+      "effort": "xhigh",
+      "timeout_s": 600,
+      "enabled": true
+    },
+    {
+      "backend": "claude",
+      "provider_family": "anthropic",
+      "model": "claude-opus-5-5",
+      "effort": "xhigh",
+      "timeout_s": 600,
+      "enabled": true
+    },
+    {
+      "backend": "codex",
+      "provider_family": "openai",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "timeout_s": 600,
+      "enabled": true
+    }
+  ],
+  "reviewer_chain": [
+    {
+      "backend": "agy",
+      "provider_family": "google",
+      "model": "gemini-4-neon-xhigh",
+      "effort": "xhigh",
+      "timeout_s": 300,
+      "enabled": true
+    },
+    {
+      "backend": "claude",
+      "provider_family": "anthropic",
+      "model": "claude-opus-5-5",
+      "effort": "xhigh",
+      "timeout_s": 300,
+      "enabled": true
+    },
+    {
+      "backend": "codex",
+      "provider_family": "openai",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "timeout_s": 300,
+      "enabled": true
+    },
+    {
+      "backend": "hermes",
+      "provider_family": "deepseek",
+      "provider": "opencode-go",
+      "model": "deepseek-v4.1-flash",
+      "effort": "max",
+      "timeout_s": 300,
+      "enabled": true
+    }
+  ],
+  "require_cross_provider_review": true,
+  "review_mode": "always",
+  "review_line_threshold": 40,
+  "healer_fallback_on": [
+    "quota_exhausted",
+    "auth_failed",
+    "deferred_offline",
+    "unavailable",
+    "timeout",
+    "invalid_response",
+    "rejected_gate",
+    "cannot_fix",
+    "failed"
+  ],
+  "max_healer_retries_per_backend": 1,
+  "max_healer_backends_per_target": 3,
+  "infra_heal": {
+    "enabled": true,
+    "allowed_files": [
+      "extract-build-config.mjs",
+      "build-server.mjs",
+      "build-desktop-main.mjs",
+      "patch-asar.mjs",
+      "inspect-asar-patches.mjs",
+      "resolve-asar.mjs",
+      "vitest-desktop-node.config.mjs"
+    ],
+    "max_changed_lines": 200,
+    "max_changed_files": 2,
+    "require_review": true
+  },
+  "soft_deadline_s": 1320,
+  "max_auto_runs_24h": 4,
+  "max_auto_patches_24h": 12,
+  "max_offline_retries": 3,
+  "offline_retry_min_gap_s": 1800,
+  "max_transient_retries": 3,
+  "transient_retry_min_gap_s": 21600,
+  "max_reboot_crash_retries": 2,
+  "max_deadline_retries": 2,
+  "ledger_max_entries": 200,
+  "ledger_retention_days": 30,
+  "backup_retain_count": 20
+}

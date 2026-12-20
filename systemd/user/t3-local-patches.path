@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch T3 Code app.asar to auto-rebuild/park local patches after updates
+
+[Path]
+PathChanged=/opt/t3code-nightly-bin/resources/app.asar
+PathChanged=/opt/t3code-bin/resources/app.asar
+Unit=t3-local-patches.service
+
+[Install]
+WantedBy=default.target

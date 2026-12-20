@@ -1,0 +1,283 @@
+{
+  "repo": "pingdotgg/t3code",
+  "base_repo_dir": "/home/frontstreet/dev/t3code",
+  "worktree_dir": "/home/frontstreet/dev/t3code-patched-nightly",
+  "pkg_dir": "/home/frontstreet/dev/t3code-local-pkg",
+  "package_name": "t3code-nightly-bin",
+  "patches": [
+    {
+      "id": "pr-50250",
+      "kind": "pr",
+      "pr": 50250,
+      "title": "fix(provider-core): providers that time out at startup recover in 30s instead of 5 minutes",
+      "verify_needles": [
+        "deferredFailure"
+      ],
+      "test_cmds": [
+        {
+          "cwd": "packages/provider-core",
+          "files": [
+            "src/server/managedProvider.test.ts"
+          ]
+        }
+      ],
+      "enabled": true
+    },
+    {
+      "id": "pr-50251",
+      "kind": "pr",
+      "pr": 50251,
+      "title": "fix(server): Antigravity PATH and usage probes honor T3CODE_ANTIGRAVITY_PROBE_TIMEOUT_MS",
+      "verify_needles": [],
+      "verify_regexes": [
+        "AntigravityInstallation\\.runExternalProbeCommand[`'\"]\\)\\(function\\*\\([^,)]+,[^,)]+,[^,)]+,[^,)]+,[^,)]+\\)",
+        "makeAntigravityUsageProbe[`'\"](?:(?!clear:)[\\s\\S]){0,6000}[`'\"]antigravity[`'\"],\\s*(?:3e4|30000|[A-Za-z_$][\\w$]*)"
+      ],
+      "test_cmds": [
+        {
+          "cwd": "apps/server",
+          "files": [
+            "src/provider/AntigravityInstallation.test.ts",
+            "src/provider/antigravityUsageLimits.test.ts",
+            "src/provider/AntigravityProvider.test.ts"
+          ]
+        }
+      ],
+      "enabled": true
+    },
+    {
+      "id": "pr-49642",
+      "kind": "pr",
+      "pr": 49642,
+      "title": "fix(antigravity): keep mid-turn steers ordered around tool steps",
+      "verify_needles": [
+        "defer_at_reply_boundary"
+      ],
+      "test_cmds": [
+        {
+          "cwd": "apps/server",
+          "files": [
+            "src/orchestration-v2/Adapters/AntigravityAdapter.test.ts"
+          ]
+        }
+      ],
+      "enabled": false,
+      "retired_reason": "disabled_by_user"
+    },
+    {
+      "id": "local-antigravity-eager-t3-mcp",
+      "kind": "patch",
+      "path": "/home/frontstreet/.config/t3-patches/local/antigravity-eager-t3-mcp.patch",
+      "title": "fix(antigravity): opt t3-code into eagerMcpServers on agy >= 1.5.26 and merge fork session _meta",
+      "verify_needles": [
+        "eagerMcpServers",
+        "antigravitySupportsEagerMcpServers"
+      ],
+      "test_cmds": [
+        {
+          "cwd": "apps/server",
+          "files": [
+            "src/provider/acp/AntigravityAcpSupport.test.ts",
+            "src/provider/acp/AcpJsonRpcConnection.test.ts",
+            "src/orchestration-v2/Adapters/AntigravityAdapter.test.ts"
+          ]
+        }
+      ],
+      "enabled": false,
+      "retired_reason": "merged_upstream",
+      "retired_in_version": "0.1.17-nightly.20261214.6235",
+      "retired_at": "2026-12-15T03:30:00+00:00",
+      "retired_note": "Superseded by upstream PR #56001 (commit e305ce735b)."
+    },
+    {
+      "id": "local-cold-start-probes",
+      "kind": "patch",
+      "path": "/home/frontstreet/.config/t3-patches/local/cold-start-probes.patch",
+      "title": "fix(probes): extend cold-start timeouts across relay, login shell, github, and providers",
+      "verify_needles": [
+        "T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS",
+        "T3CODE_RELAY_PROBE_TIMEOUT_MS",
+        "T3CODE_SLOW_LOGIN_SHELL_TIMEOUT_MS"
+      ],
+      "desktop_verify_needles": [
+        "T3CODE_SLOW_LOGIN_SHELL_TIMEOUT_MS"
+      ],
+      "verify_regexes": [
+        "[`'\"]CLAUDE_AGENT_SDK_VERSION[`'\"],\\s*[`'\"]TRANSCRIBE_LIBRARY[`'\"]",
+        "[`'\"]--no-skills[`'\"],\\s*[`'\"]--no-prompt-templates[`'\"],\\s*[`'\"]--no-themes[`'\"],\\s*[`'\"]--no-context-files[`'\"]",
+        "OpenCode workspace usage request timed out\\."
+      ],
+      "test_cmds": [
+        {
+          "cwd": "apps/server",
+          "files": [
+            "src/provider/AntigravityInstallation.test.ts",
+            "src/provider/AntigravityProvider.test.ts",
+            "src/os-jank.test.ts"
+          ]
+        },
+        {
+          "cwd": "apps/desktop",
+          "files": [
+            "src/shell/DesktopShellEnvironment.test.ts"
+          ]
+        },
+        {
+          "cwd": "packages/shared",
+          "files": [
+            "src/relayClient.test.ts"
+          ]
+        },
+        {
+          "cwd": "packages/provider-opencode",
+          "files": [
+            "src/server/openCode2Catalog.test.ts",
+            "src/server/driver.test.ts"
+          ]
+        },
+        {
+          "cwd": "packages/provider-pi",
+          "files": [
+            "src/server/mcpInjection.test.ts",
+            "src/server/status.test.ts"
+          ]
+        },
+        {
+          "cwd": "packages/source-control-github",
+          "files": [
+            "src/server/gitHubDiscovery.test.ts",
+            "src/server/GitHubCredentials.test.ts",
+            "src/server/GitHubRest.test.ts"
+          ]
+        }
+      ],
+      "enabled": false,
+      "retired_reason": "split_into_atomic_patches",
+      "retired_at": "2026-12-15T03:30:00+00:00",
+      "retired_note": "Replaced by 5 orthogonal server-only patches (local-antigravity-probe-cache, local-pi-cold-start, local-opencode-cold-start, local-relay-cold-start, local-github-cold-start)."
+    },
+    {
+      "id": "local-antigravity-probe-cache",
+      "kind": "patch",
+      "path": "/home/frontstreet/.config/t3-patches/local/antigravity-probe-cache.patch",
+      "title": "fix(antigravity): cache Antigravity CLI probe results and strip inherited env vars",
+      "verify_needles": [],
+      "verify_regexes": [
+        "[`'\"]CLAUDE_AGENT_SDK_VERSION[`'\"],\\s*[`'\"]PATH[`'\"],\\s*[`'\"]TRANSCRIBE_LIBRARY[`'\"]"
+      ],
+      "test_cmds": [
+        {
+          "cwd": "apps/server",
+          "files": [
+            "src/provider/AntigravityInstallation.test.ts",
+            "src/provider/AntigravityInstallation.local.test.ts"
+          ]
+        }
+      ],
+      "enabled": true
+    },
+    {
+      "id": "local-pi-cold-start",
+      "kind": "patch",
+      "path": "/home/frontstreet/.config/t3-patches/local/pi-cold-start.patch",
+      "title": "fix(provider-pi): disable redundant Pi CLI resource loading and honor T3CODE_PI_PROBE_TIMEOUT_MS",
+      "verify_needles": [],
+      "verify_regexes": [
+        "[`'\"]--no-skills[`'\"],\\s*[`'\"]--no-prompt-templates[`'\"],\\s*[`'\"]--no-themes[`'\"],\\s*[`'\"]--no-context-files[`'\"]"
+      ],
+      "test_cmds": [
+        {
+          "cwd": "packages/provider-pi",
+          "files": [
+            "src/server/mcpInjection.test.ts",
+            "src/server/status.test.ts",
+            "src/server/piColdStart.local.test.ts"
+          ]
+        }
+      ],
+      "enabled": true
+    },
+    {
+      "id": "local-opencode-cold-start",
+      "kind": "patch",
+      "path": "/home/frontstreet/.config/t3-patches/local/opencode-cold-start.patch",
+      "title": "fix(provider-opencode): honor T3CODE_OPENCODE_PROBE_TIMEOUT_MS across OpenCode probes",
+      "verify_needles": [],
+      "verify_regexes": [
+        "OpenCode workspace usage request timed out\\."
+      ],
+      "test_cmds": [
+        {
+          "cwd": "packages/provider-opencode",
+          "files": [
+            "src/server/openCode2Catalog.test.ts",
+            "src/server/driver.test.ts",
+            "src/server/status.test.ts",
+            "src/server/v2/OpenCode2Client.test.ts",
+            "src/server/openCodeColdStart.local.test.ts"
+          ]
+        }
+      ],
+      "enabled": true
+    },
+    {
+      "id": "local-relay-cold-start",
+      "kind": "patch",
+      "path": "/home/frontstreet/.config/t3-patches/local/relay-cold-start.patch",
+      "title": "fix(shared): honor T3CODE_RELAY_PROBE_TIMEOUT_MS for relay client probes",
+      "verify_needles": [
+        "T3CODE_RELAY_PROBE_TIMEOUT_MS"
+      ],
+      "test_cmds": [
+        {
+          "cwd": "packages/shared",
+          "files": [
+            "src/relayClient.test.ts",
+            "src/relayClient.local.test.ts"
+          ]
+        }
+      ],
+      "enabled": true
+    },
+    {
+      "id": "local-github-cold-start",
+      "kind": "patch",
+      "path": "/home/frontstreet/.config/t3-patches/local/github-cold-start.patch",
+      "title": "fix(source-control-github): honor T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS for GitHub probes",
+      "verify_needles": [
+        "T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS"
+      ],
+      "test_cmds": [
+        {
+          "cwd": "packages/source-control-github",
+          "files": [
+            "src/server/gitHubDiscovery.test.ts",
+            "src/server/GitHubCredentials.test.ts",
+            "src/server/GitHubRest.test.ts",
+            "src/server/gitHubColdStart.local.test.ts"
+          ]
+        }
+      ],
+      "enabled": true
+    },
+    {
+      "id": "pr-53936",
+      "kind": "pr",
+      "pr": 53936,
+      "title": "fix(provider-core): offer npm updates when a nested copy is outdated too",
+      "verify_needles": [],
+      "test_cmds": [
+        {
+          "cwd": "packages/provider-core",
+          "files": [
+            "src/server/maintenanceResolver.test.ts"
+          ]
+        }
+      ],
+      "enabled": false,
+      "retired_reason": "merged_upstream",
+      "retired_in_version": "0.1.16-nightly.20261212.6106",
+      "retired_at": "2026-12-12T12:25:19.958660+00:00"
+    }
+  ]
+}

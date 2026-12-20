@@ -1,0 +1,10 @@
+[Unit]
+Description=Verify T3 Code health and integrations after an update
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/t3-verify --on-update
+SuccessExitStatus=0 1 2
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7

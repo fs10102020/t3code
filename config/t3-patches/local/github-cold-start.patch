@@ -1,0 +1,401 @@
+diff --git a/packages/source-control-core/src/server/discovery.ts b/packages/source-control-core/src/server/discovery.ts
+index db1e296e01..ff2194af72 100644
+--- a/packages/source-control-core/src/server/discovery.ts
++++ b/packages/source-control-core/src/server/discovery.ts
+@@ -91,8 +91,24 @@ const DEFAULT_PROBE_TIMEOUT_MS = 5_000;
+ /** An API host that stalls must not hold the whole discovery answer behind it. */
+ const API_PROBE_TIMEOUT = "3 seconds";
+ 
+-function probeTimeoutMs(spec: SourceControlCliDiscoverySpec): number {
+-  return spec.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
++export function resolveSourceControlProbeTimeoutMs(
++  defaultTimeoutMs: number,
++  environment: NodeJS.ProcessEnv = process.env,
++): number {
++  const timeoutMs = Number(environment.T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS);
++  return Number.isInteger(timeoutMs) && timeoutMs > defaultTimeoutMs && timeoutMs <= 2_147_483_647
++    ? timeoutMs
++    : defaultTimeoutMs;
++}
++
++function probeTimeoutMs(
++  spec: SourceControlCliDiscoverySpec,
++  environment: NodeJS.ProcessEnv = process.env,
++): number {
++  return resolveSourceControlProbeTimeoutMs(
++    spec.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS,
++    environment,
++  );
+ }
+ 
+ interface DiscoveryProbeResult {
+@@ -211,18 +227,19 @@ export const isExecutableOnPath = Effect.fnUntraced(function* (executable: strin
+   return path !== undefined;
+ });
+ 
+-function probeCli(input: {
++const probeCli = Effect.fn("SourceControlDiscovery.probeCli")(function* (input: {
+   readonly spec: SourceControlCliDiscoverySpec;
+   readonly process: SourceControlHost.SourceControlHost["Service"]["process"];
+   readonly cwd: string;
+-}): Effect.Effect<DiscoveryProbeResult> {
+-  return input.process
++}): Effect.fn.Return<DiscoveryProbeResult> {
++  const environment = yield* HostProcess.Environment;
++  return yield* input.process
+     .run({
+       operation: "source-control.discovery.probe",
+       command: input.spec.executable,
+       args: input.spec.versionArgs,
+       cwd: input.cwd,
+-      timeoutMs: probeTimeoutMs(input.spec),
++      timeoutMs: probeTimeoutMs(input.spec, environment),
+       maxOutputBytes: 8_000,
+       appendTruncationMarker: true,
+     })
+@@ -255,7 +272,7 @@ function probeCli(input: {
+         }),
+       ),
+     );
+-}
++});
+ 
+ export function probeSourceControlProvider(input: {
+   readonly spec: SourceControlProviderDiscoverySpec;
+@@ -296,7 +313,7 @@ export function probeSourceControlProvider(input: {
+         cwd: input.cwd,
+         ...(spec.probeEnv ? { env: spec.probeEnv(args, environment) } : {}),
+         allowNonZeroExit: true,
+-        timeoutMs: probeTimeoutMs(spec),
++        timeoutMs: probeTimeoutMs(spec, environment),
+         maxOutputBytes: 8_000,
+         appendTruncationMarker: true,
+       })
+@@ -457,7 +474,7 @@ function refineWithSpec(input: {
+         cwd: input.cwd,
+         ...(spec.probeEnv ? { env: spec.probeEnv(args, environment) } : {}),
+         allowNonZeroExit: true,
+-        timeoutMs: probeTimeoutMs(spec),
++        timeoutMs: probeTimeoutMs(spec, environment),
+         maxOutputBytes: 8_000,
+         appendTruncationMarker: true,
+       }),
+diff --git a/packages/source-control-github/src/server/GitHubCredentials.ts b/packages/source-control-github/src/server/GitHubCredentials.ts
+index 41203126cb..56f308adae 100644
+--- a/packages/source-control-github/src/server/GitHubCredentials.ts
++++ b/packages/source-control-github/src/server/GitHubCredentials.ts
+@@ -1,3 +1,4 @@
++import { resolveSourceControlProbeTimeoutMs } from "@t3tools/source-control-core/server/discovery";
+ import { normalizeHost } from "@t3tools/source-control-core/server/pullRequestUtils";
+ import * as Cache from "effect/Cache";
+ import * as Context from "effect/Context";
+@@ -221,7 +222,7 @@ export const make = Effect.gen(function* () {
+           GH_ENTERPRISE_TOKEN: "",
+           GITHUB_ENTERPRISE_TOKEN: "",
+         },
+-        timeoutMs: 10_000,
++        timeoutMs: resolveSourceControlProbeTimeoutMs(10_000, environment),
+         concurrency: GH_PROCESS_CONCURRENCY,
+       })
+       .pipe(
+@@ -253,7 +254,7 @@ export const make = Effect.gen(function* () {
+         args: ["config", "get", "user", "--host", host],
+         cwd: workingDirectory,
+         env: { GH_DEBUG: "", GH_PROMPT_DISABLED: "1" },
+-        timeoutMs: 3_000,
++        timeoutMs: resolveSourceControlProbeTimeoutMs(3_000, environment),
+         concurrency: GH_PROCESS_CONCURRENCY,
+       })
+       .pipe(
+diff --git a/packages/source-control-github/src/server/GitHubHttpClient.ts b/packages/source-control-github/src/server/GitHubHttpClient.ts
+index 03e1ba0860..98b68069b7 100644
+--- a/packages/source-control-github/src/server/GitHubHttpClient.ts
++++ b/packages/source-control-github/src/server/GitHubHttpClient.ts
+@@ -1,4 +1,5 @@
+ import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient";
++import { resolveSourceControlProbeTimeoutMs } from "@t3tools/source-control-core/server/discovery";
+ import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
+ import * as HostProcess from "@t3tools/shared/HostProcess";
+ import * as Effect from "effect/Effect";
+@@ -15,6 +16,7 @@ export const layer = Layer.effect(
+     const fallback = yield* HttpClient.HttpClient;
+     const host = yield* SourceControlHost.SourceControlHost;
+     const cwd = yield* HostProcess.WorkingDirectory;
++    const environment = yield* HostProcess.Environment;
+     const socketPath = yield* host.process
+       .run({
+         operation: "GitHubHttpClient.config",
+@@ -22,7 +24,7 @@ export const layer = Layer.effect(
+         args: ["config", "get", "http_unix_socket"],
+         cwd,
+         env: { GH_DEBUG: "", GH_PROMPT_DISABLED: "1" },
+-        timeoutMs: 10_000,
++        timeoutMs: resolveSourceControlProbeTimeoutMs(10_000, environment),
+         concurrency: GH_PROCESS_CONCURRENCY,
+       })
+       .pipe(
+diff --git a/packages/source-control-github/src/server/gitHubColdStart.local.test.ts b/packages/source-control-github/src/server/gitHubColdStart.local.test.ts
+new file mode 100644
+index 0000000000..f198556dbf
+--- /dev/null
++++ b/packages/source-control-github/src/server/gitHubColdStart.local.test.ts
+@@ -0,0 +1,259 @@
++import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
++import { afterEach, assert, beforeEach, describe, expect, it, vi } from "@effect/vitest";
++import { DEFAULT_SERVER_SETTINGS, SourceControlProviderKind } from "@t3tools/contracts";
++import * as HostProcess from "@t3tools/shared/HostProcess";
++import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
++import { SpawnExecutableResolution } from "@t3tools/shared/shell";
++import {
++  probeSourceControlProvider,
++  resolveSourceControlProbeTimeoutMs,
++  type SourceControlCliDiscoverySpec,
++} from "@t3tools/source-control-core/server/discovery";
++import type * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
++import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
++import * as Effect from "effect/Effect";
++import * as FileSystem from "effect/FileSystem";
++import * as Layer from "effect/Layer";
++import * as Option from "effect/Option";
++import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
++import { ChildProcessSpawner } from "effect/process";
++
++import * as GitHubCredentials from "./GitHubCredentials.ts";
++import * as GitHubHttpClient from "./GitHubHttpClient.ts";
++
++const TOKEN_VARIABLES = [
++  "GH_TOKEN",
++  "GITHUB_TOKEN",
++  "GH_ENTERPRISE_TOKEN",
++  "GITHUB_ENTERPRISE_TOKEN",
++] as const;
++
++const json = (body: unknown, status = 200) =>
++  new Response(JSON.stringify(body), {
++    status,
++    headers: { "content-type": "application/json" },
++  });
++
++function credentialsHarness(environment: NodeJS.ProcessEnv) {
++  const timeouts: Array<{ readonly operation: string; readonly timeoutMs: number | undefined }> =
++    [];
++  const run: SourceControlHost.SourceControlHost["Service"]["process"]["run"] = (input) =>
++    Effect.sync(() => {
++      timeouts.push({ operation: input.operation, timeoutMs: input.timeoutMs });
++      if (input.args[0] === "config") {
++        return {
++          exitCode: ChildProcessSpawner.ExitCode(0),
++          stdout: "personal\n",
++          stderr: "",
++          stdoutTruncated: false,
++          stderrTruncated: false,
++        };
++      }
++      return {
++        exitCode: ChildProcessSpawner.ExitCode(0),
++        stdout: "active-token\n",
++        stderr: "",
++        stdoutTruncated: false,
++        stderrTruncated: false,
++      };
++    });
++  const layer = GitHubCredentials.layer.pipe(
++    Layer.provide(Layer.succeed(HostProcess.Environment, environment)),
++    Layer.provideMerge(
++      TestSourceControlHost.layer({
++        settings: applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
++          sourceControlHosts: { github: { hosts: {}, tokens: {} } },
++        }),
++        process: { run },
++      }),
++    ),
++    Layer.provide(NodeCrypto.layer),
++    Layer.provide(FileSystem.layerNoop({})),
++    Layer.provide(
++      Layer.succeed(
++        HttpClient.HttpClient,
++        HttpClient.make((request) => Effect.die(`Unexpected request to ${request.url}`)),
++      ),
++    ),
++  );
++  return { layer, timeouts };
++}
++
++describe("GitHub / source-control cold-start local hardening", () => {
++  beforeEach(() => {
++    for (const name of TOKEN_VARIABLES) vi.stubEnv(name, "");
++  });
++  afterEach(() => {
++    vi.unstubAllEnvs();
++  });
++
++  it("extends source-control CLI timeouts via T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS without shortening", () => {
++    for (const defaultMs of [3_000, 5_000, 10_000] as const) {
++      assert.strictEqual(resolveSourceControlProbeTimeoutMs(defaultMs, {}), defaultMs);
++      assert.strictEqual(
++        resolveSourceControlProbeTimeoutMs(defaultMs, {
++          T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS: String(defaultMs + 1),
++        }),
++        defaultMs + 1,
++      );
++      assert.strictEqual(
++        resolveSourceControlProbeTimeoutMs(defaultMs, {
++          T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS: "2147483647",
++        }),
++        2_147_483_647,
++      );
++      for (const bad of [
++        "",
++        "   ",
++        "0",
++        "-5",
++        "NaN",
++        "Infinity",
++        "abc",
++        "5000.5",
++        "2147483648",
++        String(defaultMs),
++        String(defaultMs - 1),
++      ]) {
++        const resolved = resolveSourceControlProbeTimeoutMs(defaultMs, {
++          T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS: bad,
++        });
++        assert.strictEqual(resolved, defaultMs);
++        assert.isAtLeast(resolved, defaultMs);
++      }
++    }
++  });
++
++  it.effect.each([
++    { label: "default", env: {}, expectedTimeoutMs: 5_000 },
++    {
++      label: "extended",
++      env: { T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS: "60000" },
++      expectedTimeoutMs: 60_000,
++    },
++    {
++      label: "non-shortening",
++      env: { T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS: "2000" },
++      expectedTimeoutMs: 5_000,
++    },
++  ] as const)(
++    "propagates uncapped T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS to CLI discovery probes ($label)",
++    ({ env, expectedTimeoutMs }) =>
++      Effect.gen(function* () {
++        const recorded: Array<{
++          readonly operation: string;
++          readonly timeoutMs: number | undefined;
++        }> = [];
++        const spec: SourceControlCliDiscoverySpec = {
++          type: "cli",
++          kind: SourceControlProviderKind.make("github"),
++          label: "GitHub",
++          installHint: "install gh",
++          executable: "gh",
++          versionArgs: ["--version"],
++          authArgs: ["auth", "status"],
++          parseAuth: () => ({
++            status: "authenticated",
++            account: Option.none(),
++            host: Option.none(),
++            detail: Option.none(),
++          }),
++        };
++        const process: SourceControlHost.SourceControlHost["Service"]["process"] = {
++          run: (input) =>
++            Effect.sync(() => {
++              recorded.push({ operation: input.operation, timeoutMs: input.timeoutMs });
++              return TestSourceControlHost.processOutput("gh version 2.60.0\n");
++            }),
++        };
++        const item = yield* probeSourceControlProvider({ spec, process, cwd: "/repo" }).pipe(
++          Effect.provideService(HostProcess.Environment, env),
++          Effect.provideService(SpawnExecutableResolution, () => "/usr/bin/gh"),
++        );
++        expect(item.status).toBe("available");
++        expect(recorded).toEqual([
++          { operation: "source-control.discovery.probe", timeoutMs: expectedTimeoutMs },
++          { operation: "source-control.discovery.auth", timeoutMs: expectedTimeoutMs },
++        ]);
++      }),
++  );
++
++  it.effect.each([
++    {
++      label: "default",
++      environment: {},
++      expectedActiveTimeoutMs: 3_000,
++      expectedGetTimeoutMs: 10_000,
++    },
++    {
++      label: "extended",
++      environment: { T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS: "60000" },
++      expectedActiveTimeoutMs: 60_000,
++      expectedGetTimeoutMs: 60_000,
++    },
++    {
++      label: "non-shortening",
++      environment: { T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS: "5000" },
++      expectedActiveTimeoutMs: 5_000,
++      expectedGetTimeoutMs: 10_000,
++    },
++  ] as const)(
++    "honors T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS without a 20s cap on activeAccount/get ($label)",
++    ({ environment, expectedActiveTimeoutMs, expectedGetTimeoutMs }) => {
++      const { layer, timeouts } = credentialsHarness(environment);
++      return Effect.gen(function* () {
++        const credentials = yield* GitHubCredentials.GitHubCredentials;
++        yield* credentials.get("github.com");
++        expect(timeouts).toEqual([
++          { operation: "GitHubCredentials.activeAccount", timeoutMs: expectedActiveTimeoutMs },
++          { operation: "GitHubCredentials.get", timeoutMs: expectedGetTimeoutMs },
++        ]);
++      }).pipe(Effect.provide(layer));
++    },
++  );
++
++  it.effect.each([
++    { label: "default", env: {}, expectedTimeoutMs: 10_000 },
++    {
++      label: "extended",
++      env: { T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS: "60000" },
++      expectedTimeoutMs: 60_000,
++    },
++    {
++      label: "non-shortening",
++      env: { T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS: "5000" },
++      expectedTimeoutMs: 10_000,
++    },
++  ] as const)(
++    "honors T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS without a 20s cap on gh config ($label)",
++    ({ env, expectedTimeoutMs }) => {
++      const recordedTimeouts: Array<number | undefined> = [];
++      const fallback = Layer.succeed(
++        HttpClient.HttpClient,
++        HttpClient.make((request) =>
++          Effect.succeed(HttpClientResponse.fromWeb(request, json({ login: "ok" }))),
++        ),
++      );
++      const host = TestSourceControlHost.layer({
++        process: {
++          run: (input) => {
++            recordedTimeouts.push(input.timeoutMs);
++            return Effect.succeed(TestSourceControlHost.processOutput("\n"));
++          },
++        },
++      });
++      return Effect.gen(function* () {
++        const api = yield* HttpClient.HttpClient;
++        yield* api.execute(HttpClientRequest.get("https://api.github.com/user"));
++        expect(recordedTimeouts).toEqual([expectedTimeoutMs]);
++      }).pipe(
++        Effect.provide(
++          GitHubHttpClient.layer.pipe(
++            Layer.provide(Layer.succeed(HostProcess.Environment, env)),
++            Layer.provide(Layer.merge(host, fallback)),
++          ),
++        ),
++      );
++    },
++  );
++});

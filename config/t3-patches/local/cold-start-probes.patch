@@ -1,0 +1,2298 @@
+diff --git a/apps/desktop/src/shell/DesktopShellEnvironment.test.ts b/apps/desktop/src/shell/DesktopShellEnvironment.test.ts
+index 1adead63b33..cdba8d6175a 100644
+--- a/apps/desktop/src/shell/DesktopShellEnvironment.test.ts
++++ b/apps/desktop/src/shell/DesktopShellEnvironment.test.ts
+@@ -724,6 +724,110 @@ describe("DesktopShellEnvironment", () => {
+     }),
+   );
+ 
++  it("resolves T3CODE_SLOW_LOGIN_SHELL_TIMEOUT_MS only when extending above the default", () => {
++    for (const defaultMs of [5_000, 20_000, 120_000] as const) {
++      assert.equal(
++        DesktopShellEnvironment.resolveSlowLoginShellTimeoutMs(defaultMs, {}),
++        defaultMs,
++      );
++      assert.equal(
++        DesktopShellEnvironment.resolveSlowLoginShellTimeoutMs(defaultMs, {
++          T3CODE_SLOW_LOGIN_SHELL_TIMEOUT_MS: String(defaultMs + 1),
++        }),
++        defaultMs + 1,
++      );
++      assert.equal(
++        DesktopShellEnvironment.resolveSlowLoginShellTimeoutMs(defaultMs, {
++          T3CODE_SLOW_LOGIN_SHELL_TIMEOUT_MS: "2147483647",
++        }),
++        2_147_483_647,
++      );
++      for (const nonExtendingOrBad of [
++        "",
++        "   ",
++        "0",
++        "-5",
++        "NaN",
++        "Infinity",
++        "abc",
++        "30000.5",
++        "2147483648",
++        String(defaultMs),
++        String(defaultMs - 1),
++      ]) {
++        const resolved = DesktopShellEnvironment.resolveSlowLoginShellTimeoutMs(defaultMs, {
++          T3CODE_SLOW_LOGIN_SHELL_TIMEOUT_MS: nonExtendingOrBad,
++        });
++        assert.equal(resolved, defaultMs);
++        assert.isAtLeast(resolved, defaultMs);
++      }
++    }
++  });
++
++  it.effect.each([
++    {
++      label: "extended",
++      override: "45000",
++      probeDelay: "30 seconds",
++      adjustBy: "35 seconds",
++      expectedFound: true,
++    },
++    {
++      label: "default",
++      override: undefined,
++      probeDelay: "30 seconds",
++      adjustBy: "23 seconds",
++      expectedFound: false,
++    },
++    {
++      label: "non-shortening",
++      override: "5000",
++      probeDelay: "12 seconds",
++      adjustBy: "15 seconds",
++      expectedFound: true,
++    },
++  ] as const)(
++    "honors T3CODE_SLOW_LOGIN_SHELL_TIMEOUT_MS during startup probe ($label)",
++    ({ override, probeDelay, adjustBy, expectedFound }) =>
++      Effect.gen(function* () {
++        const env: NodeJS.ProcessEnv = {
++          SHELL: "/bin/zsh",
++          PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
++          ...(override === undefined ? {} : { T3CODE_SLOW_LOGIN_SHELL_TIMEOUT_MS: override }),
++        };
++        const output = envOutput({ PATH: "/opt/homebrew/bin:/usr/bin" });
++        const started = yield* Deferred.make<void>();
++        let shellProbes = 0;
++        yield* runShellEnvironment({
++          env,
++          platform: "darwin",
++          handler: () => "",
++          processSpawner: ChildProcessSpawner.make((command) => {
++            if (command._tag !== "StandardCommand" || command.command !== "/bin/zsh") {
++              return Effect.succeed(makeProcess(""));
++            }
++            shellProbes += 1;
++            return Deferred.succeed(started, undefined).pipe(
++              Effect.as(makeSlowProcess(output, probeDelay)),
++            );
++          }),
++          use: (service) =>
++            Effect.gen(function* () {
++              yield* service.installIntoProcess;
++              yield* Deferred.await(started);
++              yield* TestClock.adjust(adjustBy);
++              assert.equal(yield* service.awaitUserShellDiscovery, expectedFound);
++              return true;
++            }),
++        }).pipe(Effect.provide(Logger.layer([])));
++
++        assert.equal(shellProbes, 1);
++        if (expectedFound) {
++          assert.equal(env.PATH, "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin");
++        }
++      }),
++  );
++
+   // The inherited PATH already holds the platform's absolute fallback dirs, so each
+   // case only depends on whether the fixture HOME has ~/.local/bin, not on this host.
+   it.effect.each([{ platform: "darwin", brewBin: "/opt/homebrew/bin" }] as const)(
+diff --git a/apps/desktop/src/shell/DesktopShellEnvironment.ts b/apps/desktop/src/shell/DesktopShellEnvironment.ts
+index 47f791a7e4f..fde82142b39 100644
+--- a/apps/desktop/src/shell/DesktopShellEnvironment.ts
++++ b/apps/desktop/src/shell/DesktopShellEnvironment.ts
+@@ -146,8 +146,20 @@ const ANDROID_SDK_ENV_NAMES = ["ANDROID_HOME", "ANDROID_SDK_ROOT"] as const;
+ const FALLBACK_LC_CTYPE = "en_US.UTF-8";
+ const WINDOWS_SHELL_CANDIDATES = ["pwsh.exe", "powershell.exe"] as const;
+ const LOGIN_SHELL_TIMEOUT = Duration.seconds(5);
++const SLOW_LOGIN_SHELL_TIMEOUT_MS = 20_000;
++const RETRY_LOGIN_SHELL_TIMEOUT_MS = 2 * 60_000;
+ // A profile can be slow only while the machine boots; one longer wait covers it.
+-const SLOW_LOGIN_SHELL_TIMEOUT = Duration.seconds(20);
++const SLOW_LOGIN_SHELL_TIMEOUT = Duration.millis(SLOW_LOGIN_SHELL_TIMEOUT_MS);
++
++export function resolveSlowLoginShellTimeoutMs(
++  defaultTimeoutMs: number = SLOW_LOGIN_SHELL_TIMEOUT_MS,
++  environment: NodeJS.ProcessEnv = {},
++): number {
++  const timeoutMs = Number(environment.T3CODE_SLOW_LOGIN_SHELL_TIMEOUT_MS);
++  return Number.isInteger(timeoutMs) && timeoutMs > defaultTimeoutMs && timeoutMs <= 2_147_483_647
++    ? timeoutMs
++    : defaultTimeoutMs;
++}
+ const LAUNCHCTL_TIMEOUT = Duration.seconds(2);
+ const PROCESS_TERMINATE_GRACE = Duration.seconds(1);
+ const STARTUP_PROBE: ProbeBudget = {
+@@ -852,14 +864,26 @@ export const make = Effect.gen(function* () {
+     Effect.provideService(FileSystem.FileSystem, fileSystem),
+     Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+   );
+-  const refresh = probe(STARTUP_PROBE).pipe(
++  const startupProbe: ProbeBudget = {
++    ...STARTUP_PROBE,
++    slowTimeout: Duration.millis(
++      resolveSlowLoginShellTimeoutMs(SLOW_LOGIN_SHELL_TIMEOUT_MS, inherited),
++    ),
++  };
++  const retryProbe: ProbeBudget = {
++    ...RETRY_PROBE,
++    timeout: Duration.millis(
++      resolveSlowLoginShellTimeoutMs(RETRY_LOGIN_SHELL_TIMEOUT_MS, inherited),
++    ),
++  };
++  const refresh = probe(startupProbe).pipe(
+     Effect.onExit((exit) => Deferred.done(discovered, exit)),
+     Effect.flatMap((discovery) =>
+       settled(discovery)
+         ? Effect.void
+         : Effect.sleep(DISCOVERY_RETRY_DELAY).pipe(
+             Effect.andThen(
+-              probe(RETRY_PROBE).pipe(
++              probe(retryProbe).pipe(
+                 Effect.repeat({
+                   until: settled,
+                   schedule: Schedule.spaced(DISCOVERY_RETRY_DELAY),
+diff --git a/apps/server/src/os-jank.test.ts b/apps/server/src/os-jank.test.ts
+index a93c816cf19..3011e8ef395 100644
+--- a/apps/server/src/os-jank.test.ts
++++ b/apps/server/src/os-jank.test.ts
+@@ -8,7 +8,7 @@ import * as FileSystem from "effect/FileSystem";
+ import * as NodeChildProcess from "node:child_process";
+ import { assert, vi } from "vite-plus/test";
+ 
+-import { fixPath, refreshWindowsPath } from "./os-jank.ts";
++import { fixPath, refreshWindowsPath, resolveSlowLoginShellTimeoutMs } from "./os-jank.ts";
+ 
+ vi.mock("node:child_process", { spy: true });
+ 
+@@ -120,6 +120,76 @@ effectIt.effect("waits longer for a login shell that times out at startup", () =
+   ),
+ );
+ 
++effectIt.effect(
++  "extends slow login shell timeout with T3CODE_SLOW_LOGIN_SHELL_TIMEOUT_MS without shortening",
++  () =>
++    Effect.acquireUseRelease(
++      Effect.sync(() => {
++        const timeouts: Array<number | undefined> = [];
++        const spy = vi
++          .spyOn(NodeChildProcess, "execFileSync")
++          .mockImplementation((file, _args, options) => {
++            timeouts.push(options?.timeout);
++            if ((options?.timeout ?? 0) < 45_000) throw timedOut(String(file));
++            return "__T3CODE_ENV_PATH_START__\n/opt/tools/bin\n__T3CODE_ENV_PATH_END__\n";
++          });
++        return { spy, timeouts };
++      }),
++      ({ timeouts }) =>
++        Effect.gen(function* () {
++          assert.equal(resolveSlowLoginShellTimeoutMs({}), 20_000);
++          assert.equal(
++            resolveSlowLoginShellTimeoutMs({ T3CODE_SLOW_LOGIN_SHELL_TIMEOUT_MS: "20001" }),
++            20_001,
++          );
++          assert.equal(
++            resolveSlowLoginShellTimeoutMs({ T3CODE_SLOW_LOGIN_SHELL_TIMEOUT_MS: "60000" }),
++            60_000,
++          );
++          assert.equal(
++            resolveSlowLoginShellTimeoutMs({ T3CODE_SLOW_LOGIN_SHELL_TIMEOUT_MS: "2147483647" }),
++            2_147_483_647,
++          );
++          for (const nonExtendingOrBad of [
++            "",
++            "   ",
++            "0",
++            "-5",
++            "NaN",
++            "Infinity",
++            "abc",
++            "5000",
++            "20000",
++            "20000.5",
++            "2147483648",
++          ]) {
++            assert.equal(
++              resolveSlowLoginShellTimeoutMs({
++                T3CODE_SLOW_LOGIN_SHELL_TIMEOUT_MS: nonExtendingOrBad,
++              }),
++              20_000,
++            );
++          }
++
++          const env: NodeJS.ProcessEnv = {
++            SHELL: "/bin/zsh",
++            PATH: "/usr/bin",
++            T3CODE_SLOW_LOGIN_SHELL_TIMEOUT_MS: "60000",
++          };
++
++          yield* fixPath().pipe(
++            Effect.provideService(HostProcess.Platform, "linux"),
++            Effect.provideService(HostProcess.Environment, env),
++            Effect.provide(NodeServices.layer),
++          );
++
++          assert.equal(env.PATH, "/opt/tools/bin:/usr/bin");
++          assert.equal(timeouts.at(-1), 60_000);
++        }),
++      ({ spy }) => Effect.sync(() => spy.mockRestore()),
++    ),
++);
++
+ effectIt.effect("replaces a Path-spelled Windows PATH instead of adding a second key", () =>
+   Effect.gen(function* () {
+     const env: NodeJS.ProcessEnv = { Path: "C:\\Windows" };
+diff --git a/apps/server/src/os-jank.ts b/apps/server/src/os-jank.ts
+index 07c05f50d3c..65d72e1d425 100644
+--- a/apps/server/src/os-jank.ts
++++ b/apps/server/src/os-jank.ts
+@@ -43,11 +43,23 @@ const LOGIN_SHELL_ENV_NAMES = [
+ const LOGIN_SHELL_TIMEOUT = Duration.seconds(5);
+ const SLOW_LOGIN_SHELL_TIMEOUT_MS = 20_000;
+ 
+-function readSlowLoginShellEnvironment(shell: string): Partial<Record<string, string>> {
++export function resolveSlowLoginShellTimeoutMs(environment: NodeJS.ProcessEnv = {}): number {
++  const timeoutMs = Number(environment.T3CODE_SLOW_LOGIN_SHELL_TIMEOUT_MS);
++  return Number.isInteger(timeoutMs) &&
++    timeoutMs > SLOW_LOGIN_SHELL_TIMEOUT_MS &&
++    timeoutMs <= 2_147_483_647
++    ? timeoutMs
++    : SLOW_LOGIN_SHELL_TIMEOUT_MS;
++}
++
++function readSlowLoginShellEnvironment(
++  shell: string,
++  environment: NodeJS.ProcessEnv,
++): Partial<Record<string, string>> {
+   return readEnvironmentFromLoginShell(shell, LOGIN_SHELL_ENV_NAMES, (file, args, options) =>
+     NodeChildProcess.execFileSync(file, args, {
+       ...options,
+-      timeout: SLOW_LOGIN_SHELL_TIMEOUT_MS,
++      timeout: resolveSlowLoginShellTimeoutMs(environment),
+     }),
+   );
+ }
+@@ -109,7 +121,7 @@ function hydratePosixPath(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): vo
+       if (!waitedForSlowShell && (error as NodeJS.ErrnoException | null)?.code === "ETIMEDOUT") {
+         waitedForSlowShell = true;
+         try {
+-          shellEnvironment = readSlowLoginShellEnvironment(shell);
++          shellEnvironment = readSlowLoginShellEnvironment(shell, env);
+         } catch (retryError) {
+           logPathHydrationWarning(
+             `Failed to read PATH from slow login shell ${shell}.`,
+diff --git a/apps/server/src/provider/AntigravityInstallation.test.ts b/apps/server/src/provider/AntigravityInstallation.test.ts
+index 162c0031cd5..a9e2c44a439 100644
+--- a/apps/server/src/provider/AntigravityInstallation.test.ts
++++ b/apps/server/src/provider/AntigravityInstallation.test.ts
+@@ -107,6 +107,7 @@ interface HarnessOptions {
+   readonly nativeVersion?: string;
+   readonly nativeManifest?: (manifest: { version: string; url: string; sha512: string }) => unknown;
+   readonly beforeManifest?: Effect.Effect<void>;
++  readonly environment?: NodeJS.ProcessEnv;
+   readonly updateChecksEnabled?: Effect.Effect<boolean>;
+ }
+ 
+@@ -183,7 +184,10 @@ const makeHarness = Effect.fn("test.makeAntigravityInstallation")(function* (
+     Effect.provideService(FileSystem.FileSystem, trackedFs),
+     Effect.provideService(HostProcess.Platform, platform),
+     Effect.provideService(HostProcess.Architecture, arch),
+-    Effect.provideService(HostProcess.Environment, { PATH: options.path ?? "" }),
++    Effect.provideService(
++      HostProcess.Environment,
++      options.environment ?? { PATH: options.path ?? "" },
++    ),
+     Effect.provideService(ModelManifest.ModelManifest, {
+       current: options.manifest ?? Effect.succeed(ModelManifest.BUNDLED_MODEL_MANIFEST),
+       refresh: Effect.succeed(ModelManifest.BUNDLED_MODEL_MANIFEST),
+@@ -1224,6 +1228,99 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("Antigravity inst
+       }),
+   );
+ 
++  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
++    "keeps native persisted probe cache warm when process.env mutates after startup",
++    () =>
++      Effect.gen(function* () {
++        const fs = yield* FileSystem.FileSystem;
++        const path = yield* Path.Path;
++        const baseDir = yield* fs
++          .makeTempDirectoryScoped({ prefix: "t3-agy-env-mutation-" })
++          .pipe(Effect.flatMap((directory) => fs.realPath(directory)));
++        const binDir = path.join(baseDir, "bin");
++        const agyPath = path.join(binDir, "agy");
++        yield* fs.makeDirectory(binDir);
++        yield* fs.writeFileString(agyPath, "\x7fELF-native-agy", { mode: 0o755 });
++
++        let spawns = 0;
++        const spawner = ChildProcessSpawner.make((command) => {
++          if (command._tag !== "StandardCommand") return Effect.die("unexpected command");
++          spawns += 1;
++          const isVersion = command.args[0] === "--version";
++          return Effect.succeed(
++            ChildProcessSpawner.makeHandle({
++              pid: ChildProcessSpawner.ProcessId(1010),
++              stdin: Sink.drain,
++              stdout: Stream.fromIterable([
++                new TextEncoder().encode(isVersion ? "1.5.27\n" : "acp\n"),
++              ]),
++              stderr: Stream.empty,
++              all: Stream.empty,
++              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
++              exitStatus: Effect.succeed({ _tag: "Exited", code: ChildProcessSpawner.ExitCode(0) }),
++              isRunning: Effect.succeed(false),
++              kill: () => Effect.void,
++              unref: Effect.succeed(Effect.void),
++              getInputFd: () => Sink.drain,
++              getOutputFd: () => Stream.empty,
++            }),
++          );
++        });
++
++        const liveHostEnv: NodeJS.ProcessEnv = { PATH: binDir, HOME: baseDir };
++        const driverEnvBeforeMutation: NodeJS.ProcessEnv = { ...liveHostEnv };
++        const { installation: first } = yield* makeHarness({
++          baseDir,
++          spawner,
++          environment: liveHostEnv,
++        });
++        // Simulate @anthropic-ai/claude-agent-sdk mutating global process.env mid-session.
++        liveHostEnv.CLAUDE_AGENT_SDK_VERSION = "0.3.321";
++        expect(yield* first.resolve(undefined, driverEnvBeforeMutation)).toMatchObject({
++          source: "path",
++          executablePath: agyPath,
++          version: "1.5.27",
++        });
++        expect(spawns).toBe(2);
++
++        // Next boot: global process.env does NOT have CLAUDE_AGENT_SDK_VERSION yet; must HIT disk cache.
++        const nextBootHostEnv: NodeJS.ProcessEnv = { PATH: binDir, HOME: baseDir };
++        const { installation: second } = yield* makeHarness({
++          baseDir,
++          spawner,
++          environment: nextBootHostEnv,
++        });
++        expect(yield* second.resolve(undefined, { ...nextBootHostEnv })).toMatchObject({
++          source: "path",
++          executablePath: agyPath,
++          version: "1.5.27",
++        });
++        expect(spawns).toBe(2);
++
++        // Recreating a driver AFTER Claude SDK mutates process.env must still hit the same cache.
++        const postMutationDriverEnv: NodeJS.ProcessEnv = {
++          ...nextBootHostEnv,
++          CLAUDE_AGENT_SDK_VERSION: "0.3.321",
++        };
++        expect(yield* second.resolve(undefined, postMutationDriverEnv)).toMatchObject({
++          source: "path",
++          executablePath: agyPath,
++          version: "1.5.27",
++        });
++        expect(spawns).toBe(2);
++
++        // Non-AppImage builds pass liveHostEnv directly (env === environment); late mutations
++        // on liveHostEnv must still short-circuit envHash to null and hit cache.
++        nextBootHostEnv.UNRELATED_LATE_RUNTIME_VAR = "1";
++        expect(yield* second.resolve(undefined, nextBootHostEnv)).toMatchObject({
++          source: "path",
++          executablePath: agyPath,
++          version: "1.5.27",
++        });
++        expect(spawns).toBe(2);
++      }),
++  );
++
+   it.effect("keeps leased releases available while new sessions resolve the new release", () =>
+     Effect.gen(function* () {
+       const manifestEntered = yield* Deferred.make<void>();
+diff --git a/apps/server/src/provider/AntigravityInstallation.ts b/apps/server/src/provider/AntigravityInstallation.ts
+index 2c7060bbe8f..952b0e13744 100644
+--- a/apps/server/src/provider/AntigravityInstallation.ts
++++ b/apps/server/src/provider/AntigravityInstallation.ts
+@@ -10,6 +10,7 @@ import {
+   type ProviderInstallState,
+   type ServerProviderCompatibilityAdvisory,
+ } from "@t3tools/contracts";
++import { stripAppImageRuntimeEnv } from "@t3tools/shared/appImageRuntimeEnv";
+ import * as HostProcess from "@t3tools/shared/HostProcess";
+ import { resolveNodeExecutable, nodeRuntimeUnavailableMessage } from "@t3tools/shared/nodeRuntime";
+ import { resolveCommandPath, resolveSpawnCommand } from "@t3tools/shared/shell";
+@@ -193,6 +194,12 @@ function parseAntigravityCliVersion(output: string): string | null {
+   return match?.[1] ?? null;
+ }
+ 
++// Cross-provider/runtime in-process env mutations that never affect native CLI version probes.
++const NON_OVERRIDE_NATIVE_PROBE_ENV_KEYS = new Set([
++  "CLAUDE_AGENT_SDK_VERSION",
++  "TRANSCRIBE_LIBRARY",
++]);
++
+ /** Hashes `env`, or only the keys that differ from `base`; null when nothing differs. */
+ function hashProbeEnvironment(env: NodeJS.ProcessEnv, base?: NodeJS.ProcessEnv): string | null {
+   if (env === base) return null;
+@@ -201,7 +208,8 @@ function hashProbeEnvironment(env: NodeJS.ProcessEnv, base?: NodeJS.ProcessEnv):
+     base === undefined
+       ? Object.keys(env)
+       : [...new Set([...Reflect.ownKeys(base), ...Reflect.ownKeys(env)])].filter(
+-          (key): key is string => typeof key === "string",
++          (key): key is string =>
++            typeof key === "string" && !NON_OVERRIDE_NATIVE_PROBE_ENV_KEYS.has(key),
+         );
+   const entries = keys
+     .filter((key) => (base === undefined ? env[key] !== undefined : env[key] !== base[key]))
+@@ -236,6 +244,10 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
+   const platform = yield* HostProcess.Platform;
+   const arch = yield* HostProcess.Architecture;
+   const environment = yield* HostProcess.Environment;
++  // Freeze a scrubbed host env snapshot at service startup so AppImage env scrubbing and later
++  // in-process mutations (e.g. Claude SDK setting process.env.CLAUDE_AGENT_SDK_VERSION) do not
++  // invalidate the persisted native-binary probe cache on cold boot.
++  const probeBaseEnvironment = stripAppImageRuntimeEnv({ ...environment });
+   let releaseAsset = options.releaseAsset ?? null;
+   const supported =
+     options.releaseAsset === undefined
+@@ -696,7 +708,9 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
+       // launchers, and an instance's env overrides (such as LD_LIBRARY_PATH) for native binaries.
+       const envHash = launcher
+         ? launcherEnvironmentHash(processEnvironment)
+-        : hashProbeEnvironment(processEnvironment, environment);
++        : processEnvironment === environment
++          ? null
++          : hashProbeEnvironment(stripAppImageRuntimeEnv(processEnvironment), probeBaseEnvironment);
+       const fingerprint = localBinaryFingerprint({ realExecutablePath, info, extra: envHash });
+       const probed = yield* localProbeCache.probe({
+         executablePath,
+diff --git a/apps/server/src/provider/AntigravityProvider.test.ts b/apps/server/src/provider/AntigravityProvider.test.ts
+index 7607fce5678..755ab96020b 100644
+--- a/apps/server/src/provider/AntigravityProvider.test.ts
++++ b/apps/server/src/provider/AntigravityProvider.test.ts
+@@ -139,7 +139,10 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
+     readonly auth?: { readonly type: string; readonly label: string };
+     readonly enabled?: boolean;
+     readonly safe?: boolean;
+-    readonly probeUsage?: Effect.Effect<ServerProviderUsageLimits>;
++    readonly probeUsage?: Effect.Effect<
++      ServerProviderUsageLimits & { readonly cliEmail?: string | undefined }
++    >;
++    readonly readAccountEmail?: Effect.Effect<string | undefined>;
+     readonly usageAccess?: Effect.Effect<boolean>;
+     readonly rememberedRuntimeModes?: ReadonlyArray<RuntimeMode>;
+   } = {},
+@@ -158,6 +161,7 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
+       stampIdentity: (snapshot) => Effect.succeed({ ...snapshot, instanceId, driver }),
+       ...(options.auth ? { auth: options.auth } : {}),
+       ...(options.probeUsage ? { probeUsage: options.probeUsage } : {}),
++      ...(options.readAccountEmail ? { readAccountEmail: options.readAccountEmail } : {}),
+       usageAccess: options.usageAccess ?? Effect.succeed(true),
+       ...(options.rememberedRuntimeModes
+         ? { rememberedRuntimeModes: options.rememberedRuntimeModes }
+@@ -1006,6 +1010,351 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
+         expect(yield* Ref.get(reads)).toBe(3);
+       }),
+   );
++
++  it.effect("retries once after 30s when initial usage probe fails with no cached limits", () =>
++    Effect.gen(function* () {
++      const recovered = {
++        checkedAt: "2026-10-09T12:00:30.000Z",
++        windows: [
++          { id: "gemini-weekly", kind: "weekly", label: "Gemini · Weekly", usedPercent: 12 },
++        ],
++      } satisfies ServerProviderUsageLimits;
++      const reads = yield* Ref.make(0);
++      const harness = yield* makeHarness({
++        probeUsage: Ref.updateAndGet(reads, (count) => count + 1).pipe(
++          Effect.map((attempt) =>
++            attempt === 1
++              ? ({
++                  checkedAt: "2026-10-09T12:00:00.000Z",
++                  windows: [],
++                  unavailable: { reason: "probeFailed", message: "cold timeout" },
++                } satisfies ServerProviderUsageLimits)
++              : recovered,
++          ),
++        ),
++      });
++      const failedPublished = yield* harness.nextPublish(
++        (snapshot) => snapshot.usageLimits?.unavailable?.reason === "probeFailed",
++      );
++      yield* harness.initialize;
++      expect((yield* failedPublished)?.usageLimits?.unavailable?.reason).toBe("probeFailed");
++      expect(yield* Ref.get(reads)).toBe(1);
++
++      const recoveredPublished = yield* harness.nextPublish(
++        (snapshot) => snapshot.usageLimits?.windows[0]?.usedPercent === 12,
++      );
++      const recoveredFiber = yield* recoveredPublished.pipe(Effect.forkChild);
++      yield* Effect.yieldNow;
++      yield* TestClock.adjust("30 seconds");
++      expect((yield* Fiber.join(recoveredFiber))?.usageLimits).toEqual(recovered);
++      expect(yield* Ref.get(reads)).toBe(2);
++    }),
++  );
++
++  it.effect.each(["onSignedOut", "denyUsage", "revokedBeforeRetry"] as const)(
++    "cancels pending 30s usage retry on %s with zero subsequent probeUsage calls",
++    (mode) =>
++      Effect.gen(function* () {
++        const reads = yield* Ref.make(0);
++        let allowed = true;
++        const harness = yield* makeHarness({
++          usageAccess: Effect.sync(() => allowed),
++          probeUsage: Ref.update(reads, (count) => count + 1).pipe(
++            Effect.as({
++              checkedAt: "2026-10-09T12:00:00.000Z",
++              windows: [],
++              unavailable: { reason: "probeFailed", message: "cold timeout" },
++            } satisfies ServerProviderUsageLimits),
++          ),
++        });
++        const failedPublished = yield* harness.nextPublish(
++          (snapshot) => snapshot.usageLimits?.unavailable?.reason === "probeFailed",
++        );
++        yield* harness.initialize;
++        expect((yield* failedPublished)?.usageLimits?.unavailable?.reason).toBe("probeFailed");
++        expect(yield* Ref.get(reads)).toBe(1);
++
++        if (mode === "onSignedOut") {
++          yield* harness.provider.onSignedOut;
++        } else if (mode === "denyUsage") {
++          allowed = false;
++          yield* harness.provider.snapshot.refreshUsage!({ fresh: true });
++        } else {
++          allowed = false;
++        }
++        yield* TestClock.adjust("30 seconds");
++        yield* Effect.yieldNow;
++        expect(yield* Ref.get(reads)).toBe(1);
++        if (mode !== "onSignedOut") {
++          expect((yield* harness.provider.snapshot.getSnapshot).usageLimits?.needsUsageAccess).toBe(
++            true,
++          );
++        }
++      }),
++  );
++
++  it.effect(
++    "cliRead recovery atomically bumps authRevision with auth.email so stale session email cannot clobber it",
++    () =>
++      Effect.gen(function* () {
++        const recovered = {
++          checkedAt: "2026-10-09T12:00:30.000Z",
++          windows: [
++            { id: "gemini-weekly", kind: "weekly", label: "Gemini · Weekly", usedPercent: 14 },
++          ],
++          cliEmail: "recovered@x.com",
++        } satisfies ServerProviderUsageLimits & { readonly cliEmail: string };
++        const reads = yield* Ref.make(0);
++        let currentCliEmail: string | undefined;
++        let holdNextEmailRead = false;
++        const sessionEmailStarted = yield* Deferred.make<void>();
++        const releaseSessionEmail = yield* Deferred.make<string | undefined>();
++        const harness = yield* makeHarness({
++          readAccountEmail: Effect.gen(function* () {
++            if (holdNextEmailRead) {
++              holdNextEmailRead = false;
++              yield* Deferred.succeed(sessionEmailStarted, undefined);
++              return yield* Deferred.await(releaseSessionEmail);
++            }
++            return currentCliEmail;
++          }),
++          probeUsage: Ref.updateAndGet(reads, (count) => count + 1).pipe(
++            Effect.map((attempt) => {
++              if (attempt === 2) {
++                currentCliEmail = "recovered@x.com";
++                return recovered;
++              }
++              return {
++                checkedAt: "2026-10-09T12:00:00.000Z",
++                windows: [],
++                unavailable: { reason: "probeFailed", message: "cold timeout" },
++              } satisfies ServerProviderUsageLimits;
++            }),
++          ),
++        });
++        const failedPublished = yield* harness.nextPublish(
++          (snapshot) => snapshot.usageLimits?.unavailable?.reason === "probeFailed",
++        );
++        yield* harness.initialize;
++        expect((yield* failedPublished)?.usageLimits?.unavailable?.reason).toBe("probeFailed");
++        expect(yield* Ref.get(reads)).toBe(1);
++
++        // Start a session whose readAccountEmail lags behind the 30s cliRead recovery.
++        holdNextEmailRead = true;
++        const sessionFiber = yield* harness.provider
++          .onSessionStarted(started, "/workspace")
++          .pipe(Effect.forkChild);
++        yield* Deferred.await(sessionEmailStarted);
++
++        const recoveredPublished = yield* harness.nextPublish(
++          (snapshot) => snapshot.usageLimits?.windows[0]?.usedPercent === 14,
++        );
++        const recoveredFiber = yield* recoveredPublished.pipe(Effect.forkChild);
++        yield* Effect.yieldNow;
++        yield* TestClock.adjust("30 seconds");
++        const snapshotAfterCliRead = yield* Fiber.join(recoveredFiber);
++        expect(snapshotAfterCliRead?.auth.email).toBe("recovered@x.com");
++        expect(snapshotAfterCliRead?.usageLimits?.windows).toEqual(recovered.windows);
++        expect(yield* Ref.get(reads)).toBe(2);
++
++        // Stale session email must not clobber auth.email because authRevision bumped atomically.
++        yield* Deferred.succeed(releaseSessionEmail, "stale@x.com");
++        yield* Fiber.join(sessionFiber);
++        expect((yield* harness.provider.snapshot.getSnapshot).auth.email).toBe("recovered@x.com");
++      }),
++  );
++
++  it.effect(
++    "cliRead recovery resets usageFailureRetryArmed so a later throttled cliRead failure arms one retry",
++    () =>
++      Effect.gen(function* () {
++        const recovered = {
++          checkedAt: "2026-10-09T12:00:30.000Z",
++          windows: [
++            { id: "gemini-weekly", kind: "weekly", label: "Gemini · Weekly", usedPercent: 14 },
++          ],
++          cliEmail: "recovered@x.com",
++        } satisfies ServerProviderUsageLimits & { readonly cliEmail: string };
++        const reads = yield* Ref.make(0);
++        const harness = yield* makeHarness({
++          probeUsage: Ref.updateAndGet(reads, (count) => count + 1).pipe(
++            Effect.map((attempt) => {
++              if (attempt === 2) {
++                return recovered;
++              }
++              return {
++                checkedAt: attempt === 3 ? "2026-10-09T12:05:00.000Z" : "2026-10-09T12:00:00.000Z",
++                windows: [],
++                unavailable: { reason: "probeFailed", message: "cold timeout" },
++                ...(attempt === 3 ? { cliEmail: "recovered@x.com" } : {}),
++              } satisfies ServerProviderUsageLimits & { readonly cliEmail?: string | undefined };
++            }),
++          ),
++        });
++        const failedPublished = yield* harness.nextPublish(
++          (snapshot) => snapshot.usageLimits?.unavailable?.reason === "probeFailed",
++        );
++        yield* harness.initialize;
++        expect((yield* failedPublished)?.usageLimits?.unavailable?.reason).toBe("probeFailed");
++        expect(yield* Ref.get(reads)).toBe(1);
++
++        // 30s retry recovers via cliRead (fromRetry=true) and resets usageFailureRetryArmed=false.
++        const recoveredPublished = yield* harness.nextPublish(
++          (snapshot) => snapshot.usageLimits?.windows[0]?.usedPercent === 14,
++        );
++        const recoveredFiber = yield* recoveredPublished.pipe(Effect.forkChild);
++        yield* Effect.yieldNow;
++        yield* TestClock.adjust("30 seconds");
++        expect((yield* Fiber.join(recoveredFiber))?.usageLimits?.windows).toEqual(
++          recovered.windows,
++        );
++        expect(yield* Ref.get(reads)).toBe(2);
++
++        // A later throttled cliRead failure arms one retry only because cliRead recovery disarmed the earlier one.
++        yield* TestClock.adjust("270 seconds");
++        yield* harness.provider.snapshot.refreshUsage!();
++        yield* Effect.yieldNow;
++        expect(yield* Ref.get(reads)).toBe(3);
++
++        yield* TestClock.adjust("30 seconds");
++        yield* Effect.yieldNow;
++        expect(yield* Ref.get(reads)).toBe(4);
++      }),
++  );
++
++  it.effect("failed 30s retry does not push back the 5-minute throttled usage refresh window", () =>
++    Effect.gen(function* () {
++      const recovered = {
++        checkedAt: "2026-10-09T12:05:00.000Z",
++        windows: [
++          { id: "gemini-weekly", kind: "weekly", label: "Gemini · Weekly", usedPercent: 25 },
++        ],
++      } satisfies ServerProviderUsageLimits;
++      const reads = yield* Ref.make(0);
++      const harness = yield* makeHarness({
++        probeUsage: Ref.updateAndGet(reads, (count) => count + 1).pipe(
++          Effect.map((attempt) =>
++            attempt <= 2
++              ? ({
++                  checkedAt: "2026-10-09T12:00:00.000Z",
++                  windows: [],
++                  unavailable: { reason: "probeFailed", message: "cold timeout" },
++                } satisfies ServerProviderUsageLimits)
++              : recovered,
++          ),
++        ),
++      });
++      const failedPublished = yield* harness.nextPublish(
++        (snapshot) => snapshot.usageLimits?.unavailable?.reason === "probeFailed",
++      );
++      yield* harness.initialize;
++      expect((yield* failedPublished)?.usageLimits?.unavailable?.reason).toBe("probeFailed");
++      expect(yield* Ref.get(reads)).toBe(1);
++
++      // 30s retry fires and also fails.
++      yield* TestClock.adjust("30 seconds");
++      yield* Effect.yieldNow;
++      expect(yield* Ref.get(reads)).toBe(2);
++
++      // At t = 5m (4m30s after retry), a throttled refresh must NOT be throttled by the retry.
++      const recoveredPublished = yield* harness.nextPublish(
++        (snapshot) => snapshot.usageLimits?.windows[0]?.usedPercent === 25,
++      );
++      const recoveredFiber = yield* recoveredPublished.pipe(Effect.forkChild);
++      yield* Effect.yieldNow;
++      yield* TestClock.adjust("270 seconds");
++      yield* harness.provider.snapshot.refreshUsage!();
++      expect((yield* Fiber.join(recoveredFiber))?.usageLimits).toEqual(recovered);
++      expect(yield* Ref.get(reads)).toBe(3);
++    }),
++  );
++
++  it.effect(
++    "session start clears pending retry and re-arms a fresh 30s retry if the new read fails",
++    () =>
++      Effect.gen(function* () {
++        const recovered = {
++          checkedAt: "2026-10-09T12:00:40.000Z",
++          windows: [
++            { id: "gemini-weekly", kind: "weekly", label: "Gemini · Weekly", usedPercent: 18 },
++          ],
++        } satisfies ServerProviderUsageLimits;
++        const reads = yield* Ref.make(0);
++        const harness = yield* makeHarness({
++          probeUsage: Ref.updateAndGet(reads, (count) => count + 1).pipe(
++            Effect.map((attempt) =>
++              attempt <= 2
++                ? ({
++                    checkedAt: "2026-10-09T12:00:00.000Z",
++                    windows: [],
++                    unavailable: { reason: "probeFailed", message: "cold timeout" },
++                  } satisfies ServerProviderUsageLimits)
++                : recovered,
++            ),
++          ),
++        });
++        const failedPublished = yield* harness.nextPublish(
++          (snapshot) => snapshot.usageLimits?.unavailable?.reason === "probeFailed",
++        );
++        yield* harness.initialize;
++        expect((yield* failedPublished)?.usageLimits?.unavailable?.reason).toBe("probeFailed");
++        expect(yield* Ref.get(reads)).toBe(1);
++
++        // Session start at t=10s cancels initial pending retry and runs read #2 (also fails).
++        yield* TestClock.adjust("10 seconds");
++        yield* harness.provider.onSessionStarted(started, "/workspace");
++        yield* Effect.yieldNow;
++        expect(yield* Ref.get(reads)).toBe(2);
++
++        // Because !throttled cleared usageFailureRetryArmed, read #2 re-arms a 30s retry -> read #3.
++        const recoveredPublished = yield* harness.nextPublish(
++          (snapshot) => snapshot.usageLimits?.windows[0]?.usedPercent === 18,
++        );
++        const recoveredFiber = yield* recoveredPublished.pipe(Effect.forkChild);
++        yield* Effect.yieldNow;
++        yield* TestClock.adjust("30 seconds");
++        expect((yield* Fiber.join(recoveredFiber))?.usageLimits).toEqual(recovered);
++        expect(yield* Ref.get(reads)).toBe(3);
++      }),
++  );
++
++  it.effect(
++    "does not re-arm the 30s retry on throttled periodic refreshes while usage remains failed",
++    () =>
++      Effect.gen(function* () {
++        const reads = yield* Ref.make(0);
++        const harness = yield* makeHarness({
++          probeUsage: Ref.update(reads, (count) => count + 1).pipe(
++            Effect.as({
++              checkedAt: "2026-10-09T12:00:00.000Z",
++              windows: [],
++              unavailable: { reason: "probeFailed", message: "still failing" },
++            } satisfies ServerProviderUsageLimits),
++          ),
++        });
++        const failedPublished = yield* harness.nextPublish(
++          (snapshot) => snapshot.usageLimits?.unavailable?.reason === "probeFailed",
++        );
++        yield* harness.initialize;
++        expect((yield* failedPublished)?.usageLimits?.unavailable?.reason).toBe("probeFailed");
++        expect(yield* Ref.get(reads)).toBe(1);
++
++        // Initial 30s retry runs once and fails.
++        yield* TestClock.adjust("30 seconds");
++        yield* Effect.yieldNow;
++        expect(yield* Ref.get(reads)).toBe(2);
++
++        // A throttled refresh at 5 minutes runs once, and must not re-arm another 30s retry.
++        yield* TestClock.adjust("270 seconds");
++        yield* harness.provider.snapshot.refreshUsage!();
++        yield* Effect.yieldNow;
++        expect(yield* Ref.get(reads)).toBe(3);
++
++        yield* TestClock.adjust("30 seconds");
++        yield* Effect.yieldNow;
++        expect(yield* Ref.get(reads)).toBe(3);
++      }),
++  );
+ });
+ 
+ it.layer(makeLayerTest(true))("Antigravity periodic health checks", (it) => {
+diff --git a/apps/server/src/provider/AntigravityProvider.ts b/apps/server/src/provider/AntigravityProvider.ts
+index 9c980945e00..2501eecea2d 100644
+--- a/apps/server/src/provider/AntigravityProvider.ts
++++ b/apps/server/src/provider/AntigravityProvider.ts
+@@ -378,7 +378,11 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
+   // Session starts whose account change has not yet published its cleared limits. A read that
+   // fails before then would keep the previous account's windows, so reads wait for it.
+   let pendingAccountClears = 0;
+-  const refreshUsage = Effect.fn("AntigravityProvider.refreshUsage")(function* (throttled = false) {
++  const usageRetry = yield* FiberHandle.make();
++  let usageFailureRetryArmed = false;
++  const refreshUsage: (throttled?: boolean, fromRetry?: boolean) => Effect.Effect<void> = Effect.fn(
++    "AntigravityProvider.refreshUsage",
++  )(function* (throttled = false, fromRetry = false): Effect.fn.Return<void> {
+     if (!options.probeUsage || (yield* PublishingUsage)) return;
+     if (!(yield* usageAccess)) return yield* denyUsage;
+     if (pendingAccountClears > 0) return;
+@@ -390,32 +394,62 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
+     ) {
+       return;
+     }
+-    lastUsageReadAt = now;
++    if (!fromRetry) {
++      lastUsageReadAt = now;
++      if (!throttled) {
++        usageFailureRetryArmed = false;
++      }
++      yield* FiberHandle.clear(usageRetry);
++    }
+     yield* FiberHandle.run(
+       usageRead,
+       withUsageAccess(usageAccess, options.probeUsage).pipe(
+         Effect.flatMap((result: AntigravityUsageResult) =>
+-          SubscriptionRef.update(metadata, (state) => {
++          SubscriptionRef.modify(metadata, (state) => {
+             const { cliEmail, ...probed } = result;
+             const { draft } = state;
+             const cliRead = "cliEmail" in result && draft.auth.status !== "unauthenticated";
+-            return {
+-              ...state,
+-              // An older health check or session must not relabel these windows.
+-              authRevision: cliRead ? state.authRevision + 1 : state.authRevision,
+-              draft: {
+-                ...draft,
+-                auth: cliRead ? { ...draft.auth, email: cliEmail } : draft.auth,
+-                usageLimits: cliRead
+-                  ? probed
+-                  : resolveUsageLimitsAfterProbe({
+-                      published: draft.usageLimits,
+-                      probed,
+-                    }),
++            const resolved = cliRead
++              ? probed
++              : resolveUsageLimitsAfterProbe({
++                  published: draft.usageLimits,
++                  probed,
++                });
++            return [
++              resolved,
++              {
++                ...state,
++                // An older health check or session must not relabel these windows.
++                authRevision: cliRead ? state.authRevision + 1 : state.authRevision,
++                draft: {
++                  ...draft,
++                  auth: cliRead ? { ...draft.auth, email: cliEmail } : draft.auth,
++                  usageLimits: resolved,
++                },
+               },
+-            };
++            ] as const;
+           }),
+         ),
++        Effect.tap((resolved) => {
++          if (resolved?.unavailable?.reason === "probeFailed") {
++            if (usageFailureRetryArmed) return Effect.void;
++            usageFailureRetryArmed = true;
++            return FiberHandle.run(
++              usageRetry,
++              Effect.sleep("30 seconds").pipe(
++                // Fork into scope so denyUsage -> resetUsage -> FiberHandle.clear(usageRetry)
++                // never self-interrupts the retry fiber before publishing needsUsageAccess.
++                Effect.andThen(refreshUsage(false, true).pipe(Effect.forkIn(scope))),
++                Effect.ignoreCause({ log: true }),
++              ),
++              { onlyIfMissing: true, startImmediately: false },
++            );
++          }
++          if (resolved && !resolved.unavailable) {
++            usageFailureRetryArmed = false;
++          }
++          return Effect.void;
++        }),
+         // Enrichment cannot change published limits; a health check publishes them.
+         Effect.andThen(
+           Deferred.await(republish).pipe(
+@@ -432,7 +466,10 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
+   });
+   const resetUsage = Effect.gen(function* () {
+     lastUsageReadAt = undefined;
++    usageFailureRetryArmed = false;
++    // Clear usageRead before usageRetry so an in-flight read cannot re-arm a retry mid-reset.
+     yield* FiberHandle.clear(usageRead);
++    yield* FiberHandle.clear(usageRetry);
+     if (options.clearUsage) yield* options.clearUsage;
+   });
+   // Publishes directly: the health check that publishes a read can hang for 90 seconds or fail.
+diff --git a/packages/provider-opencode/src/server/OpenCodeRuntime.ts b/packages/provider-opencode/src/server/OpenCodeRuntime.ts
+index 01bc8f98927..19404064140 100644
+--- a/packages/provider-opencode/src/server/OpenCodeRuntime.ts
++++ b/packages/provider-opencode/src/server/OpenCodeRuntime.ts
+@@ -121,7 +121,12 @@ export class OpenCodeRuntimeError extends Schema.TaggedError<OpenCodeRuntimeErro
+     detail: Schema.String,
+     reason: Schema.optional(OpenCodeStartupFailureReason),
+   },
+-) {}
++) {
++  override get message(): string {
++    // Expose only the summary line so raw stdout/stderr dumps never misclassify probe errors.
++    return this.detail.split(/\r?\n/, 1)[0]?.trim() || this.operation;
++  }
++}
+ 
+ // Classify stderr database locks at exit so callers need not parse diagnostics.
+ function classifyStartupExit(stderr: string): OpenCodeStartupFailureReason | undefined {
+diff --git a/packages/provider-opencode/src/server/driver.test.ts b/packages/provider-opencode/src/server/driver.test.ts
+index 242f3a9583c..e48bb3b6ba8 100644
+--- a/packages/provider-opencode/src/server/driver.test.ts
++++ b/packages/provider-opencode/src/server/driver.test.ts
+@@ -6,7 +6,12 @@ import * as NodePath from "node:path";
+ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+ import * as NodeServices from "@effect/platform-node/NodeServices";
+ import { assert, it } from "@effect/vitest";
+-import { ProviderInstanceId, ProviderSessionId, ThreadId } from "@t3tools/contracts";
++import {
++  DEFAULT_SERVER_SETTINGS,
++  ProviderInstanceId,
++  ProviderSessionId,
++  ThreadId,
++} from "@t3tools/contracts";
+ import type { OpenCodeSettings } from "../settings.ts";
+ import * as HostProcess from "@t3tools/shared/HostProcess";
+ import * as Deferred from "effect/Deferred";
+@@ -488,7 +493,11 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
+           enabled: true,
+           config: OpenCodeDriver.defaultConfig(),
+         }).pipe(
+-          Effect.provide(TestProviderHost.layer()),
++          Effect.provide(
++            TestProviderHost.layer({
++              settings: { ...DEFAULT_SERVER_SETTINGS, enableProviderUpdateChecks: false },
++            }),
++          ),
+           Effect.provideService(HttpClient.HttpClient, server),
+           Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, runtime),
+         );
+@@ -515,6 +524,284 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
+       }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+   );
+ 
++  it.effect.each([
++    {
++      name: "falls back to Go key when workspace usage times out and usageAccess is true",
++      serverBehavior: "timeout" as const,
++      usageAccess: true,
++      expectGoFallback: true,
++      expectMessage: undefined,
++    },
++    {
++      name: "keeps timeout error when usageAccess is false instead of showing access prompt",
++      serverBehavior: "timeout" as const,
++      usageAccess: false,
++      expectGoFallback: false,
++      expectMessage: "OpenCode workspace usage request timed out.",
++    },
++    {
++      name: "preserves HTTP 401 Console error message without falling back to Go key",
++      serverBehavior: "http401" as const,
++      usageAccess: true,
++      expectGoFallback: false,
++      expectMessage: "Console session expired.",
++    },
++    {
++      name: "reports generic probe failure instead of timeout on malformed 200 usage body",
++      serverBehavior: "malformed" as const,
++      usageAccess: true,
++      expectGoFallback: false,
++      expectMessage: "OpenCode could not read workspace usage.",
++    },
++  ])("$name", ({ serverBehavior, usageAccess, expectGoFallback, expectMessage }) =>
++    Effect.gen(function* () {
++      let goUsageReads = 0;
++      const usageStarted = yield* Deferred.make<void>();
++      const server = HttpClient.make((request) => {
++        if (request.url === "https://opencode.ai/zen/go/v1/usage") {
++          goUsageReads += 1;
++          const window = { percent: 25, resetsAt: "2026-11-01T00:00:00.000Z" };
++          return Effect.succeed(
++            HttpClientResponse.fromWeb(
++              request,
++              Response.json({ usage: { rolling: window, weekly: window, monthly: window } }),
++            ),
++          );
++        }
++        const path = new URL(request.url).pathname;
++        if (path === "/api/experimental/usage/limits") {
++          if (serverBehavior === "timeout") {
++            return Deferred.succeed(usageStarted, undefined).pipe(Effect.andThen(Effect.never));
++          }
++          if (serverBehavior === "malformed") {
++            return Deferred.succeed(usageStarted, undefined).pipe(
++              Effect.as(
++                HttpClientResponse.fromWeb(
++                  request,
++                  new Response('{"unexpected":true}', {
++                    status: 200,
++                    headers: { "content-type": "application/json" },
++                  }),
++                ),
++              ),
++            );
++          }
++          return Deferred.succeed(usageStarted, undefined).pipe(
++            Effect.as(
++              HttpClientResponse.fromWeb(
++                request,
++                Response.json({ message: "Console session expired." }, { status: 401 }),
++              ),
++            ),
++          );
++        }
++        const body =
++          path === "/api/info"
++            ? JSON.parse(OPENCODE_2_RESPONSES["/api/info"].body)
++            : { location: { directory: "/work" }, data: [] };
++        return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(body)));
++      });
++      const runtime = {
++        ...openCode2Runtime,
++        startOpenCodeServerProcess: ({
++          verify,
++        }: Parameters<
++          OpenCodeRuntime.OpenCodeRuntime["Service"]["startOpenCodeServerProcess"]
++        >[0]) =>
++          Effect.gen(function* () {
++            const url = "http://127.0.0.1:4096";
++            const version = verify ? yield* verify(url) : "2.0.18";
++            return { url, version, isRunning: Effect.succeed(true), exitCode: Effect.never };
++          }),
++      };
++      const instance = yield* OpenCodeDriver.create({
++        instanceId: ProviderInstanceId.make("opencode-usage-fallback"),
++        usageAccess: Effect.succeed(usageAccess),
++        displayName: undefined,
++        environment: [
++          {
++            name: "OPENCODE_AUTH_CONTENT",
++            sensitive: true,
++            value: JSON.stringify({ "opencode-go": { type: "api", key: "test-go-key" } }),
++          },
++          { name: "OPENCODE_API_KEY", sensitive: true, value: "" },
++        ],
++        enabled: true,
++        config: OpenCodeDriver.defaultConfig(),
++      }).pipe(
++        Effect.provide(TestProviderHost.layer()),
++        Effect.provideService(HttpClient.HttpClient, server),
++        Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, runtime),
++      );
++      const initial = yield* instance.snapshot.streamChanges.pipe(
++        Stream.filter((entry) => entry.usageLimits !== undefined),
++        Stream.take(1),
++        Stream.runCollect,
++        Effect.forkChild,
++      );
++      yield* Deferred.await(usageStarted);
++      yield* TestClock.adjust("6 seconds");
++      const [snapshot] = Array.from(yield* Fiber.join(initial));
++      if (expectGoFallback) {
++        assert.strictEqual(snapshot?.usageLimits?.unavailable, undefined);
++        assert.strictEqual(snapshot?.usageLimits?.windows.length, 3);
++        assert.strictEqual(goUsageReads, 1);
++      } else {
++        assert.strictEqual(snapshot?.usageLimits?.needsUsageAccess, undefined);
++        assert.strictEqual(snapshot?.usageLimits?.unavailable?.reason, "probeFailed");
++        assert.strictEqual(snapshot?.usageLimits?.unavailable?.message, expectMessage);
++        assert.strictEqual(goUsageReads, 0);
++      }
++    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
++  );
++
++  it.effect(
++    "retains previously published workspace limits instead of falling back to the local Go key on a later timeout",
++    () =>
++      Effect.gen(function* () {
++        let goUsageReads = 0;
++        let timeoutUsageReads = false;
++        let workspacePercent = 88;
++        let usageStarted = yield* Deferred.make<void>();
++        const goWindow = { percent: 25, resetsAt: "2026-11-01T00:00:00.000Z" };
++        const server = HttpClient.make((request) => {
++          if (request.url === "https://opencode.ai/zen/go/v1/usage") {
++            goUsageReads += 1;
++            return Effect.succeed(
++              HttpClientResponse.fromWeb(
++                request,
++                Response.json({
++                  usage: { rolling: goWindow, weekly: goWindow, monthly: goWindow },
++                }),
++              ),
++            );
++          }
++          const path = new URL(request.url).pathname;
++          if (path === "/api/experimental/usage/limits") {
++            return Deferred.succeed(usageStarted, undefined).pipe(
++              Effect.andThen(
++                timeoutUsageReads
++                  ? Effect.never
++                  : Effect.sync(() => {
++                      const workspaceMeter = {
++                        percent: workspacePercent,
++                        limited: false,
++                        resetsAt: Date.parse("2026-12-07T00:00:00Z"),
++                      };
++                      return HttpClientResponse.fromWeb(
++                        request,
++                        Response.json({
++                          location: { directory: "/work" },
++                          data: {
++                            workspace: {
++                              id: "ws_live",
++                              name: "Workspace",
++                              usageURL: "https://opencode.ai/console",
++                            },
++                            go: {
++                              rolling: workspaceMeter,
++                              weekly: workspaceMeter,
++                              monthly: workspaceMeter,
++                            },
++                            budgets: [],
++                          },
++                        }),
++                      );
++                    }),
++              ),
++            );
++          }
++          const body =
++            path === "/api/info"
++              ? JSON.parse(OPENCODE_2_RESPONSES["/api/info"].body)
++              : { location: { directory: "/work" }, data: [] };
++          return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(body)));
++        });
++        const runtime = {
++          ...openCode2Runtime,
++          startOpenCodeServerProcess: ({
++            verify,
++          }: Parameters<
++            OpenCodeRuntime.OpenCodeRuntime["Service"]["startOpenCodeServerProcess"]
++          >[0]) =>
++            Effect.gen(function* () {
++              const url = "http://127.0.0.1:4096";
++              const version = verify ? yield* verify(url) : "2.0.18";
++              return { url, version, isRunning: Effect.succeed(true), exitCode: Effect.never };
++            }),
++        };
++        const instance = yield* OpenCodeDriver.create({
++          instanceId: ProviderInstanceId.make("opencode-retain-workspace-limits"),
++          usageAccess: Effect.succeed(true),
++          displayName: undefined,
++          environment: [
++            {
++              name: "OPENCODE_AUTH_CONTENT",
++              sensitive: true,
++              value: JSON.stringify({ "opencode-go": { type: "api", key: "test-go-key" } }),
++            },
++            { name: "OPENCODE_API_KEY", sensitive: true, value: "" },
++          ],
++          enabled: true,
++          config: OpenCodeDriver.defaultConfig(),
++        }).pipe(
++          Effect.provide(
++            TestProviderHost.layer({
++              settings: { ...DEFAULT_SERVER_SETTINGS, enableProviderUpdateChecks: false },
++            }),
++          ),
++          Effect.provideService(HttpClient.HttpClient, server),
++          Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, runtime),
++        );
++        const initial = yield* instance.snapshot.streamChanges.pipe(
++          Stream.filter((entry) => (entry.usageLimits?.windows.length ?? 0) > 0),
++          Stream.take(1),
++          Stream.runCollect,
++          Effect.forkChild,
++        );
++        yield* TestClock.adjust("5 seconds");
++        const [firstSnapshot] = Array.from(yield* Fiber.join(initial));
++        assert.strictEqual(firstSnapshot?.usageLimits?.windows[0]?.usedPercent, 88);
++        assert.strictEqual(goUsageReads, 0);
++
++        usageStarted = yield* Deferred.make<void>();
++        timeoutUsageReads = true;
++        const refreshFiber = yield* instance.snapshot.refresh.pipe(Effect.forkChild);
++        yield* Deferred.await(usageStarted);
++        yield* TestClock.adjust("6 seconds");
++        yield* Fiber.join(refreshFiber);
++
++        const afterTimeout = yield* instance.snapshot.getSnapshot;
++        assert.strictEqual(goUsageReads, 0);
++        assert.strictEqual(afterTimeout.usageLimits?.windows[0]?.usedPercent, 88);
++
++        // Once workspace limits recover to a new reading, subsequent timeouts keep the newer reading.
++        usageStarted = yield* Deferred.make<void>();
++        timeoutUsageReads = false;
++        workspacePercent = 42;
++        const recoveryRefresh = yield* instance.snapshot.refresh.pipe(Effect.forkChild);
++        yield* Deferred.await(usageStarted);
++        yield* TestClock.adjust("6 seconds");
++        yield* Fiber.join(recoveryRefresh);
++        assert.strictEqual(
++          (yield* instance.snapshot.getSnapshot).usageLimits?.windows[0]?.usedPercent,
++          42,
++        );
++
++        usageStarted = yield* Deferred.make<void>();
++        timeoutUsageReads = true;
++        const secondRefresh = yield* instance.snapshot.refresh.pipe(Effect.forkChild);
++        yield* Deferred.await(usageStarted);
++        yield* TestClock.adjust("6 seconds");
++        yield* Fiber.join(secondRefresh);
++        assert.strictEqual(goUsageReads, 0);
++        assert.strictEqual(
++          (yield* instance.snapshot.getSnapshot).usageLimits?.windows[0]?.usedPercent,
++          42,
++        );
++      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
++  );
++
+   it.effect(
+     "reads OpenCode 2 workspace usage limits when cold version probe plus server startup exceed 10 seconds",
+     () =>
+diff --git a/packages/provider-opencode/src/server/driver.ts b/packages/provider-opencode/src/server/driver.ts
+index 704a83c85dc..0a1d6d894ec 100644
+--- a/packages/provider-opencode/src/server/driver.ts
++++ b/packages/provider-opencode/src/server/driver.ts
+@@ -40,6 +40,7 @@ import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
+ import { openCodeUsageReader, type OpenCodeUsageReaderEnv } from "./usage.ts";
+ import { withUsageAccess } from "@t3tools/provider-core/server/usageLimits";
+ import { readOpenCodeGoUsageLimits } from "./usageLimits.ts";
++import { isServerUsageTimeout } from "./v2/usageLimits.ts";
+ import { loadOpenCode2Catalog, loadOpenCode2DirectoryCatalog } from "./openCode2Catalog.ts";
+ import {
+   checkOpenCodeProviderStatus,
+@@ -426,7 +427,7 @@ export const OpenCodeDriver: ProviderDriver<
+       catalogWatch.follow(
+         connection.url,
+         connection.events,
+-        loadOpenCode2DirectoryCatalog(connection.client, machineDirectory(connection)),
++        loadOpenCode2DirectoryCatalog(connection.client, machineDirectory(connection), processEnv),
+       );
+     // Locations whose scan T3 saw end on the current server; a scan is announced only once.
+     let scans = { url: "", scanned: new Set<string>() };
+@@ -495,7 +496,9 @@ export const OpenCodeDriver: ProviderDriver<
+     const loadOpenCode2Models = yield* makeOpenCode2ModelLoader(
+       openCode2Server.withConnection((connection) =>
+         followMachineCatalog(connection).pipe(
+-          Effect.andThen(loadOpenCode2Catalog(connection.client, machineDirectory(connection))),
++          Effect.andThen(
++            loadOpenCode2Catalog(connection.client, machineDirectory(connection), processEnv),
++          ),
+         ),
+       ),
+       processEnv,
+@@ -587,18 +590,49 @@ export const OpenCodeDriver: ProviderDriver<
+       Effect.provideService(Digest.Digest, digest),
+     );
+     let unsupportedUsageVersion: string | undefined;
++    let hasPublishedWorkspaceLimits = false;
+     const checkUsageLimits = Effect.gen(function* () {
+-      if (!effectiveConfig.enabled) return yield* legacyUsageLimits;
++      if (!effectiveConfig.enabled) {
++        hasPublishedWorkspaceLimits = false;
++        return yield* legacyUsageLimits;
++      }
+       const runtime = yield* runtimeProbe.get;
+-      if (runtime.generation === "v1" || runtime.version === unsupportedUsageVersion)
++      if (runtime.generation === "v1" || runtime.version === unsupportedUsageVersion) {
++        hasPublishedWorkspaceLimits = false;
+         return yield* legacyUsageLimits;
++      }
+       const limits = yield* openCode2Server.withConnection((connection) =>
+-        connection.usageLimits(machineDirectory(connection)),
++        connection.usageLimits(machineDirectory(connection), processEnv),
+       );
+-      if (limits === undefined) unsupportedUsageVersion = runtime.version;
+-      if (limits !== undefined && limits.unavailable?.reason !== "unsupported") return limits;
+-      // Without a Console workspace the server reports nothing, but a local Go key still has usage.
++      if (limits === undefined) {
++        unsupportedUsageVersion = runtime.version;
++        hasPublishedWorkspaceLimits = false;
++      }
++      if (limits?.unavailable?.reason === "unsupported") {
++        hasPublishedWorkspaceLimits = false;
++      }
++      if (limits !== undefined && limits.unavailable === undefined && limits.windows.length > 0) {
++        hasPublishedWorkspaceLimits = true;
++      }
++      const serverTimedOut = isServerUsageTimeout(limits);
++      if (limits !== undefined && limits.unavailable?.reason !== "unsupported" && !serverTimedOut)
++        return limits;
++      // If valid workspace limits were already published, retain them instead of overwriting with
++      // the local Go key on a transient timeout.
++      if (serverTimedOut && hasPublishedWorkspaceLimits) {
++        return limits;
++      }
++      // Without a Console workspace (or if the initial server usage read timed out), a local Go key
++      // still has usage. Preserve non-2xx Console error messages and never turn a timeout into an
++      // access prompt.
+       const legacy = yield* legacyUsageLimits;
++      if (serverTimedOut) {
++        return !legacy.needsUsageAccess &&
++          legacy.unavailable === undefined &&
++          legacy.windows.length > 0
++          ? legacy
++          : limits;
++      }
+       return limits !== undefined && legacy.unavailable?.reason === "unsupported" ? limits : legacy;
+     }).pipe(
+       // Each inner stage (version probe, server startup/verify, usage HTTP reads) bounds itself,
+@@ -872,7 +906,7 @@ export const OpenCodeDriver: ProviderDriver<
+                       // A project's opencode.jsonc can define its own providers.
+                       openCode2Server
+                         .withConnection(({ client, events, url }) => {
+-                          const read = loadOpenCode2DirectoryCatalog(client, cwd);
++                          const read = loadOpenCode2DirectoryCatalog(client, cwd, processEnv);
+                           return readSettledOpenCode2Catalog(read, processEnv).pipe(
+                             Effect.tap((settled) =>
+                               catalogWatch.follow(url, events, read, {
+diff --git a/packages/provider-opencode/src/server/openCode2Catalog.test.ts b/packages/provider-opencode/src/server/openCode2Catalog.test.ts
+index 85bbe6b607e..286a90cc3c5 100644
+--- a/packages/provider-opencode/src/server/openCode2Catalog.test.ts
++++ b/packages/provider-opencode/src/server/openCode2Catalog.test.ts
+@@ -7,7 +7,8 @@ import * as TestClock from "effect/testing/TestClock";
+ import { HttpClient, HttpClientResponse } from "effect/http";
+ import { describe } from "vite-plus/test";
+ 
+-import { loadOpenCode2Catalog } from "./openCode2Catalog.ts";
++import { loadOpenCode2Catalog, loadOpenCode2DirectoryCatalog } from "./openCode2Catalog.ts";
++import { OpenCodeRuntimeError } from "./OpenCodeRuntime.ts";
+ import { makeOpenCode2ModelLoader } from "./status.ts";
+ import * as OpenCode2Client from "./v2/OpenCode2Client.ts";
+ 
+@@ -102,4 +103,39 @@ describe("loadOpenCode2Catalog", () => {
+       assert.strictEqual((yield* Fiber.join(fiber)).length, 2);
+     }),
+   );
++
++  it.effect("honors T3CODE_OPENCODE_PROBE_TIMEOUT_MS for slow /api/provider reads", () =>
++    Effect.gen(function* () {
++      const slowProviders = Effect.as(Effect.sleep("5 seconds"), PROVIDERS_BODY);
++      const fiber = yield* Effect.gen(function* () {
++        const opencode = yield* OpenCode2Client.OpenCode2Client;
++        const { client } = yield* opencode.connect({
++          baseUrl: "http://127.0.0.1:4096",
++          password: "secret",
++        });
++        return yield* loadOpenCode2DirectoryCatalog(client, "/project", {
++          T3CODE_OPENCODE_PROBE_TIMEOUT_MS: "15000",
++        });
++      }).pipe(
++        Effect.provide(
++          OpenCode2Client.layer.pipe(
++            Layer.provide(
++              layerServerReplying({ "/api/model": MODELS_BODY, "/api/provider": slowProviders }),
++            ),
++          ),
++        ),
++        Effect.forkChild,
++      );
++      yield* TestClock.adjust("5 seconds");
++      const models = yield* Fiber.join(fiber);
++      assert.strictEqual(models[0]?.providerName, "OpenCode Go");
++
++      const err = new OpenCodeRuntimeError({
++        operation: "startOpenCodeServerProcess",
++        detail:
++          "OpenCode server exited before startup completed (code: 1).\n\nstderr:\nENOENT: plugin missing",
++      });
++      assert.strictEqual(err.message, "OpenCode server exited before startup completed (code: 1).");
++    }),
++  );
+ });
+diff --git a/packages/provider-opencode/src/server/openCode2Catalog.ts b/packages/provider-opencode/src/server/openCode2Catalog.ts
+index b5a35760eb9..6f56e53a0db 100644
+--- a/packages/provider-opencode/src/server/openCode2Catalog.ts
++++ b/packages/provider-opencode/src/server/openCode2Catalog.ts
+@@ -1,18 +1,29 @@
+ import type { OpenCodeClient } from "@opencode/client/effect";
++import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
+ import * as Effect from "effect/Effect";
+ 
+ import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
+ import { openCodePrice, type OpenCode2Model } from "./status.ts";
+ 
+ // Cold catalogs take seconds; model reads already retry empty catalogs.
+-const PROVIDER_NAME_TIMEOUT = "3 seconds";
++const PROVIDER_NAME_TIMEOUT_MS = 3_000;
++const PROVIDER_NAME_MAX_TIMEOUT_MS = 20_000;
+ 
+ const locationOf = (directory: string | undefined) =>
+   directory === undefined ? {} : { location: { directory } };
+ 
+-const listProviders = (client: OpenCodeClient, directory: string | undefined) =>
++const listProviders = (
++  client: OpenCodeClient,
++  directory: string | undefined,
++  environment?: NodeJS.ProcessEnv,
++) =>
+   client.provider.list(locationOf(directory)).pipe(
+-    Effect.timeout(PROVIDER_NAME_TIMEOUT),
++    Effect.timeout(
++      Math.min(
++        PROVIDER_NAME_MAX_TIMEOUT_MS,
++        resolveProviderProbeTimeoutMs("opencode", PROVIDER_NAME_TIMEOUT_MS, environment),
++      ),
++    ),
+     Effect.map((list) => list.data),
+   );
+ 
+@@ -58,16 +69,20 @@ const readCatalog = <E>(
+   );
+ 
+ /** Provider names are optional decoration; bound their read so models cannot stall. */
+-export const loadOpenCode2Catalog = (client: OpenCodeClient, directory: string | undefined) =>
++export const loadOpenCode2Catalog = (
++  client: OpenCodeClient,
++  directory: string | undefined,
++  environment?: NodeJS.ProcessEnv,
++) =>
+   readCatalog(
+     client,
+     directory,
+-    listProviders(client, directory).pipe(Effect.orElseSucceed(() => [])),
++    listProviders(client, directory, environment).pipe(Effect.orElseSucceed(() => [])),
+   );
+ 
+ /** Missing provider names would relabel every model, so a read nothing settles needs them. */
+ export const loadOpenCode2DirectoryCatalog = Effect.fn(
+   "OpenCodeRuntime.loadOpenCode2DirectoryCatalog",
+-)((client: OpenCodeClient, directory: string | undefined) =>
+-  readCatalog(client, directory, listProviders(client, directory)),
++)((client: OpenCodeClient, directory: string | undefined, environment?: NodeJS.ProcessEnv) =>
++  readCatalog(client, directory, listProviders(client, directory, environment)),
+ );
+diff --git a/packages/provider-opencode/src/server/v2/OpenCode2Client.ts b/packages/provider-opencode/src/server/v2/OpenCode2Client.ts
+index 387c36fdf7d..ab82ca37354 100644
+--- a/packages/provider-opencode/src/server/v2/OpenCode2Client.ts
++++ b/packages/provider-opencode/src/server/v2/OpenCode2Client.ts
+@@ -98,6 +98,7 @@ export interface OpenCode2Api {
+   readonly client: OpenCodeClient;
+   readonly usageLimits: (
+     directory: string | undefined,
++    environment?: NodeJS.ProcessEnv,
+   ) => Effect.Effect<import("@t3tools/contracts").ServerProviderUsageLimits | undefined>;
+   readonly shellJobs?: (
+     sessionID: string,
+@@ -288,8 +289,8 @@ export const make = Effect.gen(function* () {
+         Effect.provideService(HttpClient.HttpClient, fillCompactionRecents(authenticated)),
+         Effect.map((client) => ({
+           client,
+-          usageLimits: (directory) =>
+-            readServerUsageLimits(directory).pipe(
++          usageLimits: (directory, environment) =>
++            readServerUsageLimits(directory, environment).pipe(
+               Effect.provideService(
+                 HttpClient.HttpClient,
+                 HttpClient.mapRequest(authenticated, HttpClientRequest.prependUrl(baseUrl)),
+diff --git a/packages/provider-opencode/src/server/v2/usageLimits.ts b/packages/provider-opencode/src/server/v2/usageLimits.ts
+index ab5b27b9dcc..6e142f26d1b 100644
+--- a/packages/provider-opencode/src/server/v2/usageLimits.ts
++++ b/packages/provider-opencode/src/server/v2/usageLimits.ts
+@@ -1,4 +1,5 @@
+-import type { ServerProviderUsageWindow } from "@t3tools/contracts";
++import type { ServerProviderUsageLimits, ServerProviderUsageWindow } from "@t3tools/contracts";
++import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
+ import {
+   clampPercent,
+   makeUnavailableUsageLimits,
+@@ -63,6 +64,15 @@ const Providers = Schema.Struct({
+ 
+ const ErrorBody = Schema.Struct({ message: Schema.String });
+ const probeFailedMessage = "OpenCode could not read workspace usage.";
++const serverUsageTimeoutMessage = "OpenCode workspace usage request timed out.";
++const timedOutServerUsageLimits = new WeakSet<ServerProviderUsageLimits>();
++
++export const isServerUsageTimeout = (limits: ServerProviderUsageLimits | undefined): boolean =>
++  limits !== undefined && timedOutServerUsageLimits.has(limits);
++// Keep default health checks fast (5s), while allowing cold-boot overrides up to 20s
++// (covering OpenCode's own 15s upstream usage fetch without blocking checkProvider for 60s).
++const SERVER_USAGE_LIMITS_TIMEOUT_MS = 5_000;
++const SERVER_USAGE_LIMITS_MAX_TIMEOUT_MS = 20_000;
+ 
+ const resetTime = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
+ const budgetPercent = (spent: number, limit: number) =>
+@@ -71,6 +81,7 @@ const budgetPercent = (spent: number, limit: number) =>
+ /** Undefined alone permits the legacy credential reader; null data is authoritative. */
+ export const readServerUsageLimits = Effect.fn("OpenCode2Client.usageLimits")(function* (
+   directory: string | undefined,
++  environment?: NodeJS.ProcessEnv,
+ ) {
+   const checkedAt = DateTime.formatIso(yield* DateTime.now);
+   const options =
+@@ -197,7 +208,21 @@ export const readServerUsageLimits = Effect.fn("OpenCode2Client.usageLimits")(fu
+       ...externalUsage,
+     };
+   }).pipe(
+-    Effect.timeout("5 seconds"),
++    Effect.timeoutOrElse({
++      duration: Math.min(
++        SERVER_USAGE_LIMITS_MAX_TIMEOUT_MS,
++        resolveProviderProbeTimeoutMs("opencode", SERVER_USAGE_LIMITS_TIMEOUT_MS, environment),
++      ),
++      orElse: () => {
++        const limits = makeUnavailableUsageLimits({
++          checkedAt,
++          reason: "probeFailed",
++          message: serverUsageTimeoutMessage,
++        });
++        timedOutServerUsageLimits.add(limits);
++        return Effect.succeed(limits);
++      },
++    }),
+     Effect.orElseSucceed(() =>
+       makeUnavailableUsageLimits({
+         checkedAt,
+diff --git a/packages/provider-pi/src/server/mcpInjection.test.ts b/packages/provider-pi/src/server/mcpInjection.test.ts
+index 1cac85575a3..6b8919d867b 100644
+--- a/packages/provider-pi/src/server/mcpInjection.test.ts
++++ b/packages/provider-pi/src/server/mcpInjection.test.ts
+@@ -138,6 +138,29 @@ describe("pi T3 MCP injection", () => {
+       "--no-extensions",
+       "--no-tools",
+     ]);
++    const resourceFree = buildPiRpcLaunch({
++      launchArgs: [],
++      environment: {},
++      mcpSession: undefined,
++      extensionPath: undefined,
++      ephemeral: true,
++      shortLived: true,
++      disableExtensions: true,
++      disableTools: true,
++      disableResources: true,
++    });
++    assert.deepEqual(resourceFree.args, [
++      "--mode",
++      "rpc",
++      "--no-session",
++      "--offline",
++      "--no-extensions",
++      "--no-tools",
++      "--no-skills",
++      "--no-prompt-templates",
++      "--no-themes",
++      "--no-context-files",
++    ]);
+     const alreadyOffline = buildPiRpcLaunch({
+       launchArgs: ["--offline"],
+       environment: {},
+diff --git a/packages/provider-pi/src/server/mcpInjection.ts b/packages/provider-pi/src/server/mcpInjection.ts
+index 4fb8d2ead7b..7d5aa1e4446 100644
+--- a/packages/provider-pi/src/server/mcpInjection.ts
++++ b/packages/provider-pi/src/server/mcpInjection.ts
+@@ -263,6 +263,7 @@ export function buildPiRpcLaunch(input: {
+   readonly shortLived?: boolean;
+   readonly disableExtensions?: boolean;
+   readonly disableTools?: boolean;
++  readonly disableResources?: boolean;
+   readonly runtimeMode?: "approval-required" | "auto-accept-edits" | "auto" | "full-access";
+ }): {
+   readonly args: ReadonlyArray<string>;
+@@ -289,6 +290,9 @@ export function buildPiRpcLaunch(input: {
+     // Restrictions must follow launch args so user flags cannot re-enable unattended tools/extensions.
+     ...(input.disableExtensions === true ? ["--no-extensions"] : []),
+     ...(input.disableTools === true ? ["--no-tools"] : []),
++    ...(input.disableResources === true
++      ? ["--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files"]
++      : []),
+   ];
+   if (
+     hasT3Extension &&
+diff --git a/packages/provider-pi/src/server/status.test.ts b/packages/provider-pi/src/server/status.test.ts
+index dfe7d95003a..8db8837144a 100644
+--- a/packages/provider-pi/src/server/status.test.ts
++++ b/packages/provider-pi/src/server/status.test.ts
+@@ -1,6 +1,8 @@
+ import * as NodeServices from "@effect/platform-node/NodeServices";
+ import { assert, describe, it } from "@effect/vitest";
+ import * as Cause from "effect/Cause";
++import * as Deferred from "effect/Deferred";
++import * as Duration from "effect/Duration";
+ import * as Effect from "effect/Effect";
+ import * as Fiber from "effect/Fiber";
+ import * as TestClock from "effect/testing/TestClock";
+@@ -444,4 +446,66 @@ describe("PiProvider", () => {
+         );
+       }).pipe(Effect.provide(NodeServices.layer)),
+   );
++
++  it.effect(
++    "keeps waiting past 2 seconds within textGenerationTimeoutMs so slow extension-free inventories still mark extension-only models",
++    () =>
++      Effect.gen(function* () {
++        const spawner = yield* piDiscoverySpawner(
++          {
++            models: [
++              { provider: "anthropic", id: "claude-opus" },
++              { provider: "extension", id: "ext-only" },
++            ],
++          },
++          { models: [{ provider: "anthropic", id: "claude-opus" }] },
++          Effect.sleep("3.5 seconds"),
++        );
++        const fiber = yield* checkPiProviderStatus(settings).pipe(
++          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
++          Effect.forkChild,
++        );
++        yield* Effect.yieldNow;
++        yield* TestClock.adjust("3.5 seconds");
++        const snapshot = yield* Fiber.join(fiber);
++        const opus = snapshot.models.find((model) => model.slug === "anthropic/claude-opus");
++        const extOnly = snapshot.models.find((model) => model.slug === "extension/ext-only");
++        assert.strictEqual(opus?.supportsTextGeneration, undefined);
++        assert.strictEqual(extOnly?.supportsTextGeneration, false);
++      }).pipe(Effect.provide(NodeServices.layer)),
++  );
++
++  it.effect.each([
++    { override: undefined, expectedTextGenTimeoutMs: 5_000 },
++    { override: "60000", expectedTextGenTimeoutMs: 30_000 },
++    { override: "2147483647", expectedTextGenTimeoutMs: Math.floor(2_147_483_647 / 2) },
++  ] as const)(
++    "bounds a hung text-generation probe inside the outer deadline with T3CODE_PI_PROBE_TIMEOUT_MS=$override",
++    ({ override, expectedTextGenTimeoutMs }) =>
++      Effect.gen(function* () {
++        const hung = yield* Deferred.make<void>();
++        const spawner = yield* piDiscoverySpawner(
++          {
++            models: [{ provider: "anthropic", id: "claude-opus" }],
++          },
++          undefined,
++          Deferred.succeed(hung, undefined).pipe(Effect.andThen(Effect.never)),
++        );
++        const env: NodeJS.ProcessEnv =
++          override === undefined ? {} : { T3CODE_PI_PROBE_TIMEOUT_MS: override };
++        const fiber = yield* checkPiProviderStatus(settings, env).pipe(
++          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
++          Effect.forkChild,
++        );
++        yield* Deferred.await(hung);
++        yield* TestClock.adjust(Duration.millis(expectedTextGenTimeoutMs));
++        const snapshot = yield* Fiber.join(fiber);
++        assert.strictEqual(snapshot.status, "ready");
++        assert.strictEqual(snapshot.auth.status, "authenticated");
++        assert.deepEqual(
++          snapshot.models.map((model) => model.slug),
++          ["default", "anthropic/claude-opus"],
++        );
++      }).pipe(Effect.provide(NodeServices.layer)),
++  );
+ });
+diff --git a/packages/provider-pi/src/server/status.ts b/packages/provider-pi/src/server/status.ts
+index 76a05fde0b8..cb3af9a9cdb 100644
+--- a/packages/provider-pi/src/server/status.ts
++++ b/packages/provider-pi/src/server/status.ts
+@@ -155,6 +155,7 @@ const makePiDiscoveryConnection = Effect.fnUntraced(function* (
+     ephemeral: true,
+     disableExtensions: textGenerationLaunch,
+     disableTools: textGenerationLaunch,
++    disableResources: textGenerationLaunch,
+     shortLived: true,
+   });
+   const connection = yield* makePiRpcConnection({
+@@ -209,6 +210,7 @@ const discoverPiTextGenerationModelSlugs = Effect.fn(
+   piSettings: PiSettings,
+   environment: NodeJS.ProcessEnv,
+   launchArgs: ReadonlyArray<string>,
++  timeoutMs: number,
+   cwd?: string,
+ ) {
+   const connection = yield* makePiDiscoveryConnection(
+@@ -218,7 +220,7 @@ const discoverPiTextGenerationModelSlugs = Effect.fn(
+     cwd,
+     true,
+   );
+-  const modelsData = yield* connection.request({ type: "get_available_models" });
++  const modelsData = yield* connection.request({ type: "get_available_models" }, timeoutMs);
+   const models = yield* Effect.fromResult(parseDiscoveredModels(modelsData, undefined));
+   return new Set(models.map((model) => model.slug));
+ }, Effect.scoped);
+@@ -230,12 +232,19 @@ const discoverPiViaRpc = Effect.fn("PiProviderStatus.discoverPiViaRpc")(function
+   cwd?: string,
+ ) {
+   const timeoutMs = resolveProviderProbeTimeoutMs("pi", PI_RPC_DISCOVERY_TIMEOUT_MS, environment);
++  // Keep this optional probe strictly inside the outer discovery deadline so it can never push
++  // checkPiProviderStatus past its timeout even when T3CODE_PI_PROBE_TIMEOUT_MS is raised.
++  const textGenerationTimeoutMs = Math.min(
++    resolveProviderProbeTimeoutMs("pi", PI_TEXT_GENERATION_DISCOVERY_TIMEOUT_MS, environment),
++    Math.max(PI_TEXT_GENERATION_DISCOVERY_TIMEOUT_MS, Math.floor(timeoutMs / 2)),
++  );
+   // This optional probe must finish before the normal discovery deadline so
+   // it cannot discard an otherwise usable catalog and authentication state.
+   const textGenerationModelSlugsFiber = yield* discoverPiTextGenerationModelSlugs(
+     piSettings,
+     environment,
+     launchArgs,
++    textGenerationTimeoutMs,
+     cwd,
+   ).pipe(
+     // Pi exits before answering when launch args name a provider only an extension registers.
+@@ -246,7 +255,7 @@ const discoverPiViaRpc = Effect.fn("PiProviderStatus.discoverPiViaRpc")(function
+     ),
+     Effect.orElseSucceed(() => undefined),
+     Effect.timeoutOrElse({
+-      duration: PI_TEXT_GENERATION_DISCOVERY_TIMEOUT_MS,
++      duration: textGenerationTimeoutMs,
+       orElse: () => Effect.void,
+     }),
+     Effect.forkScoped,
+diff --git a/packages/shared/src/relayClient.test.ts b/packages/shared/src/relayClient.test.ts
+index e324ba9e1c9..86d35695715 100644
+--- a/packages/shared/src/relayClient.test.ts
++++ b/packages/shared/src/relayClient.test.ts
+@@ -561,4 +561,97 @@ describe("RelayClient", () => {
+     expect(RelayClient.compareCloudflaredVersions("2025.10.0", "2025.6.1")).toBeGreaterThan(0);
+     expect(RelayClient.compareCloudflaredVersions("2023.8.2", "2025.6.1")).toBeLessThan(0);
+   });
++
++  it("resolves T3CODE_RELAY_PROBE_TIMEOUT_MS only when extending above the default", () => {
++    for (const defaultMs of [10_000, 120_000] as const) {
++      expect(RelayClient.resolveRelayProbeTimeoutMs(defaultMs, {})).toBe(defaultMs);
++      expect(
++        RelayClient.resolveRelayProbeTimeoutMs(defaultMs, {
++          T3CODE_RELAY_PROBE_TIMEOUT_MS: String(defaultMs + 1),
++        }),
++      ).toBe(defaultMs + 1);
++      expect(
++        RelayClient.resolveRelayProbeTimeoutMs(defaultMs, {
++          T3CODE_RELAY_PROBE_TIMEOUT_MS: "2147483647",
++        }),
++      ).toBe(2_147_483_647);
++      for (const bad of [
++        "",
++        "   ",
++        "0",
++        "-5",
++        "NaN",
++        "Infinity",
++        "abc",
++        "15000.5",
++        "2147483648",
++        String(defaultMs),
++        String(defaultMs - 1),
++      ]) {
++        const resolved = RelayClient.resolveRelayProbeTimeoutMs(defaultMs, {
++          T3CODE_RELAY_PROBE_TIMEOUT_MS: bad,
++        });
++        expect(resolved).toBe(defaultMs);
++        expect(resolved).toBeGreaterThanOrEqual(defaultMs);
++      }
++    }
++  });
++
++  it.effect.skipIf(windowsHost)(
++    "extends cloudflared version probe deadline when T3CODE_RELAY_PROBE_TIMEOUT_MS is set",
++    () =>
++      Effect.gen(function* () {
++        const fileSystem = yield* FileSystem.FileSystem;
++        const baseDir = yield* fileSystem.makeTempDirectoryScoped({
++          prefix: "t3-cloudflared-test-",
++        });
++        const managedPath = managedPathFor(baseDir, RelayClient.CLOUDFLARED_VERSION);
++        yield* writeExecutable(managedPath);
++        let probing = yield* Deferred.make<void>();
++        const manager = yield* RelayClient.makeCloudflaredRelayClient({
++          baseDir,
++          releaseAsset: testReleaseAsset,
++        }).pipe(
++          Effect.provideService(
++            ChildProcessSpawner.ChildProcessSpawner,
++            ChildProcessSpawner.make(() =>
++              Deferred.succeed(probing, undefined).pipe(
++                Effect.andThen(Effect.sleep("15 seconds")),
++                Effect.as(
++                  makeHandle(
++                    0,
++                    `cloudflared version ${RelayClient.CLOUDFLARED_VERSION} (built 2026-01-01-00:00 UTC)\n`,
++                  ),
++                ),
++              ),
++            ),
++          ),
++        );
++
++        const defaultResolve = yield* manager.resolve.pipe(Effect.forkChild);
++        yield* Deferred.await(probing);
++        yield* TestClock.adjust("15 seconds");
++        expect(yield* Fiber.join(defaultResolve)).toMatchObject({
++          status: "missing",
++          version: RelayClient.CLOUDFLARED_VERSION,
++        });
++
++        probing = yield* Deferred.make<void>();
++        const extendedResolve = yield* manager.resolve.pipe(
++          Effect.provideService(HostProcess.Environment, {
++            PATH: "",
++            T3CODE_RELAY_PROBE_TIMEOUT_MS: "25000",
++          }),
++          Effect.forkChild,
++        );
++        yield* Deferred.await(probing);
++        yield* TestClock.adjust("15 seconds");
++        expect(yield* Fiber.join(extendedResolve)).toMatchObject({
++          status: "available",
++          executablePath: managedPath,
++          source: "managed",
++          version: RelayClient.CLOUDFLARED_VERSION,
++        });
++      }).pipe(Effect.scoped, Effect.provide(layerInstallRuntime("linux"))),
++  );
+ });
+diff --git a/packages/shared/src/relayClient.ts b/packages/shared/src/relayClient.ts
+index 768807f0f31..d83bea43e34 100644
+--- a/packages/shared/src/relayClient.ts
++++ b/packages/shared/src/relayClient.ts
+@@ -140,9 +140,20 @@ const INSTALL_LOCK_RETRY_COUNT = 100;
+ const INSTALL_LOCK_RETRY_DELAY = "100 millis";
+ // Legacy locks have no owner; allow both ten-minute download stages and the install tail.
+ const INSTALL_LOCK_LEGACY_STALE_MS = 30 * 60 * 1_000;
+-const VERSION_PROBE_TIMEOUT = "10 seconds";
++const RELAY_PROBE_TIMEOUT_ENV_NAME = "T3CODE_RELAY_PROBE_TIMEOUT_MS";
++const VERSION_PROBE_TIMEOUT_MS = 10_000;
+ // Antivirus scans can hold the first launch of a freshly downloaded binary for 20-30 s.
+-const INSTALL_VALIDATION_TIMEOUT = "2 minutes";
++const INSTALL_VALIDATION_TIMEOUT_MS = 2 * 60_000;
++
++export function resolveRelayProbeTimeoutMs(
++  defaultTimeoutMs: number,
++  environment: NodeJS.ProcessEnv = {},
++): number {
++  const timeoutMs = Number(environment[RELAY_PROBE_TIMEOUT_ENV_NAME]);
++  return Number.isInteger(timeoutMs) && timeoutMs > defaultTimeoutMs && timeoutMs <= 2_147_483_647
++    ? timeoutMs
++    : defaultTimeoutMs;
++}
+ 
+ const ACTIVATE_RETRY_COUNT = 40;
+ const ACTIVATE_RETRY_DELAY = "250 millis";
+@@ -304,8 +315,10 @@ export const makeCloudflaredRelayClient = Effect.fn("cloudflared.make")(function
+ 
+   const runVersionProbe = Effect.fn("cloudflared.runVersionProbe")(function* (
+     executablePath: string,
+-    timeout: Duration.Input,
++    defaultTimeoutMs: number,
+   ) {
++    const environment = yield* HostProcess.Environment;
++    const timeout = Duration.millis(resolveRelayProbeTimeoutMs(defaultTimeoutMs, environment));
+     return yield* spawner
+       .string(ChildProcess.make(executablePath, ["version"], { stdin: "ignore", stderr: "ignore" }))
+       .pipe(
+@@ -318,7 +331,7 @@ export const makeCloudflaredRelayClient = Effect.fn("cloudflared.make")(function
+ 
+   // Cache successful version probes per file revision; do not let transient failures hide valid binaries.
+   const versionCache = yield* Cache.makeWith(
+-    (key: VersionProbeKey) => runVersionProbe(key.executablePath, VERSION_PROBE_TIMEOUT),
++    (key: VersionProbeKey) => runVersionProbe(key.executablePath, VERSION_PROBE_TIMEOUT_MS),
+     {
+       capacity: 16,
+       timeToLive: (exit) =>
+@@ -672,7 +685,10 @@ export const makeCloudflaredRelayClient = Effect.fn("cloudflared.make")(function
+       }
+       yield* report("validating");
+       // Verify the pin so mislabeled assets cannot cause repeated redownloads.
+-      const installedVersion = yield* runVersionProbe(executablePath, INSTALL_VALIDATION_TIMEOUT);
++      const installedVersion = yield* runVersionProbe(
++        executablePath,
++        INSTALL_VALIDATION_TIMEOUT_MS,
++      );
+       if (installedVersion !== CLOUDFLARED_VERSION) {
+         return yield* new RelayClientInstallError({
+           reason: "validation_failed",
+diff --git a/packages/source-control-core/src/server/discovery.ts b/packages/source-control-core/src/server/discovery.ts
+index db1e296e01b..ff2194af72f 100644
+--- a/packages/source-control-core/src/server/discovery.ts
++++ b/packages/source-control-core/src/server/discovery.ts
+@@ -91,8 +91,24 @@ const DEFAULT_PROBE_TIMEOUT_MS = 5_000;
+ /** An API host that stalls must not hold the whole discovery answer behind it. */
+ const API_PROBE_TIMEOUT = "3 seconds";
+ 
+-function probeTimeoutMs(spec: SourceControlCliDiscoverySpec): number {
+-  return spec.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
++export function resolveSourceControlProbeTimeoutMs(
++  defaultTimeoutMs: number,
++  environment: NodeJS.ProcessEnv = process.env,
++): number {
++  const timeoutMs = Number(environment.T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS);
++  return Number.isInteger(timeoutMs) && timeoutMs > defaultTimeoutMs && timeoutMs <= 2_147_483_647
++    ? timeoutMs
++    : defaultTimeoutMs;
++}
++
++function probeTimeoutMs(
++  spec: SourceControlCliDiscoverySpec,
++  environment: NodeJS.ProcessEnv = process.env,
++): number {
++  return resolveSourceControlProbeTimeoutMs(
++    spec.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS,
++    environment,
++  );
+ }
+ 
+ interface DiscoveryProbeResult {
+@@ -211,18 +227,19 @@ export const isExecutableOnPath = Effect.fnUntraced(function* (executable: strin
+   return path !== undefined;
+ });
+ 
+-function probeCli(input: {
++const probeCli = Effect.fn("SourceControlDiscovery.probeCli")(function* (input: {
+   readonly spec: SourceControlCliDiscoverySpec;
+   readonly process: SourceControlHost.SourceControlHost["Service"]["process"];
+   readonly cwd: string;
+-}): Effect.Effect<DiscoveryProbeResult> {
+-  return input.process
++}): Effect.fn.Return<DiscoveryProbeResult> {
++  const environment = yield* HostProcess.Environment;
++  return yield* input.process
+     .run({
+       operation: "source-control.discovery.probe",
+       command: input.spec.executable,
+       args: input.spec.versionArgs,
+       cwd: input.cwd,
+-      timeoutMs: probeTimeoutMs(input.spec),
++      timeoutMs: probeTimeoutMs(input.spec, environment),
+       maxOutputBytes: 8_000,
+       appendTruncationMarker: true,
+     })
+@@ -255,7 +272,7 @@ function probeCli(input: {
+         }),
+       ),
+     );
+-}
++});
+ 
+ export function probeSourceControlProvider(input: {
+   readonly spec: SourceControlProviderDiscoverySpec;
+@@ -296,7 +313,7 @@ export function probeSourceControlProvider(input: {
+         cwd: input.cwd,
+         ...(spec.probeEnv ? { env: spec.probeEnv(args, environment) } : {}),
+         allowNonZeroExit: true,
+-        timeoutMs: probeTimeoutMs(spec),
++        timeoutMs: probeTimeoutMs(spec, environment),
+         maxOutputBytes: 8_000,
+         appendTruncationMarker: true,
+       })
+@@ -457,7 +474,7 @@ function refineWithSpec(input: {
+         cwd: input.cwd,
+         ...(spec.probeEnv ? { env: spec.probeEnv(args, environment) } : {}),
+         allowNonZeroExit: true,
+-        timeoutMs: probeTimeoutMs(spec),
++        timeoutMs: probeTimeoutMs(spec, environment),
+         maxOutputBytes: 8_000,
+         appendTruncationMarker: true,
+       }),
+diff --git a/packages/source-control-github/src/server/GitHubCredentials.test.ts b/packages/source-control-github/src/server/GitHubCredentials.test.ts
+index 3b2c80453ad..7302baa1a04 100644
+--- a/packages/source-control-github/src/server/GitHubCredentials.test.ts
++++ b/packages/source-control-github/src/server/GitHubCredentials.test.ts
+@@ -7,6 +7,7 @@ import * as Redacted from "effect/Redacted";
+ import * as TestClock from "effect/testing/TestClock";
+ import { HttpClient } from "effect/http";
+ import { ChildProcessSpawner } from "effect/process";
++import * as HostProcess from "@t3tools/shared/HostProcess";
+ 
+ import {
+   DEFAULT_SERVER_SETTINGS,
+@@ -41,11 +42,20 @@ function harness(
+   tokens: Record<string, string> = {},
+   activeLogin: string | null = "personal",
+   tokenTimesOut = false,
++  environment?: NodeJS.ProcessEnv,
+ ) {
+   const calls: Array<ReadonlyArray<string>> = [];
++  const timeouts: Array<{ readonly operation: string; readonly timeoutMs: number | undefined }> =
++    [];
++  const recordCall = (
++    input: Parameters<SourceControlHost.SourceControlHost["Service"]["process"]["run"]>[0],
++  ) => {
++    calls.push(input.args);
++    timeouts.push({ operation: input.operation, timeoutMs: input.timeoutMs });
++  };
+   const answer: SourceControlHost.SourceControlHost["Service"]["process"]["run"] = (input) =>
+     Effect.sync(() => {
+-      calls.push(input.args);
++      recordCall(input);
+       if (input.args[0] === "config") {
+         return {
+           exitCode: ChildProcessSpawner.ExitCode(0),
+@@ -95,7 +105,7 @@ function harness(
+     });
+   const run: typeof answer = (input) =>
+     tokenTimesOut && input.args[0] === "auth"
+-      ? Effect.sync(() => calls.push(input.args)).pipe(
++      ? Effect.sync(() => recordCall(input)).pipe(
+           Effect.andThen(
+             new VcsProcessTimeoutError({
+               operation: input.operation,
+@@ -106,7 +116,13 @@ function harness(
+           ),
+         )
+       : answer(input);
+-  const layer = GitHubCredentials.layer.pipe(
++  const credentialsLayer =
++    environment === undefined
++      ? GitHubCredentials.layer
++      : GitHubCredentials.layer.pipe(
++          Layer.provide(Layer.succeed(HostProcess.Environment, environment)),
++        );
++  const layer = credentialsLayer.pipe(
+     Layer.provideMerge(
+       TestSourceControlHost.layer({
+         settings: applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+@@ -124,7 +140,7 @@ function harness(
+       ),
+     ),
+   );
+-  return { layer, calls };
++  return { layer, calls, timeouts };
+ }
+ 
+ describe("GitHubCredentials", () => {
+@@ -295,4 +311,38 @@ describe("GitHubCredentials", () => {
+       expect(calls).toEqual([]);
+     }).pipe(Effect.provide(layer));
+   });
++
++  it.effect.each([
++    {
++      label: "default",
++      environment: {},
++      expectedActiveTimeoutMs: 3_000,
++      expectedGetTimeoutMs: 10_000,
++    },
++    {
++      label: "extended",
++      environment: { T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS: "60000" },
++      expectedActiveTimeoutMs: 60_000,
++      expectedGetTimeoutMs: 60_000,
++    },
++    {
++      label: "non-shortening",
++      environment: { T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS: "5000" },
++      expectedActiveTimeoutMs: 5_000,
++      expectedGetTimeoutMs: 10_000,
++    },
++  ] as const)(
++    "honors T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS without a 20s cap on activeAccount/get ($label)",
++    ({ environment, expectedActiveTimeoutMs, expectedGetTimeoutMs }) => {
++      const { layer, timeouts } = harness({}, [], {}, "personal", false, environment);
++      return Effect.gen(function* () {
++        const credentials = yield* GitHubCredentials.GitHubCredentials;
++        yield* credentials.get("github.com");
++        expect(timeouts).toEqual([
++          { operation: "GitHubCredentials.activeAccount", timeoutMs: expectedActiveTimeoutMs },
++          { operation: "GitHubCredentials.get", timeoutMs: expectedGetTimeoutMs },
++        ]);
++      }).pipe(Effect.provide(layer));
++    },
++  );
+ });
+diff --git a/packages/source-control-github/src/server/GitHubCredentials.ts b/packages/source-control-github/src/server/GitHubCredentials.ts
+index 41203126cb4..56f308adae9 100644
+--- a/packages/source-control-github/src/server/GitHubCredentials.ts
++++ b/packages/source-control-github/src/server/GitHubCredentials.ts
+@@ -1,3 +1,4 @@
++import { resolveSourceControlProbeTimeoutMs } from "@t3tools/source-control-core/server/discovery";
+ import { normalizeHost } from "@t3tools/source-control-core/server/pullRequestUtils";
+ import * as Cache from "effect/Cache";
+ import * as Context from "effect/Context";
+@@ -221,7 +222,7 @@ export const make = Effect.gen(function* () {
+           GH_ENTERPRISE_TOKEN: "",
+           GITHUB_ENTERPRISE_TOKEN: "",
+         },
+-        timeoutMs: 10_000,
++        timeoutMs: resolveSourceControlProbeTimeoutMs(10_000, environment),
+         concurrency: GH_PROCESS_CONCURRENCY,
+       })
+       .pipe(
+@@ -253,7 +254,7 @@ export const make = Effect.gen(function* () {
+         args: ["config", "get", "user", "--host", host],
+         cwd: workingDirectory,
+         env: { GH_DEBUG: "", GH_PROMPT_DISABLED: "1" },
+-        timeoutMs: 3_000,
++        timeoutMs: resolveSourceControlProbeTimeoutMs(3_000, environment),
+         concurrency: GH_PROCESS_CONCURRENCY,
+       })
+       .pipe(
+diff --git a/packages/source-control-github/src/server/GitHubHttpClient.ts b/packages/source-control-github/src/server/GitHubHttpClient.ts
+index 03e1ba0860d..98b68069b7c 100644
+--- a/packages/source-control-github/src/server/GitHubHttpClient.ts
++++ b/packages/source-control-github/src/server/GitHubHttpClient.ts
+@@ -1,4 +1,5 @@
+ import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient";
++import { resolveSourceControlProbeTimeoutMs } from "@t3tools/source-control-core/server/discovery";
+ import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
+ import * as HostProcess from "@t3tools/shared/HostProcess";
+ import * as Effect from "effect/Effect";
+@@ -15,6 +16,7 @@ export const layer = Layer.effect(
+     const fallback = yield* HttpClient.HttpClient;
+     const host = yield* SourceControlHost.SourceControlHost;
+     const cwd = yield* HostProcess.WorkingDirectory;
++    const environment = yield* HostProcess.Environment;
+     const socketPath = yield* host.process
+       .run({
+         operation: "GitHubHttpClient.config",
+@@ -22,7 +24,7 @@ export const layer = Layer.effect(
+         args: ["config", "get", "http_unix_socket"],
+         cwd,
+         env: { GH_DEBUG: "", GH_PROMPT_DISABLED: "1" },
+-        timeoutMs: 10_000,
++        timeoutMs: resolveSourceControlProbeTimeoutMs(10_000, environment),
+         concurrency: GH_PROCESS_CONCURRENCY,
+       })
+       .pipe(
+diff --git a/packages/source-control-github/src/server/GitHubRest.test.ts b/packages/source-control-github/src/server/GitHubRest.test.ts
+index b178d8902cc..fed69a3b289 100644
+--- a/packages/source-control-github/src/server/GitHubRest.test.ts
++++ b/packages/source-control-github/src/server/GitHubRest.test.ts
+@@ -418,6 +418,51 @@ describe("GitHubRest", () => {
+     },
+   );
+ 
++  it.effect.each([
++    { label: "default", env: {}, expectedTimeoutMs: 10_000 },
++    {
++      label: "extended",
++      env: { T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS: "60000" },
++      expectedTimeoutMs: 60_000,
++    },
++    {
++      label: "non-shortening",
++      env: { T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS: "5000" },
++      expectedTimeoutMs: 10_000,
++    },
++  ] as const)(
++    "honors T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS without a 20s cap on gh config ($label)",
++    ({ env, expectedTimeoutMs }) => {
++      const recordedTimeouts: Array<number | undefined> = [];
++      const fallback = Layer.succeed(
++        HttpClient.HttpClient,
++        HttpClient.make((request) =>
++          Effect.succeed(HttpClientResponse.fromWeb(request, json({ login: "ok" }))),
++        ),
++      );
++      const host = TestSourceControlHost.layer({
++        process: {
++          run: (input) => {
++            recordedTimeouts.push(input.timeoutMs);
++            return Effect.succeed(TestSourceControlHost.processOutput("\n"));
++          },
++        },
++      });
++      return Effect.gen(function* () {
++        const api = yield* HttpClient.HttpClient;
++        yield* api.execute(HttpClientRequest.get("https://api.github.com/user"));
++        expect(recordedTimeouts).toEqual([expectedTimeoutMs]);
++      }).pipe(
++        Effect.provide(
++          GitHubHttpClient.layer.pipe(
++            Layer.provide(Layer.succeed(HostProcess.Environment, env)),
++            Layer.provide(Layer.merge(host, fallback)),
++          ),
++        ),
++      );
++    },
++  );
++
+   it.effect("traces the operation, path and quota, never the query string or the token", () => {
+     const spans: Array<Tracer.NativeSpan> = [];
+     const tracer = Tracer.make({
+diff --git a/packages/source-control-github/src/server/gitHubDiscovery.test.ts b/packages/source-control-github/src/server/gitHubDiscovery.test.ts
+index 0d1ab7d1afa..1c049532778 100644
+--- a/packages/source-control-github/src/server/gitHubDiscovery.test.ts
++++ b/packages/source-control-github/src/server/gitHubDiscovery.test.ts
+@@ -10,6 +10,7 @@ import * as Schema from "effect/Schema";
+ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+ import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
+ import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
++import { resolveSourceControlProbeTimeoutMs } from "@t3tools/source-control-core/server/discovery";
+ 
+ import * as GitHubCredentials from "./GitHubCredentials.ts";
+ import * as GitHubAppSignIn from "./GitHubAppSignIn.ts";
+@@ -184,3 +185,40 @@ it.effect.each([
+     assert.include(Option.getOrThrow(item.auth.detail), scenario.detail);
+   }),
+ );
++
++it("extends source-control CLI timeouts via T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS without shortening", () => {
++  for (const defaultMs of [3_000, 5_000, 10_000] as const) {
++    assert.strictEqual(resolveSourceControlProbeTimeoutMs(defaultMs, {}), defaultMs);
++    assert.strictEqual(
++      resolveSourceControlProbeTimeoutMs(defaultMs, {
++        T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS: String(defaultMs + 1),
++      }),
++      defaultMs + 1,
++    );
++    assert.strictEqual(
++      resolveSourceControlProbeTimeoutMs(defaultMs, {
++        T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS: "2147483647",
++      }),
++      2_147_483_647,
++    );
++    for (const bad of [
++      "",
++      "   ",
++      "0",
++      "-5",
++      "NaN",
++      "Infinity",
++      "abc",
++      "5000.5",
++      "2147483648",
++      String(defaultMs),
++      String(defaultMs - 1),
++    ]) {
++      const resolved = resolveSourceControlProbeTimeoutMs(defaultMs, {
++        T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS: bad,
++      });
++      assert.strictEqual(resolved, defaultMs);
++      assert.isAtLeast(resolved, defaultMs);
++    }
++  }
++});

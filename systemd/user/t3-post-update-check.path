@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch T3 Code binaries and runtime for version updates
+
+[Path]
+PathChanged=%h/.t3/userdata/server-runtime.json
+PathChanged=%h/.t3/bin/t3
+Unit=t3-post-update-check.service
+
+[Install]
+WantedBy=default.target

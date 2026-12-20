@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Pacman PostTransaction hook helper for t3code-nightly-bin local patches.
+
+Runs quickly (~5-20ms) and NEVER blocks waiting for /var/lib/pacman/db.lck.
+- If the installed app.asar already carries current t3codeLocalPatches stamps for all
+  non-parked enabled patches in frontstreet's manifest, prints a confirmation and exits 0 (no loop).
+- Otherwise prints a clear status line inside pacman/paru/Octopi output and schedules
+  frontstreet's user systemd unit `t3-local-patches.service` asynchronously (`--no-block`)
+  so the patch rebuild + validated auto-install runs right after pacman releases db.lck.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import pwd
+import stat
+import struct
+import subprocess
+from pathlib import Path
+
+TARGET_USER = "frontstreet"
+TARGET_HOME = Path("/home/frontstreet")
+ASAR_PATH = Path("/opt/t3code-nightly-bin/resources/app.asar")
+CONFIG_DIR = (TARGET_HOME / ".config/t3-patches").resolve()
+MANIFEST_PATH = CONFIG_DIR / "patches.json"
+PARKED_DIR = (TARGET_HOME / ".local/state/t3-patches/parked").resolve()
+MAX_USER_FILE_BYTES = 5 * 1024 * 1024
+
+
+def read_owned_regular_bytes(path: Path, expected_uid: int, allowed_root: Path) -> bytes | None:
+    try:
+        resolved = path.resolve()
+        resolved.relative_to(allowed_root)
+        fd = os.open(str(resolved), os.O_RDONLY | os.O_NOFOLLOW)
+    except (OSError, ValueError):
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != expected_uid or st.st_size > MAX_USER_FILE_BYTES:
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            return fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def read_asar_package_json(asar_path: Path) -> dict | None:
+    try:
+        with asar_path.open("rb") as fh:
+            prefix = fh.read(16)
+            if len(prefix) < 16:
+                return None
+            _, header_wrapper_size, _, json_len = struct.unpack("<IIII", prefix)
+            header_json_bytes = fh.read(json_len)
+            if len(header_json_bytes) != json_len:
+                return None
+            header = json.loads(header_json_bytes.decode("utf-8"))
+            pkg_entry = (header.get("files") or {}).get("package.json")
+            if not isinstance(pkg_entry, dict) or pkg_entry.get("unpacked"):
+                return None
+            offset = int(pkg_entry["offset"])
+            size = int(pkg_entry["size"])
+            data_start = 8 + header_wrapper_size
+            fh.seek(data_start + offset)
+            return json.loads(fh.read(size).decode("utf-8"))
+    except Exception:
+        return None
+
+
+def main() -> int:
+    if not ASAR_PATH.is_file():
+        return 0
+
+    try:
+        uid = pwd.getpwnam(TARGET_USER).pw_uid
+    except KeyError:
+        return 0
+
+    manifest_raw = read_owned_regular_bytes(MANIFEST_PATH, uid, CONFIG_DIR)
+    if manifest_raw is None:
+        return 0
+    try:
+        manifest = json.loads(manifest_raw.decode("utf-8"))
+    except Exception:
+        return 0
+
+    enabled = [p for p in (manifest.get("patches") or []) if p.get("enabled", True)]
+    if not enabled:
+        return 0
+
+    pkg_json = read_asar_package_json(ASAR_PATH)
+    if not pkg_json:
+        return 0
+
+    commit_hash = pkg_json.get("t3codeCommitHash")
+    raw_stamps = pkg_json.get("t3codeLocalPatches") or []
+    stamps_by_id = {
+        s.get("id"): s for s in raw_stamps if isinstance(s, dict) and isinstance(s.get("id"), str)
+    }
+
+    present = 0
+    parked_for_commit = 0
+    for p in enabled:
+        pid = p.get("id")
+        if not isinstance(pid, str):
+            continue
+        cur_local_sha = None
+        if p.get("kind") == "patch" and isinstance(p.get("path"), str):
+            raw_p = p["path"]
+            if raw_p.startswith("~/"):
+                raw_p = str(TARGET_HOME / raw_p[2:])
+            raw_bytes = read_owned_regular_bytes(Path(raw_p), uid, CONFIG_DIR)
+            if raw_bytes is None:
+                continue
+            cur_local_sha = hashlib.sha256(raw_bytes).hexdigest()
+
+        s = stamps_by_id.get(pid)
+        if s and (not commit_hash or not s.get("builtForCommit") or s.get("builtForCommit") == commit_hash):
+            if cur_local_sha is None or s.get("patchSha256") == cur_local_sha:
+                present += 1
+                continue
+
+        # If this build already has stamps for this commit and this patch is explicitly parked
+        # for this exact commit (with unchanged local hash), don't loop rebuilds.
+        if stamps_by_id and commit_hash:
+            pk_raw = read_owned_regular_bytes(PARKED_DIR / f"{pid}.json", uid, PARKED_DIR)
+            if pk_raw:
+                try:
+                    pk = json.loads(pk_raw.decode("utf-8"))
+                    tc = pk.get("target_commit")
+                    if isinstance(tc, str) and (tc == commit_hash or (len(commit_hash) >= 7 and tc.startswith(commit_hash))) and (
+                        cur_local_sha is None or pk.get("patch_sha256") == cur_local_sha
+                    ):
+                        parked_for_commit += 1
+                except Exception:
+                    pass
+
+    total = len(enabled)
+    if present + parked_for_commit == total and present > 0:
+        extra = f", {parked_for_commit} parked" if parked_for_commit else ""
+        print(f"==> T3 Code local patches verified active ({present}/{total} applied{extra}).", flush=True)
+        return 0
+
+    print(
+        f"==> Official T3 Code update detected ({present}/{total} local patches applied).",
+        flush=True,
+    )
+    print(
+        "==> Queuing automatic local patch rebuild & install (runs right after pacman exits)...",
+        flush=True,
+    )
+
+    bus_path = Path(f"/run/user/{uid}/bus")
+    if bus_path.exists():
+        env = {
+            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/bin",
+            "XDG_RUNTIME_DIR": f"/run/user/{uid}",
+            "DBUS_SESSION_BUS_ADDRESS": f"unix:path={bus_path}",
+        }
+        proc = subprocess.run(
+            [
+                "runuser",
+                "-u",
+                TARGET_USER,
+                "--",
+                "systemctl",
+                "--user",
+                "start",
+                "--no-block",
+                "t3-local-patches.service",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if proc.returncode == 0:
+            print(
+                "==> Watch progress: journalctl --user -fu t3-local-patches.service",
+                flush=True,
+            )
+        else:
+            print(
+                f"==> Note: could not nudge user service ({proc.stderr.strip()}); "
+                "t3-local-patches.path / reconcile timer will pick it up.",
+                flush=True,
+            )
+    else:
+        print(
+            "==> User session bus not active yet; t3-local-patches-reconcile.timer will apply patches after login.",
+            flush=True,
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

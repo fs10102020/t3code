@@ -1,0 +1,4247 @@
+#!/usr/bin/env python3
+"""Post-update verification and self-healing healthcheck for T3 Code.
+
+Run manually anytime (`t3-verify`), or automatically via systemd user path unit
+(`t3-post-update-check.path`) whenever T3 Code updates and launches a new build.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import errno
+import fcntl
+import json
+import math
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Iterator
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+HOME = Path.home()
+T3_HOME = HOME / ".t3"
+USERDATA = T3_HOME / "userdata"
+CACHES = T3_HOME / "caches"
+LOGS = USERDATA / "logs"
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "t3-verify"
+LAST_CHECKED_FILE = STATE_DIR / "last-checked.json"
+LAST_REPORT_TXT = STATE_DIR / "last-report.txt"
+LAST_REPORT_JSON = STATE_DIR / "last-report.json"
+LAST_HARNESS_NOTIFY_FILE = STATE_DIR / "last-harness-notify.json"
+LOCK_FILE = STATE_DIR / "run.lock"
+
+CORE_PROVIDERS = ("antigravity", "opencode", "claudeAgent", "codex", "pi")
+QUOTA_PROVIDERS = ("antigravity", "opencode", "claudeAgent", "codex")
+GEMINI_CONFIG = HOME / ".gemini/config"
+PLUGIN_DIR = GEMINI_CONFIG / "plugins/hermes-self-improvement"
+SKILL_CURATOR = PLUGIN_DIR / "scripts/skill_curator.py"
+
+# Non-error interrupts that are routine during T3 server operation.
+# Note: ws.rpc.* spans are governed by the post-pass clean-interrupt + 0 Failure/Die rules,
+# never unconditionally skipped via BENIGN_SPAN_FRAGMENTS.
+BENIGN_SPAN_FRAGMENTS = (
+    "Vcs",
+    "Git",
+    "git",
+    "detectRepository",
+    "watchPromptInactivity",
+    "ProviderSessionManager.releaseIfStillIdle",
+    "restartOnFeatureFlagChange",
+    "NonBlockingSpawner.spawn",
+    "processRunner.runProcessCore",
+    "enrichSnapshot",
+    "ManagedTunnelOrigin.watch",
+    "CheckpointStore.resolveCleanHead",
+    "cloud.host_enrollment",
+)
+
+# Provider/daemon probe spans that can time out under cold-start HDD I/O at boot.
+COLD_START_INTERRUPT_FRAGMENTS = (
+    "OpenCode",
+    "PiProviderStatus",
+    "CodexAppServer",
+    "probeCodex",
+    "snapshotProbe",
+)
+
+COLD_START_TRACE_WINDOW_S = 35
+COLD_START_RECOVERY_GRACE_S = 360  # 5m provider refresh interval + 60s grace
+
+OPENCODE_DB = HOME / ".local/share/opencode/opencode.db"
+OPENCODE_DB_WARN_BYTES = int(2.5 * 1024 * 1024 * 1024)  # 2.5 GiB
+
+
+@dataclass
+class CheckResult:
+    name: str
+    status: str  # PASS | WARN | FAIL
+    summary: str
+    details: list[str] = field(default_factory=list)
+    fixed: list[str] = field(default_factory=list)
+
+
+def run_cmd(cmd: list[str], timeout: float = 20.0) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+    except FileNotFoundError:
+        return 127, "", f"command not found: {cmd[0]}"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"timed out after {timeout:.0f}s: {' '.join(cmd)}"
+
+
+def normalize_pkg_version(raw: str) -> str:
+    # AUR encodes 0.1.15-nightly.20261206.5799 as 0.1.15_nightly.20261206.5799-1
+    ver = re.sub(r"-\d+$", "", raw.strip())
+    ver = ver.replace("_nightly.", "-nightly.").replace("_preview.", "-preview.")
+    return ver
+
+
+def parse_iso_utc(ts: str | None) -> datetime | None:
+    if not isinstance(ts, str) or not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def read_json(path: Path) -> Any:
+    with path.open("r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+_FSYNC_DIR_IGNORED_ERRNOS = frozenset(
+    e
+    for e in (
+        errno.EINVAL,
+        errno.EBADF,
+        errno.EROFS,
+        errno.EPERM,
+        errno.EACCES,
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+    )
+    if e is not None
+)
+
+
+def _fsync_dir(dir_path: Path) -> None:
+    """Fsync a directory fd so atomic renames survive power loss; propagate I/O and space errors."""
+    dir_fd: int | None = None
+    try:
+        dir_fd = os.open(str(dir_path), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        os.fsync(dir_fd)
+    except OSError as exc:
+        if exc.errno not in _FSYNC_DIR_IGNORED_ERRNOS:
+            raise
+    finally:
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+
+
+_LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def _sanitize_utf8_text(text: str) -> str:
+    """Replace lone UTF-16 surrogates (U+D800..U+DFFF) with U+FFFD so UTF-8 encoding never fails."""
+    try:
+        text.encode("utf-8")
+        return text
+    except UnicodeEncodeError:
+        return _LONE_SURROGATE_RE.sub("\ufffd", text)
+
+
+def _write_text_atomic(
+    path: Path,
+    text: str,
+    *,
+    fsync_file: bool = True,
+    mode: int | None = None,
+) -> None:
+    """Atomically write UTF-8 text via same-directory mkstemp + fchmod + fsync + os.replace + dir fsync."""
+    text = _sanitize_utf8_text(text)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    effective_mode = mode
+    if effective_mode is None:
+        try:
+            effective_mode = stat.S_IMODE(os.stat(path).st_mode)
+        except OSError:
+            effective_mode = 0o644
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        try:
+            fh = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+        with fh:
+            fh.write(text)
+            fh.flush()
+            os.fchmod(fh.fileno(), effective_mode)
+            if fsync_file:
+                os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+    if fsync_file:
+        _fsync_dir(path.parent)
+
+
+def get_installed_packages() -> dict[str, str]:
+    found: dict[str, str] = {}
+    for pkg in ("t3code-nightly-bin", "t3code-bin"):
+        rc, out, _ = run_cmd(["pacman", "-Q", pkg], timeout=10)
+        if rc == 0 and out:
+            parts = out.split()
+            if len(parts) >= 2:
+                found[pkg] = parts[1]
+    return found
+
+
+def get_server_runtime() -> dict[str, Any] | None:
+    path = USERDATA / "server-runtime.json"
+    if not path.is_file():
+        return None
+    try:
+        return read_json(path)
+    except Exception:
+        return None
+
+
+def check_package() -> tuple[CheckResult, str | None, str | None]:
+    pkgs = get_installed_packages()
+    if not pkgs:
+        return (
+            CheckResult("package", "FAIL", "Neither t3code-nightly-bin nor t3code-bin is installed"),
+            None,
+            None,
+        )
+    if len(pkgs) > 1:
+        return (
+            CheckResult("package", "FAIL", f"Multiple T3 packages installed: {', '.join(pkgs)}"),
+            None,
+            None,
+        )
+    pkg_name, raw_ver = next(iter(pkgs.items()))
+    norm_ver = normalize_pkg_version(raw_ver)
+
+    rc, out, err = run_cmd(["pacman", "-Qkk", pkg_name], timeout=120)
+    combined = "\n".join(x for x in (out, err) if x)
+    if rc != 0 or "0 altered files" not in combined:
+        lines = [line for line in combined.splitlines() if line.strip()][:8]
+        return (
+            CheckResult("package", "FAIL", f"{pkg_name} {raw_ver} integrity check failed", lines),
+            pkg_name,
+            norm_ver,
+        )
+    return (
+        CheckResult("package", "PASS", f"{pkg_name} {raw_ver} (0 altered files)"),
+        pkg_name,
+        norm_ver,
+    )
+
+
+def check_cli(pkg_name: str | None, expected_ver: str | None, do_fix: bool) -> CheckResult:
+    details: list[str] = []
+    fixed: list[str] = []
+    status = "PASS"
+
+    shim = T3_HOME / "bin/t3"
+    local_t3 = HOME / ".local/bin/t3"
+    local_t3code = HOME / ".local/bin/t3code"
+    expected_desktop = Path("/usr/bin/t3code-nightly" if pkg_name == "t3code-nightly-bin" else "/usr/bin/t3code")
+
+    if not shim.is_file() or not os.access(shim, os.X_OK):
+        return CheckResult("cli", "FAIL", f"Missing or non-executable shim: {shim}")
+
+    shim_text = shim.read_text(encoding="utf-8", errors="replace")
+    m = re.search(r"app='([^']+)'", shim_text)
+    if m:
+        app_bin = Path(m.group(1))
+        if not app_bin.is_file() or not os.access(app_bin, os.X_OK):
+            status = "FAIL"
+            details.append(f"Shim points to missing binary: {app_bin}")
+    else:
+        status = "WARN"
+        details.append("Could not parse app binary path from ~/.t3/bin/t3")
+
+    if local_t3.resolve() != shim.resolve():
+        if do_fix:
+            local_t3.parent.mkdir(parents=True, exist_ok=True)
+            if local_t3.exists() or local_t3.is_symlink():
+                local_t3.unlink()
+            local_t3.symlink_to(shim)
+            fixed.append(f"Relinked {local_t3} -> {shim}")
+        else:
+            status = "FAIL"
+            details.append(f"{local_t3} does not point to {shim} (run with --fix)")
+
+    if expected_desktop.is_file():
+        if not local_t3code.exists() or local_t3code.resolve() != expected_desktop.resolve():
+            if do_fix:
+                local_t3code.parent.mkdir(parents=True, exist_ok=True)
+                if local_t3code.exists() or local_t3code.is_symlink():
+                    local_t3code.unlink()
+                local_t3code.symlink_to(expected_desktop)
+                fixed.append(f"Relinked {local_t3code} -> {expected_desktop}")
+            else:
+                if status == "PASS":
+                    status = "WARN"
+                details.append(f"{local_t3code} does not point to {expected_desktop}")
+
+    t3_exe = str(local_t3 if local_t3.exists() else shim)
+    rc, out, err = run_cmd([t3_exe, "--version"], timeout=15)
+    cli_ver = out.splitlines()[0].strip() if out else ""
+    if rc != 0 or not cli_ver:
+        status = "FAIL"
+        details.append(f"t3 --version failed (rc={rc}): {err or out}")
+    elif expected_ver and expected_ver not in cli_ver:
+        status = "FAIL"
+        details.append(f"CLI version mismatch: {cli_ver} vs package {expected_ver}")
+
+    runtime_versions = T3_HOME / "runtime/versions"
+    if runtime_versions.is_dir():
+        leftovers = sorted(p.name for p in runtime_versions.iterdir())
+        if leftovers:
+            if status == "PASS":
+                status = "WARN"
+            details.append(f"Orphaned standalone runtimes in {runtime_versions}: {', '.join(leftovers)}")
+
+    summary = cli_ver or "CLI check"
+    if fixed:
+        summary += f" (fixed {len(fixed)})"
+    elif details and status != "PASS":
+        summary = details[0]
+    return CheckResult("cli", status, summary, details, fixed)
+
+
+def is_server_running(runtime: dict[str, Any] | None) -> bool:
+    if not runtime:
+        return False
+    pid = runtime.get("pid")
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    proc_dir = Path(f"/proc/{pid}")
+    if not proc_dir.is_dir():
+        return False
+    try:
+        # Reject recycled thread IDs (Tgid != pid) and recycled PIDs belonging to unrelated processes.
+        status_txt = (proc_dir / "status").read_text(encoding="utf-8", errors="ignore")
+        for line in status_txt.splitlines():
+            if line.startswith("Tgid:"):
+                tgid = int(line.split(":", 1)[1].strip())
+                if tgid != pid:
+                    return False
+                break
+        argv = [a for a in (proc_dir / "cmdline").read_bytes().decode("utf-8", errors="ignore").split("\0") if a]
+        if not argv:
+            return False
+        exe_name = Path(argv[0]).name.lower()
+        if exe_name not in ("t3code", "t3code-nightly", "t3", "node", "electron"):
+            return False
+        return any(
+            "apps/server/dist/bin.mjs" in a
+            or a.lower().endswith(("/t3code", "/t3code-nightly"))
+            or "/.t3/runtime/" in a
+            for a in argv
+        )
+    except (OSError, ValueError):
+        return False
+
+
+def get_package_install_time(pkg_name: str | None, raw_ver: str | None) -> datetime | None:
+    if not pkg_name:
+        return None
+    if raw_ver:
+        desc = Path(f"/var/lib/pacman/local/{pkg_name}-{raw_ver}/desc")
+        if desc.is_file():
+            try:
+                lines = desc.read_text(encoding="utf-8", errors="replace").splitlines()
+                for idx, line in enumerate(lines):
+                    if line.strip() == "%INSTALLDATE%" and idx + 1 < len(lines):
+                        return datetime.fromtimestamp(int(lines[idx + 1].strip()), tz=timezone.utc)
+            except (OSError, ValueError):
+                pass
+    asar = Path(f"/opt/{pkg_name}/resources/app.asar")
+    try:
+        return datetime.fromtimestamp(asar.stat().st_ctime, tz=timezone.utc)
+    except OSError:
+        return None
+
+
+def is_server_predating_package(
+    runtime: dict[str, Any] | None,
+    pkg_name: str | None,
+    raw_ver: str | None,
+) -> bool:
+    if not runtime or not pkg_name:
+        return False
+    started_at = parse_iso_utc(runtime.get("startedAt"))
+    installed_at = get_package_install_time(pkg_name, raw_ver)
+    if not started_at or not installed_at:
+        return False
+    return (_normalize_utc(installed_at) - _normalize_utc(started_at)).total_seconds() > 5.0
+
+
+def check_server(
+    runtime: dict[str, Any] | None,
+    expected_ver: str | None,
+    pkg_name: str | None = None,
+    raw_ver: str | None = None,
+) -> CheckResult:
+    if not runtime:
+        return CheckResult(
+            "server",
+            "WARN",
+            "T3 Code server is not running (server-runtime.json missing); start T3 Code to run live checks",
+        )
+
+    pid = runtime.get("pid")
+    origin = runtime.get("origin") or f"http://{runtime.get('host', '127.0.0.1')}:{runtime.get('port', 3773)}"
+    server_ver = runtime.get("serverVersion") or ""
+    details: list[str] = []
+    status = "PASS"
+
+    if not is_server_running(runtime):
+        return CheckResult(
+            "server",
+            "WARN",
+            f"T3 Code server is not running (last PID {pid}, {server_ver or 'unknown'}); start T3 Code to run live checks",
+        )
+
+    if expected_ver and server_ver != expected_ver:
+        status = "WARN"
+        details.append(
+            f"Running server is {server_ver}, installed package is {expected_ver} (restart T3 Code to activate update)"
+        )
+    elif is_server_predating_package(runtime, pkg_name, raw_ver):
+        status = "WARN"
+        ver_label = raw_ver or expected_ver or "installed package"
+        details.append(
+            f"Running server (started {runtime.get('startedAt')}) predates installed {ver_label} (restart T3 Code to activate patched build)"
+        )
+
+    try:
+        req = urllib.request.Request(f"{origin}/", method="GET")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            if resp.status != 200:
+                status = "FAIL"
+                details.append(f"GET {origin}/ returned HTTP {resp.status}")
+    except Exception as exc:
+        return CheckResult("server", "FAIL", f"Loopback server {origin} unreachable: {exc}")
+
+    summary = f"PID {pid} on {origin} ({server_ver})"
+    if details and status != "PASS":
+        summary = details[0]
+    return CheckResult("server", status, summary, details)
+
+
+def check_database(server_alive: bool = True) -> CheckResult:
+    details: list[str] = []
+    status = "PASS"
+
+    t3_exe = str(HOME / ".local/bin/t3")
+    rc, out, err = run_cmd([t3_exe, "doctor", "--dry-run"], timeout=30)
+    combined = "\n".join(x for x in (out, err) if x)
+    if rc != 0:
+        status = "FAIL"
+        details.append(f"t3 doctor --dry-run exited {rc}: {combined[:200]}")
+    else:
+        first_lines = [line.strip() for line in combined.splitlines() if line.strip()]
+        has_recommended = any("(recommended)" in line for line in first_lines)
+        has_missing_legacy = any(
+            "missing legacy records" in line or "Could not check for missing" in line
+            for line in first_lines
+        )
+        if has_recommended or has_missing_legacy:
+            status = "WARN"
+            details.append("t3 doctor suggests repair: " + " | ".join(first_lines[:3]))
+
+    db_path = USERDATA / "statev2.sqlite"
+    project_id = None
+    if not db_path.is_file():
+        return CheckResult("database", "FAIL", f"Missing database: {db_path}", details)
+
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+        try:
+            row = con.execute("SELECT project_id, title FROM projection_projects LIMIT 1").fetchone()
+            if row:
+                project_id = row[0]
+        finally:
+            con.close()
+    except Exception as exc:
+        return CheckResult("database", "FAIL", f"Failed to read statev2.sqlite: {exc}", details)
+
+    thread_count = None
+    if not server_alive:
+        details.append("Skipped live RPC check (T3 Code server is not running)")
+    elif project_id:
+        rc2, out2, err2 = run_cmd([t3_exe, "thread", "list", "--project", project_id, "--json"], timeout=15)
+        if rc2 != 0:
+            status = "FAIL"
+            details.append(f"t3 thread list failed (rc={rc2}): {err2 or out2}")
+        else:
+            try:
+                threads = json.loads(out2)
+                if not isinstance(threads, list):
+                    status = "FAIL"
+                    details.append("t3 thread list did not return a JSON array")
+                else:
+                    thread_count = len(threads)
+            except json.JSONDecodeError as exc:
+                status = "FAIL"
+                details.append(f"t3 thread list returned invalid JSON: {exc}")
+
+    if OPENCODE_DB.is_file():
+        oc_size = OPENCODE_DB.stat().st_size
+        if oc_size > OPENCODE_DB_WARN_BYTES:
+            if status == "PASS":
+                status = "WARN"
+            details.append(
+                f"opencode.db is {oc_size / (1024**3):.2f} GiB (>2.5 GiB); consider VACUUM with SQLITE_TMPDIR"
+            )
+
+    db_mb = db_path.stat().st_size / (1024 * 1024)
+    summary = f"statev2.sqlite {db_mb:.1f} MiB, doctor clean"
+    if thread_count is not None:
+        summary += f", RPC OK ({thread_count} threads)"
+    elif not server_alive:
+        summary += ", RPC skipped (server stopped)"
+    if details and status != "PASS":
+        summary = details[0]
+    return CheckResult("database", status, summary, details)
+
+
+def check_settings() -> CheckResult:
+    details: list[str] = []
+    status = "PASS"
+
+    settings_path = USERDATA / "settings.json"
+    if not settings_path.is_file():
+        return CheckResult("settings", "WARN", "settings.json not found")
+    try:
+        settings = read_json(settings_path)
+    except Exception as exc:
+        return CheckResult("settings", "FAIL", f"settings.json invalid JSON: {exc}")
+
+    sources = settings.get("usageLimitSources") or {}
+    ag_src = sources.get("antigravity")
+    if ag_src:
+        status = "FAIL"
+        details.append(f"Legacy usageLimitSources.antigravity still present: {ag_src}")
+
+    legacy_unit = HOME / ".config/systemd/user/t3-antigravity-quota.service"
+    if legacy_unit.exists():
+        status = "WARN"
+        details.append(f"Legacy systemd unit still exists: {legacy_unit}")
+
+    summary = "settings.json valid, no legacy quota hotfix"
+    if details:
+        summary = details[0]
+    return CheckResult("settings", status, summary, details)
+
+
+PROVIDER_PROBE_ENV_KEYS = {
+    "antigravity": "T3CODE_ANTIGRAVITY_PROBE_TIMEOUT_MS",
+    "claudeAgent": "T3CODE_CLAUDE_PROBE_TIMEOUT_MS",
+    "codex": "T3CODE_CODEX_PROBE_TIMEOUT_MS",
+    "opencode": "T3CODE_OPENCODE_PROBE_TIMEOUT_MS",
+    "pi": "T3CODE_PI_PROBE_TIMEOUT_MS",
+}
+
+ALL_PROBE_ENV_KEYS = (
+    "T3CODE_ANTIGRAVITY_PROBE_TIMEOUT_MS",
+    "T3CODE_CLAUDE_PROBE_TIMEOUT_MS",
+    "T3CODE_CODEX_PROBE_TIMEOUT_MS",
+    "T3CODE_OPENCODE_PROBE_TIMEOUT_MS",
+    "T3CODE_PI_PROBE_TIMEOUT_MS",
+    "T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS",
+    "T3CODE_RELAY_PROBE_TIMEOUT_MS",
+)
+
+PROBES_ENV_CONF = HOME / ".config/environment.d/50-t3code-probes.conf"
+
+
+def read_probe_env_assignments() -> list[tuple[str, str]]:
+    """Read configured T3CODE_*_TIMEOUT_MS assignments from environment.d or t3code.desktop."""
+    pairs: dict[str, str] = {}
+    if PROBES_ENV_CONF.is_file():
+        try:
+            for raw in PROBES_ENV_CONF.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip("'\"")
+                if k in ALL_PROBE_ENV_KEYS and v:
+                    pairs[k] = v
+        except OSError:
+            pass
+    if not pairs:
+        local_desktop = HOME / ".local/share/applications/t3code.desktop"
+        if local_desktop.is_file():
+            try:
+                for raw in local_desktop.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if raw.startswith("Exec="):
+                        for m in re.finditer(r"\b(T3CODE_[A-Z0-9_]+_TIMEOUT_MS)=([^\s]+)", raw):
+                            if m.group(1) in ALL_PROBE_ENV_KEYS:
+                                pairs[m.group(1)] = m.group(2)
+                        break
+            except OSError:
+                pass
+    return [(k, pairs[k]) for k in ALL_PROBE_ENV_KEYS if k in pairs]
+
+
+def read_runtime_probe_env(runtime: dict[str, Any] | None) -> tuple[dict[str, str], str]:
+    """Return ({var: val}, source) for T3CODE_*_TIMEOUT_MS in running server or local env config."""
+    vals: dict[str, str] = {}
+    pid = (runtime or {}).get("pid")
+    if isinstance(pid, int) and pid > 0:
+        env_path = Path(f"/proc/{pid}/environ")
+        if env_path.is_file():
+            try:
+                entries = [e for e in env_path.read_bytes().split(b"\0") if e]
+                if entries:
+                    for entry in entries:
+                        if b"=" not in entry:
+                            continue
+                        k_b, v_b = entry.split(b"=", 1)
+                        k = k_b.decode("utf-8", errors="ignore")
+                        if k in ALL_PROBE_ENV_KEYS:
+                            vals[k] = v_b.decode("utf-8", errors="ignore")
+                    return vals, "server_proc"
+            except OSError:
+                pass
+    for k, v in read_probe_env_assignments():
+        vals[k] = v
+    for k in ALL_PROBE_ENV_KEYS:
+        if k in os.environ and os.environ[k]:
+            vals[k] = os.environ[k]
+    return vals, "env_config"
+
+
+def fetch_patches_status() -> tuple[int, dict[str, Any] | None, str]:
+    t3_patches_bin = HOME / ".local/bin/t3-patches"
+    if not t3_patches_bin.is_file():
+        return 0, None, ""
+    rc, out, err = run_cmd([str(t3_patches_bin), "status", "--json"], timeout=30)
+    if rc != 0 or not out.strip():
+        return rc, None, (err or out).strip()[:120]
+    try:
+        data = json.loads(out)
+    except json.JSONDecodeError as exc:
+        return 1, None, f"invalid JSON: {exc}"
+    return 0, data, ""
+
+
+def extract_applied_patch_ids(patches_data: dict[str, Any] | None) -> set[str] | None:
+    if not isinstance(patches_data, dict):
+        return None
+    return {
+        str(p["id"])
+        for p in (patches_data.get("patches") or [])
+        if p.get("enabled") and p.get("applied") and p.get("id")
+    }
+
+
+def read_server_probe_timeout_s(
+    runtime: dict[str, Any] | None,
+    provider: str,
+    default_s: float,
+    *,
+    applied_patches: set[str] | None = None,
+    probe_kind: str = "health",
+) -> float:
+    if provider == "antigravity" and probe_kind == "usage":
+        if applied_patches is None or "pr-50251" not in applied_patches:
+            return default_s
+    if provider == "opencode" and probe_kind == "usage":
+        if applied_patches is None or not (
+            {"local-opencode-cold-start", "local-cold-start-probes"} & applied_patches
+        ):
+            return default_s
+    key = PROVIDER_PROBE_ENV_KEYS.get(provider, f"T3CODE_{provider.upper()}_PROBE_TIMEOUT_MS")
+    runtime_env, _ = read_runtime_probe_env(runtime)
+    raw_val = runtime_env.get(key) or os.environ.get(key)
+    if isinstance(raw_val, str) and re.fullmatch(r"[0-9]+", raw_val):
+        trimmed = raw_val.lstrip("0") or "0"
+        if len(trimmed) > 9:
+            return 300.0
+        ms = int(trimmed)
+        if ms > int(default_s * 1000):
+            return min(ms / 1000.0, 300.0)
+    return default_s
+
+
+def check_providers(
+    runtime: dict[str, Any] | None,
+    server_alive: bool = True,
+    applied_patches: set[str] | None = None,
+) -> CheckResult:
+    started_at = parse_iso_utc((runtime or {}).get("startedAt"))
+    now_utc = datetime.now(timezone.utc)
+    uptime_s = (now_utc - started_at).total_seconds() if started_at is not None else None
+    within_recovery_grace = uptime_s is not None and uptime_s < COLD_START_RECOVERY_GRACE_S
+    prev_sess = ""
+    if not server_alive:
+        st_str = (runtime or {}).get("startedAt") or "?"
+        sv_str = (runtime or {}).get("serverVersion") or "?"
+        prev_sess = f"cached from stopped session {st_str} / {sv_str}; start T3 Code to refresh"
+    details: list[str] = []
+    advisories: list[str] = []
+    status = "PASS"
+    ready_count = 0
+
+    for name in CORE_PROVIDERS:
+        cache_path = CACHES / f"{name}.json"
+        if not cache_path.is_file():
+            status = "FAIL"
+            details.append(f"{name}: cache file missing ({cache_path})")
+            continue
+        try:
+            data = read_json(cache_path)
+        except Exception as exc:
+            status = "FAIL"
+            details.append(f"{name}: invalid cache JSON ({exc})")
+            continue
+        if not isinstance(data, dict):
+            status = "FAIL"
+            details.append(f"{name}: malformed cache JSON (expected object)")
+            continue
+
+        p_status = data.get("status")
+        auth_obj = data.get("auth")
+        auth_status = auth_obj.get("status") if isinstance(auth_obj, dict) else None
+        p_ver = data.get("version") or "?"
+        raw_adv = data.get("versionAdvisory")
+        adv_obj = raw_adv if isinstance(raw_adv, dict) else {}
+        adv = adv_obj.get("status")
+        if adv and adv not in ("current", "upToDate", "unknown", "unavailable"):
+            latest_ver = adv_obj.get("latestVersion")
+            suffix = f" -> {latest_ver}" if latest_ver else f" ({adv})"
+            advisories.append(f"{name} {p_ver}{suffix}")
+
+        if p_status == "ready" and auth_status == "authenticated":
+            ready_count += 1
+        else:
+            raw_msg = data.get("message")
+            msg = raw_msg if isinstance(raw_msg, str) else ("" if raw_msg is None else str(raw_msg))
+            msg_lower = msg.lower()
+            checked_at = parse_iso_utc(data.get("checkedAt"))
+            cold_health_window_s = max(
+                COLD_START_TRACE_WINDOW_S,
+                read_server_probe_timeout_s(
+                    runtime, name, 30.0, applied_patches=applied_patches, probe_kind="health"
+                )
+                + 20.0,
+            )
+            is_cold_health_timeout = (
+                p_status == "error"
+                and ("timed out" in msg_lower or "did not respond" in msg_lower)
+                and within_recovery_grace
+                and started_at is not None
+                and checked_at is not None
+                and -5 <= (checked_at - started_at).total_seconds() <= cold_health_window_s
+            )
+            if not server_alive:
+                if status == "PASS":
+                    status = "WARN"
+                details.append(
+                    f"{name}: status={p_status}, auth={auth_status} {msg}".strip() + f" ({prev_sess})"
+                )
+            elif is_cold_health_timeout:
+                if status == "PASS":
+                    status = "WARN"
+                details.append(
+                    f"{name}: cold-start health probe timed out at boot ({msg}); auto-retries on ~5m refresh"
+                )
+            else:
+                status = "FAIL"
+                details.append(f"{name}: status={p_status}, auth={auth_status} {msg}".strip())
+            continue
+
+        if name in QUOTA_PROVIDERS:
+            raw_ul = data.get("usageLimits")
+            if raw_ul is None:
+                ul: dict[str, Any] = {}
+            elif isinstance(raw_ul, dict):
+                ul = raw_ul
+            else:
+                status = "FAIL"
+                details.append(f"{name}: malformed usageLimits (expected object)")
+                continue
+            unavailable = ul.get("unavailable")
+            raw_windows = ul.get("windows")
+            windows = raw_windows if isinstance(raw_windows, list) else []
+            if unavailable:
+                if isinstance(unavailable, dict):
+                    reason = unavailable.get("reason")
+                    msg = unavailable.get("message") or str(unavailable)
+                else:
+                    reason = "unknown"
+                    msg = str(unavailable)
+                ul_ts = parse_iso_utc(ul.get("checkedAt"))
+                # Usage probes start after the initial binary/health probe (~8-15s into boot),
+                # so allow default/configured probe timeout + startup headroom before escalating.
+                # Antigravity also performs a one-shot 30s retry on initial probe failure, and
+                # OpenCode cold-starts its local server (~36s unpatched) before probing usage.
+                usage_default_s = 30.0 if name == "antigravity" else 15.0
+                probe_timeout_s = read_server_probe_timeout_s(
+                    runtime, name, usage_default_s, applied_patches=applied_patches, probe_kind="usage"
+                )
+                if name == "antigravity":
+                    cold_usage_window_s = max(COLD_START_TRACE_WINDOW_S, 2.0 * probe_timeout_s + 60.0)
+                elif name == "opencode":
+                    cold_usage_window_s = max(COLD_START_TRACE_WINDOW_S, 60.0, probe_timeout_s + 20.0)
+                else:
+                    cold_usage_window_s = max(COLD_START_TRACE_WINDOW_S, probe_timeout_s + 20.0)
+                is_cold_start = (
+                    reason == "probeFailed"
+                    and within_recovery_grace
+                    and started_at is not None
+                    and ul_ts is not None
+                    and -5 <= (ul_ts - started_at).total_seconds() <= cold_usage_window_s
+                )
+                if not server_alive:
+                    if status == "PASS":
+                        status = "WARN"
+                    details.append(
+                        f"{name}: cached usageLimits unavailable ({reason}: {msg}) ({prev_sess})"
+                    )
+                elif is_cold_start:
+                    if status == "PASS":
+                        status = "WARN"
+                    details.append(
+                        f"{name}: cold-start usage probe timed out at boot ({msg}); auto-retries on ~5m refresh"
+                    )
+                else:
+                    status = "FAIL"
+                    details.append(f"{name}: usageLimits unavailable ({reason}: {msg})")
+            elif not windows:
+                if status == "PASS":
+                    status = "WARN"
+                if not server_alive:
+                    details.append(f"{name}: usageLimits has 0 windows ({prev_sess})")
+                elif uptime_s is not None and uptime_s < 60:
+                    details.append(f"{name}: usageLimits still loading at boot (0 windows yet)")
+                else:
+                    details.append(f"{name}: usageLimits has 0 windows")
+
+    summary = f"{ready_count}/{len(CORE_PROVIDERS)} providers ready & authenticated"
+    if not server_alive and status == "PASS":
+        status = "WARN"
+        details.insert(0, f"T3 Code is not running ({prev_sess})")
+    if advisories:
+        details.append("Updates available: " + ", ".join(advisories))
+    if status != "PASS" and details:
+        summary = f"{ready_count}/{len(CORE_PROVIDERS)} ready; {details[0]}"
+    return CheckResult("providers", status, summary, details)
+
+
+def _trace_files_for_session(log_name: str, started_at: datetime) -> list[Path]:
+    """Return active + rotated trace logs modified at or after started_at, oldest first."""
+    started_ts = _normalize_utc(started_at).timestamp()
+    rotated: list[tuple[int, Path]] = []
+    if LOGS.is_dir():
+        prefix = f"{log_name}."
+        for candidate in LOGS.iterdir():
+            if not candidate.is_file() or not candidate.name.startswith(prefix):
+                continue
+            suffix = candidate.name[len(prefix) :]
+            if not re.fullmatch(r"[0-9]{1,9}", suffix):
+                continue
+            try:
+                if candidate.stat().st_mtime >= started_ts - 1.0:
+                    rotated.append((int(suffix), candidate))
+            except OSError:
+                continue
+    # Higher rotation suffix is older (.2 before .1 before active file).
+    files = [p for _, p in sorted(rotated, key=lambda item: item[0], reverse=True)]
+    active = LOGS / log_name
+    if active.is_file():
+        files.append(active)
+    return files
+
+
+@contextlib.contextmanager
+def _open_trace_files_for_session(
+    log_name: str, started_at: datetime
+) -> Iterator[list[tuple[Path, Any]]]:
+    """Open candidate active + rotated trace logs up front, deduplicated by (st_dev, st_ino).
+
+    Opens newest-first (active -> .1 -> .2 ...) inside an ExitStack, then unconditionally
+    re-enumerates session trace files and compares every current candidate's (st_dev, st_ino)
+    against opened_inodes, running additional passes (up to 4 total) until the post-open
+    snapshot has zero unopened inodes. Yields opened handles oldest-first so pre-open or
+    mid-scan rotation cannot skip a generation or double-read the same inode.
+    """
+    started_ts = _normalize_utc(started_at).timestamp()
+    prefix = f"{log_name}."
+
+    def _suffix_rank(path: Path) -> tuple[bool, int]:
+        if path.name == log_name:
+            return True, 0
+        if path.name.startswith(prefix):
+            suffix = path.name[len(prefix) :]
+            if re.fullmatch(r"[0-9]{1,9}", suffix):
+                return False, int(suffix)
+        return False, 0
+
+    with contextlib.ExitStack() as stack:
+        opened_inodes: set[tuple[int, int]] = set()
+        # entries: (inode_key, is_active, order_key, path, fh)
+        entries: list[tuple[tuple[int, int], bool, int, Path, Any]] = []
+
+        def _collect_pass(pass_idx: int, paths: list[Path]) -> None:
+            for path in reversed(paths):
+                is_active, suffix_num = _suffix_rank(path)
+                try:
+                    fh = path.open("r", encoding="utf-8", errors="replace")
+                except (FileNotFoundError, IsADirectoryError):
+                    continue
+                try:
+                    st = os.fstat(fh.fileno())
+                except OSError:
+                    fh.close()
+                    continue
+                if not is_active and st.st_mtime < started_ts - 1.0:
+                    fh.close()
+                    continue
+                inode_key = (st.st_dev, st.st_ino)
+                if inode_key in opened_inodes:
+                    fh.close()
+                    continue
+                opened_inodes.add(inode_key)
+                stack.enter_context(fh)
+                order_key = pass_idx if is_active else -suffix_num
+                entries.append((inode_key, is_active, order_key, path, fh))
+
+        max_passes = 4
+        pending_paths: list[Path] | None = None
+        final_rank: dict[tuple[int, int], int] = {}
+        for pass_idx in range(1, max_passes + 1):
+            paths = (
+                pending_paths
+                if pending_paths is not None
+                else _trace_files_for_session(log_name, started_at)
+            )
+            pending_paths = None
+            _collect_pass(pass_idx, paths)
+            verify_paths = _trace_files_for_session(log_name, started_at)
+            has_unopened = False
+            saw_vanished = False
+            snapshot_rank: dict[tuple[int, int], int] = {}
+            for idx, path in enumerate(verify_paths):
+                is_active, _ = _suffix_rank(path)
+                try:
+                    st = path.stat()
+                except FileNotFoundError:
+                    has_unopened = True
+                    saw_vanished = True
+                    continue
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                if not is_active and st.st_mtime < started_ts - 1.0:
+                    continue
+                inode_key = (st.st_dev, st.st_ino)
+                snapshot_rank[inode_key] = idx
+                if inode_key not in opened_inodes:
+                    has_unopened = True
+            final_rank = snapshot_rank
+            if not has_unopened:
+                break
+            if not saw_vanished:
+                pending_paths = verify_paths
+
+        def _sort_key(item: tuple[tuple[int, int], bool, int, Path, Any]) -> tuple[int, int, int]:
+            inode_key, is_active, order_key, _path, _fh = item
+            if inode_key in final_rank:
+                return (1, final_rank[inode_key], 0)
+            return (0, 1 if is_active else 0, order_key)
+
+        entries.sort(key=_sort_key)
+        yield [(path, fh) for _, _, _, path, fh in entries]
+
+
+def _safe_int_ns(raw: Any) -> int | None:
+    """Parse an OTel nanosecond timestamp safely; return None on missing or malformed values."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s or len(s) > 30:
+            return None
+        try:
+            return int(s)
+        except (ValueError, TypeError):
+            return None
+    if isinstance(raw, float) and math.isfinite(raw):
+        try:
+            return int(raw)
+        except (ValueError, TypeError, OverflowError):
+            return None
+    return None
+
+
+def _parse_ndjson_line(
+    line: str,
+    *,
+    expected_type: str | None = None,
+    required_key: str | None = None,
+) -> tuple[dict[str, Any] | None, bool, bool]:
+    """Parse one NDJSON line resiliently, recovering NUL-corrupted records when possible.
+
+    Returns (obj_or_none, nul_recovered, is_corrupt).
+    """
+    if "\x00" in line:
+        stripped = line.lstrip("\x00").rstrip("\x00\r\n ")
+        if not stripped:
+            return None, False, True
+        if stripped.startswith("{") and "\x00" not in stripped:
+            try:
+                obj = json.loads(stripped)
+            except (json.JSONDecodeError, ValueError, RecursionError):
+                obj = None
+            if isinstance(obj, dict):
+                return obj, True, False
+        # Salvage path: partial leading garbage and/or interior NUL bytes before a valid JSON record.
+        last_nul = stripped.rfind("\x00")
+        base_start = last_nul + 1 if last_nul != -1 else 0
+        candidate_starts: list[int] = []
+        if expected_type:
+            for marker in (f'{{"type":"{expected_type}"', f'{{"type": "{expected_type}"'):
+                idx = stripped.find(marker, base_start)
+                if idx != -1 and idx not in candidate_starts:
+                    candidate_starts.append(idx)
+        search_from = base_start
+        while len(candidate_starts) < 32:
+            idx = stripped.find("{", search_from)
+            if idx == -1:
+                break
+            if idx not in candidate_starts:
+                candidate_starts.append(idx)
+            search_from = idx + 1
+        for idx in candidate_starts:
+            tail = stripped[idx:]
+            if "\x00" in tail:
+                continue
+            try:
+                obj = json.loads(tail)
+            except (json.JSONDecodeError, ValueError, RecursionError):
+                continue
+            if not isinstance(obj, dict):
+                continue
+            if idx > base_start:
+                if expected_type and obj.get("type") != expected_type:
+                    continue
+                if required_key and required_key not in obj:
+                    continue
+            return obj, True, False
+        return None, False, True
+
+    if not line.strip():
+        return None, False, False
+    try:
+        obj = json.loads(line)
+    except (json.JSONDecodeError, ValueError, RecursionError):
+        return None, False, True
+    if not isinstance(obj, dict):
+        return None, False, True
+    return obj, False, False
+
+
+def _is_opencode_usage_timeout_span(obj: dict[str, Any], full_cause: str) -> bool:
+    if obj.get("name") != "GET":
+        return False
+    attrs = obj.get("attributes")
+    if isinstance(attrs, dict) and attrs.get("url.path") == "/api/experimental/usage/limits":
+        return True
+    return "OpenCode2Client.usageLimits" in full_cause
+
+
+def _is_opencode_zen_fallback_401(span_name: str, first_line: str) -> bool:
+    return span_name == "GET" and "401 GET https://opencode.ai/zen/go/v1/usage" in first_line
+
+
+OPENCODE_DEFAULT_MODEL_PARENTS = frozenset(
+    {
+        "OpenCodeRuntime.loadOpenCode2DirectoryCatalog",
+        "OpenCodeServerOwner.withServer",
+        "OpenCodeRuntime.loadOpenCode2Catalog",
+    }
+)
+OPENCODE_DEFAULT_MODEL_PARENT_CLOCK_TOLERANCE_NS = 50_000_000  # 50ms monotonic/clock tolerance around parent span bounds
+OPENCODE_DEFAULT_MODEL_MIN_DURATION_NS = 900_000_000  # 900ms lower bound for upstream #60284 1s timeout
+OPENCODE_DEFAULT_MODEL_MAX_DURATION_NS = 2_500_000_000  # 2500ms upper bound for upstream #60284 1s timeout
+_OPENCODE_DEFAULT_MODEL_URL_RE = re.compile(
+    r"^http://127\.0\.0\.1:([1-9]\d{0,4})/api/model/default(?:\?[^#\s]*)?$"
+)
+
+
+def _is_opencode_default_model_timeout_span(
+    span_name: str, first_line: str, attrs: Any
+) -> bool:
+    """Return True for clean Interrupted GET /api/model/default spans with valid loopback attrs (if present)."""
+    if span_name != "GET /api/model/default":
+        return False
+    if not _is_clean_interrupt_first_line(first_line):
+        return False
+    if not isinstance(attrs, dict):
+        return False
+    if "http.request.method" in attrs and attrs["http.request.method"] != "GET":
+        return False
+    if "url.path" in attrs and attrs["url.path"] != "/api/model/default":
+        return False
+    if "url.template" in attrs and attrs["url.template"] != "/api/model/default":
+        return False
+    if "url.scheme" in attrs and attrs["url.scheme"] != "http":
+        return False
+    if "server.address" in attrs and attrs["server.address"] != "127.0.0.1":
+        return False
+    srv_port: int | None = None
+    if "server.port" in attrs:
+        raw_port = attrs["server.port"]
+        if not (
+            isinstance(raw_port, int)
+            and not isinstance(raw_port, bool)
+            and 1 <= raw_port <= 65535
+        ):
+            return False
+        srv_port = raw_port
+    if "url.full" in attrs:
+        raw_url = attrs["url.full"]
+        if not isinstance(raw_url, str):
+            return False
+        m = _OPENCODE_DEFAULT_MODEL_URL_RE.fullmatch(raw_url)
+        if m is None:
+            return False
+        url_port = int(m.group(1))
+        if not (1 <= url_port <= 65535):
+            return False
+        if srv_port is not None and srv_port != url_port:
+            return False
+    return True
+
+
+_AGY_MCP_STATES_PATH = "/exa.language_server_pb.LanguageServerService/GetMcpServerStates"
+_AGY_MCP_401_RE = re.compile(
+    r"^HttpClientError: StatusCode error \(401 POST http://127\.0\.0\.1:([1-9]\d{0,4})/exa\.language_server_pb\.LanguageServerService/GetMcpServerStates\)$"
+)
+AGY_MCP_PARENT_CLOCK_TOLERANCE_NS = 50_000_000  # 50ms monotonic/clock tolerance around parent span bounds
+# Live EffectOutbox.cancelUnsettled and OrchestrationEffectExecutorV2.execute spans emit no shared
+# threadId/runId attribute; tighten the window around the observed +0.873s rollback unwind to 3s.
+OUTBOX_CANCEL_INTERRUPT_WINDOW_NS = 3_000_000_000
+
+
+def _is_agy_mcp_states_401(span_name: str, first_line: str, attrs: Any) -> bool:
+    """Return True for agy loopback HTTP 401 POST .../LanguageServerService/GetMcpServerStates."""
+    if span_name != "POST":
+        return False
+    m = _AGY_MCP_401_RE.fullmatch(first_line.strip())
+    if m is None:
+        return False
+    port = int(m.group(1))
+    if not (1 <= port <= 65535):
+        return False
+    if not isinstance(attrs, dict) or not attrs:
+        return False
+    if attrs.get("http.request.method") != "POST":
+        return False
+    status_code = attrs.get("http.response.status_code")
+    if not (isinstance(status_code, int) and not isinstance(status_code, bool) and status_code == 401):
+        return False
+    if attrs.get("url.scheme") != "http":
+        return False
+    if attrs.get("server.address") != "127.0.0.1":
+        return False
+    srv_port = attrs.get("server.port")
+    if not (isinstance(srv_port, int) and not isinstance(srv_port, bool) and srv_port == port):
+        return False
+    if attrs.get("url.path") != _AGY_MCP_STATES_PATH:
+        return False
+    expected_url = f"http://127.0.0.1:{port}{_AGY_MCP_STATES_PATH}"
+    if attrs.get("url.full") != expected_url:
+        return False
+    return True
+
+
+def _has_no_parent_span_id(obj: dict[str, Any]) -> bool:
+    """Return True strictly when parentSpanId is absent, None, or empty string (reject falsy non-strings)."""
+    parent = obj.get("parentSpanId")
+    return parent is None or parent == ""
+
+
+def _is_outbox_executor_root(span_name: str, obj: dict[str, Any]) -> bool:
+    """Return True for a detached root OrchestrationEffectExecutorV2.execute span."""
+    return span_name == "OrchestrationEffectExecutorV2.execute" and _has_no_parent_span_id(obj)
+
+
+WS_SUBSCRIBE_INTERRUPT_MARKER = "InterruptError: All fibers interrupted without error"
+_END_NS_RE = re.compile(r'"endTimeUnixNano"\s*:\s*"?(\d+)"?')
+_NON_SUCCESS_TAG_RE = re.compile(r'"_tag"\s*:\s*"(?:Failure|Die|Interrupted)"')
+
+
+def _is_clean_interrupt_first_line(first_line: str) -> bool:
+    return first_line.strip() == WS_SUBSCRIBE_INTERRUPT_MARKER
+
+
+def _is_ws_subscribe_rpc_root(span_name: str, obj: dict[str, Any]) -> bool:
+    """Return True for a root WebSocket RPC subscription span (ws.rpc.*subscribe*, root: true)."""
+    if not (span_name.startswith("ws.rpc.") and "subscribe" in span_name.lower()):
+        return False
+    if not _has_no_parent_span_id(obj):
+        return False
+    attrs = obj.get("attributes")
+    transport = attrs.get("rpc.transport") if isinstance(attrs, dict) else None
+    return transport in (None, "websocket")
+
+
+def _is_ws_rpc_root(span_name: str, obj: dict[str, Any]) -> bool:
+    """Return True for a root WebSocket RPC span (ws.rpc.*, no parentSpanId, rpc.transport == 'websocket')."""
+    if not span_name.startswith("ws.rpc."):
+        return False
+    if not _has_no_parent_span_id(obj):
+        return False
+    attrs = obj.get("attributes")
+    return (attrs.get("rpc.transport") if isinstance(attrs, dict) else None) == "websocket"
+
+
+def _has_ancestor_in(
+    trace_id: str,
+    span_id: str,
+    parents_by_key: dict[tuple[str, str], str],
+    target_roots: set[tuple[str, str]],
+    *,
+    max_depth: int = 32,
+) -> tuple[str, str] | None:
+    """Walk parentSpanId within trace_id; return the first matching root (trace_id, root_span_id) or None."""
+    if not trace_id or not span_id or not target_roots:
+        return None
+    cur_sid = span_id
+    visited: set[str] = set()
+    for _ in range(max_depth):
+        if not cur_sid or cur_sid in visited:
+            return None
+        visited.add(cur_sid)
+        parent_sid = parents_by_key.get((trace_id, cur_sid), "")
+        if not parent_sid:
+            return None
+        key = (trace_id, parent_sid)
+        if key in target_roots:
+            return key
+        cur_sid = parent_sid
+    return None
+
+
+_VCS_GH_CREDS_ACTIVE_ACCOUNT_TIMEOUT_RE = re.compile(
+    r"^VcsProcessTimeoutError:\s+VCS process timed out in GitHubCredentials\.activeAccount:"
+)
+_VCS_GH_CREDS_GET_TIMEOUT_RE = re.compile(
+    r"^VcsProcessTimeoutError:\s+VCS process timed out in GitHubCredentials\.get:"
+)
+_VCS_GH_HTTP_CONFIG_TIMEOUT_RE = re.compile(
+    r"^VcsProcessTimeoutError:\s+VCS process timed out in GitHubHttpClient\.config:"
+)
+_GH_CLI_TIMEOUT_FIRST_LINE_RE = re.compile(r"^GitHubCliTimeoutError(?::|$)")
+_NESTED_CAUSE_LINE_RE = re.compile(r"^\s*\[cause\]:\s*(.+)$")
+_JS_STACK_FRAME_LINE_RE = re.compile(r"^\s+at\s+\S")
+_GITHUB_TIMEOUT_WRAPPER_ERRORS = frozenset(
+    {
+        "PullRequestOperationError",
+        "PullRequestProviderError",
+        "SourceControlProviderError",
+    }
+)
+_GITHUB_CLI_TIMEOUT_PHRASE = "The GitHub CLI did not hand over a credential for "
+
+
+def _is_github_creds_failure(span_name: str, full_cause: str) -> bool:
+    if span_name in (
+        "GitHubCredentials.get",
+        "GitHubCredentials.lookup",
+        "GitHubCredentials.activeAccount",
+    ):
+        return True
+    return span_name in ("VcsProcess.spawn", "VcsProcess.runUnbounded", "VcsProcess.run") and (
+        "GitHubCredentials.get" in full_cause or "GitHubCredentials.activeAccount" in full_cause
+    )
+
+
+def _is_github_creds_active_account_timeout_span(
+    span_name: str, first_line: str, full_cause: str = ""
+) -> bool:
+    fl = first_line.strip()
+    if (
+        span_name in ("VcsProcess.spawn", "VcsProcess.runUnbounded", "VcsProcess.run")
+        and _VCS_GH_CREDS_ACTIVE_ACCOUNT_TIMEOUT_RE.match(fl) is not None
+    ):
+        return True
+    return span_name == "GitHubCredentials.activeAccount" and (
+        _VCS_GH_CREDS_ACTIVE_ACCOUNT_TIMEOUT_RE.match(fl) is not None
+        or _GH_CLI_TIMEOUT_FIRST_LINE_RE.match(fl) is not None
+    )
+
+
+def _is_github_creds_timeout_span(
+    span_name: str, first_line: str, full_cause: str = ""
+) -> bool:
+    if _is_github_creds_active_account_timeout_span(span_name, first_line, full_cause):
+        return True
+    fl = first_line.strip()
+    if (
+        span_name in ("VcsProcess.spawn", "VcsProcess.runUnbounded", "VcsProcess.run")
+        and _VCS_GH_CREDS_GET_TIMEOUT_RE.match(fl) is not None
+    ):
+        return True
+    return span_name in ("GitHubCredentials.get", "GitHubCredentials.lookup") and (
+        _VCS_GH_CREDS_GET_TIMEOUT_RE.match(fl) is not None
+        or _GH_CLI_TIMEOUT_FIRST_LINE_RE.match(fl) is not None
+    )
+
+
+def _is_github_creds_timeout_message_line(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return False
+    if (
+        _GH_CLI_TIMEOUT_FIRST_LINE_RE.match(stripped) is not None
+        or _VCS_GH_CREDS_GET_TIMEOUT_RE.match(stripped) is not None
+        or _VCS_GH_CREDS_ACTIVE_ACCOUNT_TIMEOUT_RE.match(stripped) is not None
+    ):
+        return True
+    if ":" not in stripped:
+        return False
+    err_cls, detail = stripped.split(":", 1)
+    if (
+        err_cls.strip() in _GITHUB_TIMEOUT_WRAPPER_ERRORS
+        and _GITHUB_CLI_TIMEOUT_PHRASE in detail
+    ):
+        return True
+    return False
+
+
+def _is_github_creds_timeout_cascade_cause(
+    span_name: str,
+    first_line: str,
+    full_cause: str,
+    *,
+    allow_bare_github_failure: bool,
+) -> bool:
+    """Return True only when a Failure span's own cause is consistent with a GitHubCredentials timeout cascade."""
+    if _is_github_creds_timeout_span(span_name, first_line, full_cause):
+        return True
+    if span_name in (
+        "GitHubCredentials.get",
+        "GitHubCredentials.lookup",
+        "GitHubCredentials.activeAccount",
+        "VcsProcess.spawn",
+        "VcsProcess.runUnbounded",
+        "VcsProcess.run",
+    ):
+        return False
+    fl = first_line.strip()
+    if _is_github_creds_timeout_message_line(fl):
+        return True
+    if fl == "GitHubFailure:":
+        rest_lines = full_cause.splitlines()[1:]
+        first_cause_idx: int | None = None
+        first_nested_cause: str | None = None
+        for idx, raw_line in enumerate(rest_lines):
+            m = _NESTED_CAUSE_LINE_RE.match(raw_line)
+            if m is not None:
+                first_cause_idx = idx
+                first_nested_cause = m.group(1).strip()
+                break
+        prefix_lines = rest_lines if first_cause_idx is None else rest_lines[:first_cause_idx]
+        for raw_line in prefix_lines:
+            stripped_line = raw_line.strip()
+            if not stripped_line:
+                continue
+            if first_cause_idx is not None and stripped_line == "{":
+                continue
+            if _JS_STACK_FRAME_LINE_RE.match(raw_line) is None:
+                return False
+        if first_nested_cause is not None:
+            return _is_github_creds_timeout_message_line(first_nested_cause)
+        return allow_bare_github_failure
+    return False
+
+
+def _check_event_loop_stalls_since(
+    started_at: datetime,
+    *,
+    notes: list[str] | None = None,
+) -> tuple[int, int, str, int | None]:
+    cutoff_utc = _normalize_utc(started_at)
+    count = 0
+    max_delay = 0
+    last_time = ""
+    last_rss: int | None = None
+    corrupt_lines = 0
+    nul_recovered_lines = 0
+    try:
+        with _open_trace_files_for_session("event-loop-stalls.ndjson", started_at) as opened_files:
+            if not opened_files:
+                return 0, 0, "", None
+            for _path, fh in opened_files:
+                try:
+                    for line in fh:
+                        obj, nul_rec, is_corrupt = _parse_ndjson_line(line, required_key="time")
+                        if nul_rec:
+                            nul_recovered_lines += 1
+                        if is_corrupt or obj is None:
+                            if is_corrupt:
+                                corrupt_lines += 1
+                            continue
+                        try:
+                            raw_time = obj.get("time")
+                            if raw_time is not None and not isinstance(raw_time, str):
+                                corrupt_lines += 1
+                                continue
+                            ts = parse_iso_utc(raw_time)
+                            if ts is None or _normalize_utc(ts) < cutoff_utc:
+                                continue
+                            count += 1
+                            delay = obj.get("delayMaxMs")
+                            if (
+                                isinstance(delay, (int, float))
+                                and not isinstance(delay, bool)
+                                and math.isfinite(delay)
+                                and int(delay) > max_delay
+                            ):
+                                max_delay = int(delay)
+                            last_time = str(raw_time or last_time)
+                            rss = obj.get("rssMb")
+                            if (
+                                isinstance(rss, (int, float))
+                                and not isinstance(rss, bool)
+                                and math.isfinite(rss)
+                            ):
+                                last_rss = int(rss)
+                        except Exception:
+                            corrupt_lines += 1
+                            continue
+                except OSError:
+                    continue
+    except OSError:
+        return count, max_delay, last_time, last_rss
+    if notes is not None and (nul_recovered_lines or corrupt_lines):
+        parts: list[str] = []
+        if nul_recovered_lines:
+            parts.append(f"recovered {nul_recovered_lines} NUL-prefixed line(s)")
+        if corrupt_lines:
+            parts.append(f"skipped {corrupt_lines} corrupt/malformed line(s)")
+        notes.append(f"Trace hygiene note (event-loop-stalls.ndjson): {', '.join(parts)}")
+    return count, max_delay, last_time, last_rss
+
+
+def check_traces(
+    runtime: dict[str, Any] | None,
+    server_alive: bool = True,
+    server_healthy: bool = True,
+    applied_patches: set[str] | None = None,
+) -> CheckResult:
+    if not server_alive:
+        st_str = (runtime or {}).get("startedAt") or "?"
+        sv_str = (runtime or {}).get("serverVersion") or "?"
+        return CheckResult(
+            "traces",
+            "WARN",
+            f"Skipped trace scan (T3 Code not running; last session {st_str} / {sv_str})",
+        )
+    started_at = parse_iso_utc((runtime or {}).get("startedAt"))
+    if not started_at:
+        return CheckResult("traces", "WARN", "Cannot determine server startedAt for trace window")
+
+    cutoff_ns = int(started_at.timestamp() * 1_000_000_000)
+    max_probe_s = max(
+        read_server_probe_timeout_s(
+            runtime, p, 30.0, applied_patches=applied_patches, probe_kind="health"
+        )
+        for p in CORE_PROVIDERS
+    )
+    cold_window_s = max(float(COLD_START_TRACE_WINDOW_S), max_probe_s + 15.0)
+    cold_end_ns = cutoff_ns + int(cold_window_s * 1_000_000_000)
+    opencode_cold_end_ns = max(cold_end_ns, cutoff_ns + int((max_probe_s + 40.0) * 1_000_000_000))
+    git_cold_end_ns = max(cold_end_ns, cutoff_ns + 90 * 1_000_000_000)
+    recoverable_success_spans = (
+        "environment.cloud.activateManagedTunnel",
+        "GitHubCredentials.get",
+        "ws.rpc.pullRequests.detail",
+        "gitHubGraphQlClient.capResponse",
+    )
+    shell_cache_recovered_ns = 0
+    shell_cache_path = HOME / ".t3/userdata/shell-environment-cache.json"
+    if shell_cache_path.is_file():
+        try:
+            cache_obj = json.loads(shell_cache_path.read_text(encoding="utf-8"))
+            if isinstance(cache_obj, dict) and cache_obj.get("fromUserShell") is True:
+                shell_cache_recovered_ns = shell_cache_path.stat().st_mtime_ns
+        except Exception:
+            shell_cache_recovered_ns = 0
+
+    opencode_cache_recovered_ns = 0
+    opencode_cache_path = CACHES / "opencode.json"
+    if opencode_cache_path.is_file():
+        try:
+            oc_data = read_json(opencode_cache_path)
+            ul = oc_data.get("usageLimits") if isinstance(oc_data, dict) else None
+            ul = ul if isinstance(ul, dict) else {}
+            if not ul.get("unavailable") and (ul.get("windows") or []):
+                ul_dt = parse_iso_utc(ul.get("checkedAt"))
+                if ul_dt is not None:
+                    opencode_cache_recovered_ns = int(_normalize_utc(ul_dt).timestamp() * 1_000_000_000)
+        except Exception:
+            opencode_cache_recovered_ns = 0
+
+    failure_records: list[tuple[tuple[str, str] | None, str]] = []
+    notes: list[str] = []
+    spans_seen = 0
+
+    for log_name in ("server.trace.ndjson", "desktop.trace.ndjson"):
+        recovered_max_ns: dict[str, int] = {}
+        gh_creds_successes: list[tuple[int, str]] = []
+        github_failed_trace_ids: set[str] = set()
+        non_interrupt_error_trace_ids: set[str] = set()
+        interrupted_span_parents: dict[tuple[str, str], str] = {}
+        interrupted_subscribe_roots: set[tuple[str, str]] = set()
+        interrupted_ws_rpc_roots: set[tuple[str, str]] = set()
+        interrupted_outbox_exec_roots: dict[tuple[str, str], int] = {}
+        cold_start_interrupted_roots: set[tuple[str, str]] = set()
+        failure_span_parents: dict[tuple[str, str], str] = {}
+        gh_creds_compatible_failure_spans: set[tuple[str, str]] = set()
+        cold_gh_creds_failure_spans: list[tuple[int, str, str]] = []
+        ag_mcp_wait_success_spans: dict[tuple[str, str], tuple[int, int]] = {}
+        opencode_catalog_success_spans: dict[tuple[str, str], tuple[int, int]] = {}
+        pending_agy_mcp_401_checks: list[tuple[int, str, str]] = []
+        outbox_cancel_success_ns: list[int] = []
+        opencode_usage_recovered_ns = opencode_cache_recovered_ns
+        caught_usage_timeouts: list[tuple[int, str, float | None, str]] = []
+        candidates: list[
+            tuple[int | None, int, str, str, str, str, str, str, str, str, Any]
+        ] = []
+        corrupt_lines = 0
+        nul_recovered_lines = 0
+        try:
+            with _open_trace_files_for_session(log_name, started_at) as opened_files:
+                if not opened_files:
+                    continue
+                for path, fh in opened_files:
+                    try:
+                        for line in fh:
+                            if "\x00" in line:
+                                obj, nul_rec, is_corrupt = _parse_ndjson_line(
+                                    line, expected_type="effect-span"
+                                )
+                                if nul_rec:
+                                    nul_recovered_lines += 1
+                                if is_corrupt or obj is None:
+                                    if is_corrupt:
+                                        corrupt_lines += 1
+                                    continue
+                            else:
+                                if not line.strip():
+                                    continue
+                                if '"effect-span"' not in line:
+                                    if '"otlp-span"' in line:
+                                        continue
+                                    _obj, _, is_corrupt = _parse_ndjson_line(line)
+                                    if is_corrupt:
+                                        corrupt_lines += 1
+                                    continue
+                                if (
+                                    '"type":"effect-span"' in line
+                                    and (
+                                        '"exit":{"_tag":"Success"}' in line
+                                        or '"exit":{"_tag":"Success",' in line
+                                    )
+                                    and line.count('"exit"') == 1
+                                    and _NON_SUCCESS_TAG_RE.search(line) is None
+                                    and line.startswith('{"')
+                                    and line.rstrip().endswith("}")
+                                ):
+                                    has_recoverable = any(
+                                        name in line for name in recoverable_success_spans
+                                    )
+                                    has_desktop_warn = (
+                                        log_name == "desktop.trace.ndjson"
+                                        and '"effect.logLevel"' in line
+                                    )
+                                    has_oc_usage = log_name == "server.trace.ndjson" and (
+                                        "OpenCode2Client.usageLimits" in line
+                                        or "/api/experimental/usage/limits" in line
+                                    )
+                                    has_server_ctx = log_name == "server.trace.ndjson" and (
+                                        "waitForAntigravityProfileMcpServers" in line
+                                        or "EffectOutbox.cancelUnsettled" in line
+                                        or any(name in line for name in OPENCODE_DEFAULT_MODEL_PARENTS)
+                                    )
+                                    if not (
+                                        has_recoverable
+                                        or has_desktop_warn
+                                        or has_oc_usage
+                                        or has_server_ctx
+                                    ):
+                                        m_ns = _END_NS_RE.search(line)
+                                        if m_ns is not None:
+                                            fast_end_ns = _safe_int_ns(m_ns.group(1))
+                                            if fast_end_ns is not None:
+                                                if fast_end_ns >= cutoff_ns:
+                                                    spans_seen += 1
+                                                continue
+                                obj, _, is_corrupt = _parse_ndjson_line(line)
+                                if is_corrupt or obj is None:
+                                    if is_corrupt:
+                                        corrupt_lines += 1
+                                    continue
+
+                            try:
+                                if obj.get("type") != "effect-span":
+                                    continue
+                                exit_raw = obj.get("exit")
+                                if exit_raw is None:
+                                    exit_obj: dict[str, Any] = {}
+                                elif isinstance(exit_raw, dict):
+                                    exit_obj = exit_raw
+                                else:
+                                    corrupt_lines += 1
+                                    continue
+                                tag = exit_obj.get("_tag")
+                                raw_tid = obj.get("traceId")
+                                trace_id = raw_tid.strip() if isinstance(raw_tid, str) else ""
+                                raw_sid = obj.get("spanId")
+                                span_id = raw_sid.strip() if isinstance(raw_sid, str) else ""
+                                raw_psid = obj.get("parentSpanId")
+                                parent_span_id = raw_psid.strip() if isinstance(raw_psid, str) else ""
+                                raw_name = obj.get("name")
+                                span_name = (
+                                    raw_name
+                                    if isinstance(raw_name, str)
+                                    else ("" if raw_name is None else str(raw_name))
+                                )
+                                attrs_raw = obj.get("attributes")
+                                attrs_dict = attrs_raw if isinstance(attrs_raw, dict) else {}
+                                attrs_for_candidate: Any = attrs_raw if "attributes" in obj else {}
+                                start_ns = _safe_int_ns(obj.get("startTimeUnixNano"))
+                                end_ns = _safe_int_ns(obj.get("endTimeUnixNano"))
+                                # Any non-Success/non-Interrupted span (Failure/Die/unknown error tag)
+                                # MUST taint its traceId even if endTimeUnixNano is missing, malformed,
+                                # or pre-cutoff — EXCEPT a candidate server agy 401 GetMcpServerStates
+                                # span, whose taint decision is resolved after all rotated files finish
+                                # (it taints unless confirmed under a Success waitForAntigravityProfileMcpServers
+                                # parent within time bounds).
+                                if tag is not None and tag not in ("Success", "Interrupted"):
+                                    is_deferred_agy_401 = False
+                                    if (
+                                        log_name == "server.trace.ndjson"
+                                        and tag == "Failure"
+                                        and end_ns is not None
+                                        and end_ns >= cutoff_ns
+                                        and trace_id
+                                        and parent_span_id
+                                    ):
+                                        cand_cause_lines = str(exit_obj.get("cause") or "").splitlines()
+                                        if cand_cause_lines and _is_agy_mcp_states_401(
+                                            span_name, cand_cause_lines[0], attrs_for_candidate
+                                        ):
+                                            is_deferred_agy_401 = True
+                                            pending_agy_mcp_401_checks.append(
+                                                (end_ns, trace_id, parent_span_id)
+                                            )
+                                    if not is_deferred_agy_401 and trace_id:
+                                        non_interrupt_error_trace_ids.add(trace_id)
+                                if end_ns is None:
+                                    corrupt_lines += 1
+                                    continue
+                                if end_ns < cutoff_ns:
+                                    continue
+                                spans_seen += 1
+
+                                if tag == "Success":
+                                    if (
+                                        span_name
+                                        in (
+                                            "environment.cloud.activateManagedTunnel",
+                                            "ws.rpc.pullRequests.detail",
+                                            "gitHubGraphQlClient.capResponse",
+                                        )
+                                        and end_ns > recovered_max_ns.get(span_name, 0)
+                                    ):
+                                        recovered_max_ns[span_name] = end_ns
+                                    elif span_name == "GitHubCredentials.get":
+                                        if trace_id:
+                                            gh_creds_successes.append((end_ns, trace_id))
+                                    elif (
+                                        log_name == "server.trace.ndjson"
+                                        and span_name == "waitForAntigravityProfileMcpServers"
+                                    ):
+                                        if (
+                                            trace_id
+                                            and span_id
+                                            and start_ns is not None
+                                            and start_ns > 0
+                                            and end_ns >= start_ns
+                                        ):
+                                            ag_mcp_wait_success_spans[(trace_id, span_id)] = (
+                                                start_ns,
+                                                end_ns,
+                                            )
+                                    elif (
+                                        log_name == "server.trace.ndjson"
+                                        and span_name in OPENCODE_DEFAULT_MODEL_PARENTS
+                                    ):
+                                        if (
+                                            trace_id
+                                            and span_id
+                                            and start_ns is not None
+                                            and start_ns > 0
+                                            and end_ns >= start_ns
+                                        ):
+                                            opencode_catalog_success_spans[(trace_id, span_id)] = (
+                                                start_ns,
+                                                end_ns,
+                                            )
+                                    elif (
+                                        log_name == "server.trace.ndjson"
+                                        and span_name == "EffectOutbox.cancelUnsettled"
+                                    ):
+                                        if trace_id and span_id:
+                                            outbox_cancel_success_ns.append(end_ns)
+                                    if (
+                                        log_name == "server.trace.ndjson"
+                                        and span_name == "GET"
+                                        and attrs_dict.get("url.path") == "/api/experimental/usage/limits"
+                                        and attrs_dict.get("http.response.status_code") == 200
+                                    ):
+                                        opencode_usage_recovered_ns = max(
+                                            opencode_usage_recovered_ns, end_ns
+                                        )
+                                    if log_name == "desktop.trace.ndjson":
+                                        events_raw = obj.get("events")
+                                        if isinstance(events_raw, list):
+                                            for ev in events_raw:
+                                                if not isinstance(ev, dict):
+                                                    continue
+                                                ev_attrs = ev.get("attributes")
+                                                if not isinstance(ev_attrs, dict):
+                                                    continue
+                                                lvl = ev_attrs.get("effect.logLevel")
+                                                if lvl in ("WARN", "ERROR"):
+                                                    dur_ms = obj.get("durationMs")
+                                                    dur_str = (
+                                                        f" ({dur_ms / 1000.0:.1f}s)"
+                                                        if isinstance(dur_ms, (int, float))
+                                                        and not isinstance(dur_ms, bool)
+                                                        and math.isfinite(dur_ms)
+                                                        and dur_ms >= 1000
+                                                        else ""
+                                                    )
+                                                    ev_lines = str(
+                                                        ev_attrs.get("message") or ev.get("name") or ""
+                                                    ).splitlines()
+                                                    ev_msg = ev_lines[0][:120] if ev_lines else ""
+                                                    failure_records.append(
+                                                        (
+                                                            (str(lvl), span_name),
+                                                            f"{log_name}: {lvl} {span_name}{dur_str} ({ev_msg})",
+                                                        )
+                                                    )
+                                    continue
+
+                                if tag is None:
+                                    continue
+                                full_cause = str(exit_obj.get("cause") or "")
+                                cause = full_cause.splitlines()
+                                first_line = cause[0] if cause else ""
+                                first_cause = first_line[:120]
+                                if tag != "Interrupted":
+                                    if trace_id and span_id:
+                                        failure_span_parents[(trace_id, span_id)] = parent_span_id
+                                        if (
+                                            tag == "Failure"
+                                            and end_ns <= cold_end_ns
+                                            and _is_github_creds_timeout_cascade_cause(
+                                                span_name,
+                                                first_line,
+                                                full_cause,
+                                                allow_bare_github_failure=True,
+                                            )
+                                        ):
+                                            gh_creds_compatible_failure_spans.add((trace_id, span_id))
+                                if _is_github_creds_failure(span_name, full_cause):
+                                    if trace_id:
+                                        github_failed_trace_ids.add(trace_id)
+                                if (
+                                    tag == "Failure"
+                                    and end_ns <= cold_end_ns
+                                    and trace_id
+                                    and span_id
+                                    and _is_github_creds_timeout_span(span_name, first_line, full_cause)
+                                    and not _is_github_creds_active_account_timeout_span(
+                                        span_name, first_line, full_cause
+                                    )
+                                ):
+                                    cold_gh_creds_failure_spans.append((end_ns, trace_id, span_id))
+                                if tag == "Interrupted":
+                                    if trace_id and span_id:
+                                        interrupted_span_parents[(trace_id, span_id)] = parent_span_id
+                                        if _is_clean_interrupt_first_line(first_line):
+                                            if _is_ws_subscribe_rpc_root(span_name, obj):
+                                                interrupted_subscribe_roots.add((trace_id, span_id))
+                                            elif _is_ws_rpc_root(span_name, obj):
+                                                interrupted_ws_rpc_roots.add((trace_id, span_id))
+                                            elif (
+                                                log_name == "server.trace.ndjson"
+                                                and _is_outbox_executor_root(span_name, obj)
+                                            ):
+                                                interrupted_outbox_exec_roots[(trace_id, span_id)] = end_ns
+                                        if end_ns <= cold_end_ns and any(
+                                            frag in span_name for frag in COLD_START_INTERRUPT_FRAGMENTS
+                                        ):
+                                            cold_start_interrupted_roots.add((trace_id, span_id))
+                                    if log_name == "server.trace.ndjson" and _is_opencode_usage_timeout_span(
+                                        obj, full_cause
+                                    ):
+                                        dur_ms = obj.get("durationMs")
+                                        dur_val = (
+                                            float(dur_ms)
+                                            if isinstance(dur_ms, (int, float))
+                                            and not isinstance(dur_ms, bool)
+                                            and math.isfinite(dur_ms)
+                                            else None
+                                        )
+                                        caught_usage_timeouts.append((end_ns, "OpenCode", dur_val, trace_id))
+                                        continue
+                                    if not span_name.startswith("ws.rpc.") and any(
+                                        frag in span_name for frag in BENIGN_SPAN_FRAGMENTS
+                                    ):
+                                        continue
+                                    # Routine HTTP/MCP streaming push disconnects (e.g. Antigravity Go client closing POST /mcp)
+                                    if "ClientAbort" in full_cause and span_name in (
+                                        "POST",
+                                        "GET",
+                                        "subscriptions/listen",
+                                        "events/stream",
+                                    ):
+                                        continue
+                                    # Optional 4s advisory CLI version-badge checks (gracefully fall back to unknown on slow networks)
+                                    if span_name == "GET" and (
+                                        "ProviderLatestVersions" in full_cause
+                                        or "resolveLatestProviderVersion" in full_cause
+                                    ):
+                                        continue
+                                    # Note: recovered OpenCode GET/provider/model interrupts up to
+                                    # opencode_cold_end_ns are evaluated in the post-pass once
+                                    # opencode_usage_recovered_ns is finalized across all trace files.
+                                    if end_ns <= cold_end_ns and (
+                                        any(frag in span_name for frag in COLD_START_INTERRUPT_FRAGMENTS)
+                                        or (
+                                            span_name in ("GET", "GET /api/provider", "GET /api/model")
+                                            and "OpenCode" in full_cause
+                                        )
+                                        or span_name in ("POST /oauth/token", "environment.auth.token")
+                                        or (span_name == "POST" and "SessionStore.issue" in full_cause)
+                                    ):
+                                        continue
+                                candidates.append(
+                                    (
+                                        start_ns,
+                                        end_ns,
+                                        tag,
+                                        span_name,
+                                        first_line,
+                                        full_cause,
+                                        first_cause,
+                                        trace_id,
+                                        span_id,
+                                        parent_span_id,
+                                        attrs_for_candidate,
+                                    )
+                                )
+                            except Exception:
+                                corrupt_lines += 1
+                                continue
+                    except OSError as exc:
+                        return CheckResult("traces", "WARN", f"Could not scan {path.name}: {exc}")
+        except OSError as exc:
+            return CheckResult("traces", "WARN", f"Could not scan {log_name}: {exc}")
+
+        if nul_recovered_lines or corrupt_lines:
+            parts = []
+            if nul_recovered_lines:
+                parts.append(f"recovered {nul_recovered_lines} NUL-prefixed line(s)")
+            if corrupt_lines:
+                parts.append(f"skipped {corrupt_lines} corrupt/malformed line(s)")
+            notes.append(f"Trace hygiene note ({log_name}): {', '.join(parts)}")
+
+        tunnel_recovered_ns = recovered_max_ns.get("environment.cloud.activateManagedTunnel", 0)
+        gh_api_recovered_ns = max(
+            recovered_max_ns.get("ws.rpc.pullRequests.detail", 0),
+            recovered_max_ns.get("gitHubGraphQlClient.capResponse", 0),
+        )
+        gh_creds_recovered_ns = max(
+            (ns for ns, tid in gh_creds_successes if tid and tid not in github_failed_trace_ids),
+            default=0,
+        )
+        # Any cold-start interrupted root that also has a Failure/Die descendant must not suppress its branch.
+        roots_with_error_descendants: set[tuple[str, str]] = set()
+        if cold_start_interrupted_roots and failure_span_parents:
+            all_error_parents = {**interrupted_span_parents, **failure_span_parents}
+            for err_tid, err_sid in failure_span_parents:
+                matched_root = _has_ancestor_in(
+                    err_tid, err_sid, all_error_parents, cold_start_interrupted_roots
+                )
+                if matched_root is not None:
+                    roots_with_error_descendants.add(matched_root)
+        safe_cold_interrupted_roots = cold_start_interrupted_roots - roots_with_error_descendants
+
+        # Walk parentSpanId upward from cold-start recovered GitHubCredentials timeout spans,
+        # stopping immediately if any ancestor Failure is not a compatible timeout cascade cause.
+        recovered_cold_gh_creds_trace_ids: set[str] = set()
+        cold_gh_creds_ancestors: set[tuple[str, str]] = set()
+        for gh_end_ns, gh_tid, gh_sid in cold_gh_creds_failure_spans:
+            if gh_creds_recovered_ns <= gh_end_ns:
+                continue
+            recovered_cold_gh_creds_trace_ids.add(gh_tid)
+            cur_sid = gh_sid
+            visited_gh: set[str] = set()
+            for _ in range(32):
+                if not cur_sid or cur_sid in visited_gh:
+                    break
+                key = (gh_tid, cur_sid)
+                if key not in gh_creds_compatible_failure_spans:
+                    break
+                visited_gh.add(cur_sid)
+                cold_gh_creds_ancestors.add(key)
+                cur_sid = failure_span_parents.get(key, "")
+
+        recovered_oc_timeout_ns_by_trace: dict[str, list[int]] = {}
+        if caught_usage_timeouts:
+            recovered_oc = 0
+            for end_ns, _prov, dur_ms, oc_tid in caught_usage_timeouts:
+                dur_label = f"{dur_ms / 1000.0:.1f}s" if dur_ms is not None else "timeout"
+                if end_ns <= opencode_cold_end_ns and opencode_usage_recovered_ns > end_ns:
+                    recovered_oc += 1
+                    if oc_tid:
+                        recovered_oc_timeout_ns_by_trace.setdefault(oc_tid, []).append(end_ns)
+                else:
+                    failure_records.append(
+                        (
+                            ("Timeout", "OpenCode2Client.usageLimits"),
+                            f"{log_name}: caught usage timeout OpenCode2Client.usageLimits ({dur_label} -> probeFailed)",
+                        )
+                    )
+            if recovered_oc:
+                notes.append(
+                    f"Cold-start note: {recovered_oc} caught OpenCode usage timeout(s) (probeFailed) subsequently recovered"
+                )
+
+        # Resolve deferred agy 401 taint checks: any candidate lacking a valid Success
+        # waitForAntigravityProfileMcpServers parent within time bounds MUST taint its traceId.
+        for ag_end_ns, ag_tid, ag_psid in pending_agy_mcp_401_checks:
+            parent_bounds = ag_mcp_wait_success_spans.get((ag_tid, ag_psid))
+            if not (
+                parent_bounds is not None
+                and (parent_bounds[0] - AGY_MCP_PARENT_CLOCK_TOLERANCE_NS)
+                <= ag_end_ns
+                <= (parent_bounds[1] + AGY_MCP_PARENT_CLOCK_TOLERANCE_NS)
+            ):
+                non_interrupt_error_trace_ids.add(ag_tid)
+
+        cancelled_outbox_exec_roots: set[tuple[str, str]] = set()
+        if interrupted_outbox_exec_roots and outbox_cancel_success_ns:
+            for root_key, root_end_ns in interrupted_outbox_exec_roots.items():
+                root_tid = root_key[0]
+                if root_tid in non_interrupt_error_trace_ids:
+                    continue
+                if any(
+                    cancel_ns <= root_end_ns <= cancel_ns + OUTBOX_CANCEL_INTERRUPT_WINDOW_NS
+                    for cancel_ns in outbox_cancel_success_ns
+                ):
+                    cancelled_outbox_exec_roots.add(root_key)
+
+        recovered_gh_creds = 0
+        recovered_gh_net = 0
+        recovered_oc_fallback_401 = 0
+        agy_mcp_401_suppressed = 0
+        opencode_default_model_suppressed = 0
+        for (
+            start_ns,
+            end_ns,
+            tag,
+            span_name,
+            first_line,
+            full_cause,
+            first_cause,
+            trace_id,
+            span_id,
+            parent_span_id,
+            attrs_cand,
+        ) in candidates:
+            if tag == "Interrupted":
+                # Upstream #60284 optional 1s readDefaultModel timeout (GET /api/model/default)
+                # swallowed via orElseSucceed(() => undefined) when direct OpenCode catalog parent exits Success.
+                if (
+                    log_name == "server.trace.ndjson"
+                    and trace_id
+                    and parent_span_id
+                    and start_ns is not None
+                    and start_ns > 0
+                    and OPENCODE_DEFAULT_MODEL_MIN_DURATION_NS
+                    <= (end_ns - start_ns)
+                    <= OPENCODE_DEFAULT_MODEL_MAX_DURATION_NS
+                    and _is_opencode_default_model_timeout_span(span_name, first_line, attrs_cand)
+                ):
+                    parent_bounds = opencode_catalog_success_spans.get((trace_id, parent_span_id))
+                    if (
+                        parent_bounds is not None
+                        and (parent_bounds[0] - OPENCODE_DEFAULT_MODEL_PARENT_CLOCK_TOLERANCE_NS)
+                        <= start_ns
+                        <= (parent_bounds[1] + OPENCODE_DEFAULT_MODEL_PARENT_CLOCK_TOLERANCE_NS)
+                        and (parent_bounds[0] - OPENCODE_DEFAULT_MODEL_PARENT_CLOCK_TOLERANCE_NS)
+                        <= end_ns
+                        <= (parent_bounds[1] + OPENCODE_DEFAULT_MODEL_PARENT_CLOCK_TOLERANCE_NS)
+                    ):
+                        opencode_default_model_suppressed += 1
+                        continue
+                # Cleanly cancelled ws.rpc.* root (subscribe or non-subscribe) and its clean-interrupt
+                # descendant tree, ONLY when the trace has zero Failure/Die spans (excluding
+                # verified benign agy 401 GetMcpServerStates spans under Success waitForAntigravityProfileMcpServers).
+                if (
+                    _is_clean_interrupt_first_line(first_line)
+                    and trace_id not in non_interrupt_error_trace_ids
+                    and (
+                        (trace_id, span_id) in interrupted_ws_rpc_roots
+                        or (trace_id, span_id) in interrupted_subscribe_roots
+                        or _has_ancestor_in(
+                            trace_id, span_id, interrupted_span_parents, interrupted_ws_rpc_roots
+                        )
+                        is not None
+                        or _has_ancestor_in(
+                            trace_id, span_id, interrupted_span_parents, interrupted_subscribe_roots
+                        )
+                        is not None
+                    )
+                ):
+                    continue
+                # Clean user-stop OrchestrationEffectExecutorV2.execute root + clean descendants,
+                # ONLY when the trace has zero non-suppressed Failure/Die spans (excluding verified
+                # benign agy 401 GetMcpServerStates) and a Success EffectOutbox.cancelUnsettled
+                # completed shortly before the root interrupt.
+                if (
+                    cancelled_outbox_exec_roots
+                    and _is_clean_interrupt_first_line(first_line)
+                    and trace_id not in non_interrupt_error_trace_ids
+                    and (
+                        (trace_id, span_id) in cancelled_outbox_exec_roots
+                        or _has_ancestor_in(
+                            trace_id,
+                            span_id,
+                            interrupted_span_parents,
+                            cancelled_outbox_exec_roots,
+                        )
+                        is not None
+                    )
+                ):
+                    continue
+                # Cold-start interrupted children (e.g. PiRpc.request under PiProviderStatus.* at boot)
+                if (
+                    end_ns <= cold_end_ns
+                    and _is_clean_interrupt_first_line(first_line)
+                    and _has_ancestor_in(
+                        trace_id, span_id, interrupted_span_parents, safe_cold_interrupted_roots
+                    )
+                    is not None
+                ):
+                    continue
+                # Recovered OpenCode cold-start HTTP interrupts (e.g. +81.6s GET /api/provider)
+                # may exceed generic cold_end_ns; allow up to opencode_cold_end_ns after recovery.
+                if (
+                    end_ns <= opencode_cold_end_ns
+                    and opencode_usage_recovered_ns > end_ns
+                    and span_name in ("GET", "GET /api/provider", "GET /api/model")
+                    and "OpenCode" in full_cause
+                ):
+                    continue
+            if tag == "Failure":
+                if (
+                    log_name == "server.trace.ndjson"
+                    and trace_id
+                    and parent_span_id
+                    and _is_agy_mcp_states_401(span_name, first_line, attrs_cand)
+                ):
+                    parent_bounds = ag_mcp_wait_success_spans.get((trace_id, parent_span_id))
+                    if (
+                        parent_bounds is not None
+                        and (parent_bounds[0] - AGY_MCP_PARENT_CLOCK_TOLERANCE_NS)
+                        <= end_ns
+                        <= (parent_bounds[1] + AGY_MCP_PARENT_CLOCK_TOLERANCE_NS)
+                    ):
+                        agy_mcp_401_suppressed += 1
+                        continue
+                if (
+                    log_name == "server.trace.ndjson"
+                    and _is_opencode_zen_fallback_401(span_name, first_line)
+                    and any(
+                        t_ns <= end_ns <= t_ns + 15_000_000_000
+                        for t_ns in recovered_oc_timeout_ns_by_trace.get(trace_id, ())
+                    )
+                    and opencode_usage_recovered_ns > end_ns
+                ):
+                    recovered_oc_fallback_401 += 1
+                    continue
+                if (
+                    gh_api_recovered_ns > end_ns
+                    and span_name
+                    in (
+                        "gitHubGraphQlClient.capResponse",
+                        "gitHubGraphQlClient.refused",
+                        "GitHubGraphQlAuth.execute",
+                        "GitHubPullRequestApi.readRequestedReviewers",
+                        "PullRequestService.withRoutingCredential",
+                        "ws.rpc.pullRequests.detail",
+                        "POST",
+                    )
+                    and (
+                        "Could not reach GitHub at github.com" in full_cause
+                        or "Transport error (POST https://api.github.com/graphql)" in full_cause
+                    )
+                ):
+                    recovered_gh_net += 1
+                    continue
+                if end_ns <= cold_end_ns:
+                    if (
+                        span_name in ("probeOpenCodeBinary", "OpenCodeRuntime.loadOpenCode2DirectoryCatalog")
+                        and "OpenCodeRuntimeError" in first_line
+                    ):
+                        continue
+                    if (
+                        span_name == "tailscale.readTailscaleOutput"
+                        and "TailscaleCommandTimeoutError" in first_line
+                    ):
+                        continue
+                    if (
+                        span_name == "environment.cloud.startManagedCloudTunnelIfOriginConfirmed"
+                        and "CloudLinkEndpointUnavailableError" in first_line
+                    ):
+                        continue
+                    if (
+                        span_name == "environment.cloud.activateManagedTunnel"
+                        and "CloudLinkEndpointUnavailableError" in first_line
+                        and tunnel_recovered_ns > end_ns
+                    ):
+                        continue
+                    if (
+                        span_name == "desktop.shellEnvironment.runCommandOutput"
+                        and "DesktopShellEnvironmentCommandTimeoutError" in first_line
+                        and shell_cache_recovered_ns > end_ns
+                    ):
+                        continue
+                    if (
+                        span_name in ("VcsProcess.spawn", "VcsProcess.runUnbounded", "VcsProcess.run")
+                        and _VCS_GH_HTTP_CONFIG_TIMEOUT_RE.match(first_line.strip()) is not None
+                    ):
+                        continue
+                    if gh_creds_recovered_ns > end_ns and (
+                        _is_github_creds_timeout_span(span_name, first_line, full_cause)
+                        or (
+                            trace_id in recovered_cold_gh_creds_trace_ids
+                            and (
+                                (
+                                    (trace_id, span_id) in cold_gh_creds_ancestors
+                                    and _is_github_creds_timeout_cascade_cause(
+                                        span_name,
+                                        first_line,
+                                        full_cause,
+                                        allow_bare_github_failure=True,
+                                    )
+                                )
+                                or _is_github_creds_timeout_cascade_cause(
+                                    span_name,
+                                    first_line,
+                                    full_cause,
+                                    allow_bare_github_failure=False,
+                                )
+                            )
+                        )
+                    ):
+                        recovered_gh_creds += 1
+                        continue
+                    if (
+                        server_healthy
+                        and span_name == "clientRuntime.authorization.bootstrapRemoteBearerSession"
+                        and "RemoteEnvironmentAuthTimeoutError" in first_line
+                    ):
+                        continue
+                if (
+                    "VcsProcessTimeoutError" in first_line
+                    and "GitVcsDriver.checkpoints.resolveCleanHead" in first_line
+                    and span_name
+                    in (
+                        "VcsProcess.spawn",
+                        "VcsProcess.runUnbounded",
+                        "VcsProcess.run",
+                        "GitVcsDriver.gitCommand",
+                        "GitVcsDriver.checkpoints.resolveCleanHead",
+                        "CheckpointStore.resolveCleanHead",
+                    )
+                ):
+                    continue
+                if (
+                    end_ns <= git_cold_end_ns
+                    and "Git command timed out." in first_line
+                    and (
+                        span_name in ("GitManager.rememberPrLookupGitState", "lookupBranchPullRequest", "branchPullRequest")
+                        or any(
+                            frag in span_name
+                            for frag in (
+                                "GitVcsDriver.statusDetails",
+                                "readStatusDetailsLocal",
+                                "statusDetailsLocal",
+                                "readLocalStatus",
+                                "localStatus",
+                                "VcsStatusBroadcaster.",
+                                "ws.rpc.subscribeVcsStatus",
+                                "GitManager.branchPullRequest.",
+                            )
+                        )
+                    )
+                ):
+                    continue
+            failure_records.append(
+                ((str(tag), span_name), f"{log_name}: {tag} {span_name} ({first_cause})")
+            )
+        if recovered_oc_fallback_401:
+            notes.append(
+                f"Cold-start note: {recovered_oc_fallback_401} paired OpenCode Zen fallback 401 span(s) subsequently recovered"
+            )
+        if recovered_gh_creds:
+            notes.append(
+                f"Cold-start note: {recovered_gh_creds} GitHubCredentials.get timeout span(s) subsequently recovered"
+            )
+        if recovered_gh_net:
+            notes.append(
+                f"Transient network note: {recovered_gh_net} GitHub API transport failure span(s) subsequently recovered"
+            )
+        if agy_mcp_401_suppressed:
+            notes.append(
+                f"Antigravity note: {agy_mcp_401_suppressed} agy 401 GetMcpServerStates poll span(s) handled cleanly by waitForAntigravityProfileMcpServers"
+            )
+        if opencode_default_model_suppressed:
+            notes.append(
+                f"OpenCode note: {opencode_default_model_suppressed} GET /api/model/default timeout span(s) handled cleanly by readDefaultModel"
+            )
+
+    stall_count, max_stall_ms, last_stall_ts, last_stall_rss = _check_event_loop_stalls_since(
+        started_at, notes=notes
+    )
+    if stall_count:
+        rss_note = f", rss {last_stall_rss}MiB" if last_stall_rss is not None else ""
+        failure_records.append(
+            (
+                None,
+                f"event-loop-stalls.ndjson: {stall_count} stall(s) since startup (max {max_stall_ms}ms at {last_stall_ts}{rss_note})",
+            )
+        )
+
+    if failure_records:
+        grouped_map: dict[tuple[str, str], dict[str, Any]] = {}
+        ungrouped_lines: list[str] = []
+        for idx, (gkey, line) in enumerate(failure_records):
+            if gkey is None:
+                ungrouped_lines.append(line)
+                continue
+            entry = grouped_map.get(gkey)
+            if entry is None:
+                grouped_map[gkey] = {"count": 1, "sample": line, "first_idx": idx}
+            else:
+                entry["count"] += 1
+                entry["sample"] = line
+        ordered_groups = sorted(
+            grouped_map.values(),
+            key=lambda item: (-item["count"], item["first_idx"]),
+        )
+        max_groups = 20
+        displayed: list[str] = [
+            f"{item['count']}x {item['sample']}" for item in ordered_groups[:max_groups]
+        ]
+        if len(ordered_groups) > max_groups:
+            extra_groups = ordered_groups[max_groups:]
+            extra_spans = sum(item["count"] for item in extra_groups)
+            displayed.append(f"... and {len(extra_groups)} more failure group(s) ({extra_spans} span(s))")
+        displayed.extend(ungrouped_lines)
+        return CheckResult(
+            "traces",
+            "WARN",
+            f"{len(failure_records)} non-success/warning span(s) since startup",
+            displayed + notes,
+        )
+    if spans_seen == 0:
+        notes.append(
+            "Trace note: 0 trace spans found since startup "
+            "(trace logs missing, empty, or only pre-startup spans present)"
+        )
+        return CheckResult(
+            "traces",
+            "PASS",
+            "0 unexpected error spans since startup (0 trace spans found)",
+            notes,
+        )
+    summary = "0 unexpected error spans since startup"
+    if notes:
+        note_label = "cold-start note(s)" if all(n.startswith("Cold-start note:") for n in notes) else "note(s)"
+        summary += f" ({len(notes)} {note_label})"
+    return CheckResult("traces", "PASS", summary, notes)
+
+
+_SKILLS_JSON_MAX_BYTES = 1_000_000
+
+
+class _ConcurrentFileChange(Exception):
+    """Raised when a regular file changes concurrently between read and atomic replace."""
+
+
+def _contains_surrogate(value: str) -> bool:
+    return any(0xD800 <= ord(ch) <= 0xDFFF for ch in value)
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant: {token}")
+
+
+def _fsync_fd(fd: int) -> None:
+    """Fsync an open directory or file descriptor; propagate I/O and space errors."""
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in _FSYNC_DIR_IGNORED_ERRNOS:
+            raise
+
+
+def _open_dir_component_nofollow(parent_fd: int | None, name: str) -> tuple[str, int, str]:
+    """Open a directory component without following symlinks (O_DIRECTORY | O_NOFOLLOW)."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
+    try:
+        if parent_fd is None:
+            fd = os.open(name, flags)
+        else:
+            fd = os.open(name, flags, dir_fd=parent_fd)
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            os.close(fd)
+            return "not_dir", -1, "not a directory"
+        return "ok", fd, ""
+    except FileNotFoundError:
+        return "missing", -1, ""
+    except OSError as exc:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if exc.errno == errno.ELOOP:
+            return "symlink", -1, "refusing symlink"
+        if exc.errno == errno.ENOTDIR:
+            # Linux openat(O_DIRECTORY | O_NOFOLLOW) returns ENOTDIR on symlinks rather than ELOOP.
+            try:
+                lst = os.lstat(name) if parent_fd is None else os.lstat(name, dir_fd=parent_fd)
+                if stat.S_ISLNK(lst.st_mode):
+                    return "symlink", -1, "refusing symlink"
+            except OSError:
+                pass
+            return "not_dir", -1, "not a directory"
+        return "error", -1, str(exc)
+
+
+def _open_antigravity_root_nofollow() -> tuple[str, int, Path, str]:
+    """Walk from trusted HOME/USERDATA -> providers -> antigravity with O_DIRECTORY | O_NOFOLLOW."""
+    ag_root = USERDATA / "providers/antigravity"
+    cur_fd = -1
+    cur_path = HOME
+    try:
+        try:
+            rel_userdata = USERDATA.relative_to(HOME)
+            use_home_anchor = True
+        except ValueError:
+            rel_userdata = Path()
+            use_home_anchor = False
+
+        if use_home_anchor:
+            flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+            try:
+                cur_fd = os.open(str(HOME), flags)
+            except FileNotFoundError:
+                return "missing", -1, ag_root, ""
+            except OSError as exc:
+                return "error", -1, HOME, str(exc)
+            components = [*rel_userdata.parts, "providers", "antigravity"]
+            cur_path = HOME
+        else:
+            st, cur_fd, err = _open_dir_component_nofollow(None, str(USERDATA))
+            if st != "ok":
+                return st, -1, USERDATA, err
+            components = ["providers", "antigravity"]
+            cur_path = USERDATA
+
+        for part in components:
+            next_path = cur_path / part
+            st, next_fd, err = _open_dir_component_nofollow(cur_fd, part)
+            os.close(cur_fd)
+            cur_fd = -1
+            if st != "ok":
+                return st, -1, next_path, err
+            cur_fd = next_fd
+            cur_path = next_path
+        result_fd = cur_fd
+        cur_fd = -1
+        return "ok", result_fd, ag_root, ""
+    finally:
+        if cur_fd >= 0:
+            try:
+                os.close(cur_fd)
+            except OSError:
+                pass
+
+
+def _read_regular_json_nofollow(
+    path: Path | str,
+    *,
+    dir_fd: int | None = None,
+    max_bytes: int = _SKILLS_JSON_MAX_BYTES,
+) -> tuple[str, Any, int | None, tuple[int, int, int, int] | None, str]:
+    """Read a regular strict-UTF-8 strict-JSON file without following symlinks (O_NOFOLLOW)."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
+    try:
+        if dir_fd is None:
+            fd = os.open(str(path), flags)
+        else:
+            fd = os.open(str(path), flags, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return "missing", None, None, None, ""
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return "symlink", None, None, None, "refusing symlink"
+        if exc.errno == errno.EISDIR:
+            return "non_regular", None, None, None, "is a directory"
+        return "error", None, None, None, str(exc)
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return "non_regular", None, None, None, "not a regular file"
+        file_mode = stat.S_IMODE(st.st_mode)
+        fingerprint = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+        if st.st_size > max_bytes:
+            return "too_large", None, file_mode, fingerprint, f"size {st.st_size} exceeds {max_bytes} bytes"
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(max_bytes + 1)
+    except OSError as exc:
+        return "error", None, None, None, str(exc)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    if len(raw) > max_bytes:
+        return "too_large", None, file_mode, fingerprint, f"exceeds {max_bytes} bytes"
+    if b"\x00" in raw:
+        return "error", None, file_mode, fingerprint, "contains NUL byte"
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return "error", None, file_mode, fingerprint, f"invalid UTF-8: {exc}"
+    try:
+        data = json.loads(text, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+        return "error", None, file_mode, fingerprint, f"invalid JSON: {exc}"
+    return "ok", data, file_mode, fingerprint, ""
+
+
+def _write_json_atomic_dirfd(
+    dir_fd: int,
+    filename: str,
+    text: str,
+    *,
+    mode: int = 0o600,
+    create_only: bool = False,
+    expected_fingerprint: tuple[int, int, int, int] | None = None,
+) -> None:
+    """Atomically create or replace a regular file pinned to dir_fd without following symlinks."""
+    raw = text.encode("utf-8")
+    tmp_name = f".{filename}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+    open_flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open(tmp_name, open_flags, 0o600, dir_fd=dir_fd)
+    tmp_created = True
+    try:
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fd = -1
+                fh.write(raw)
+                fh.flush()
+                os.fchmod(fh.fileno(), mode)
+                os.fsync(fh.fileno())
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+        if create_only:
+            try:
+                os.link(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            finally:
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    pass
+                tmp_created = False
+            _fsync_fd(dir_fd)
+            return
+
+        if expected_fingerprint is not None:
+            try:
+                cur_st = os.lstat(filename, dir_fd=dir_fd)
+            except FileNotFoundError:
+                raise _ConcurrentFileChange("target disappeared before replace")
+            if not stat.S_ISREG(cur_st.st_mode):
+                raise _ConcurrentFileChange("target is no longer a regular file")
+            cur_fp = (cur_st.st_dev, cur_st.st_ino, cur_st.st_mtime_ns, cur_st.st_size)
+            if cur_fp != expected_fingerprint:
+                raise _ConcurrentFileChange("target modified concurrently")
+
+        os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        tmp_created = False
+        _fsync_fd(dir_fd)
+    except BaseException:
+        if tmp_created:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        raise
+
+
+def _resolve_antigravity_skills_entry_path(
+    raw_path: str,
+    cfg_dir: Path,
+    user_home: Path,
+) -> Path | None:
+    if not isinstance(raw_path, str) or not raw_path or "\x00" in raw_path or _contains_surrogate(raw_path):
+        return None
+    if raw_path == "~":
+        candidate = user_home
+    elif raw_path.startswith("~/"):
+        suffix = raw_path[2:]
+        # Reject ~//absolute escapes so user_home / suffix cannot discard user_home.
+        if not suffix or suffix.startswith("/") or os.path.isabs(suffix):
+            return None
+        candidate = user_home / suffix
+    elif os.path.isabs(raw_path):
+        candidate = Path(raw_path)
+    else:
+        candidate = cfg_dir / raw_path
+    try:
+        return candidate.resolve()
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _validate_antigravity_skills_entries(
+    data: Any,
+) -> tuple[bool, list[dict[str, Any]], str]:
+    """Validate skills.json root object and EVERY item in entries strictly."""
+    if not isinstance(data, dict):
+        return False, [], "expected JSON object"
+    if "entries" not in data:
+        return True, [], ""
+    entries = data.get("entries")
+    if not isinstance(entries, list):
+        return False, [], "expected list 'entries'"
+    validated: list[dict[str, Any]] = []
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            return False, [], f"malformed entries[{idx}]: expected object"
+        raw_path = entry.get("path")
+        if (
+            not isinstance(raw_path, str)
+            or not raw_path.strip()
+            or "\x00" in raw_path
+            or _contains_surrogate(raw_path)
+        ):
+            return False, [], f"malformed entries[{idx}].path: expected non-empty valid string"
+        validated.append(entry)
+    return True, validated, ""
+
+
+def _skills_json_references_target(
+    entries: list[dict[str, Any]],
+    target_resolved: Path,
+    cfg_dir: Path,
+    user_home: Path,
+) -> bool:
+    for entry in entries:
+        raw_path = entry.get("path")
+        if not isinstance(raw_path, str):
+            continue
+        if _resolve_antigravity_skills_entry_path(raw_path, cfg_dir, user_home) == target_resolved:
+            return True
+    return False
+
+
+def _inspect_legacy_skills_symlink_via_dirfd(
+    cfg_dir: Path,
+    cfg_fd: int,
+    target_resolved: Path,
+) -> tuple[str, str, str]:
+    """Inspect config/skills via pinned cfg_fd.
+
+    Returns (kind, raw_link, err_msg) where kind is one of:
+    'absent', 'non_symlink', 'valid_target', 'dangling', 'wrong_target', 'error'.
+    """
+    try:
+        st = os.lstat("skills", dir_fd=cfg_fd)
+    except FileNotFoundError:
+        return "absent", "", ""
+    except OSError as exc:
+        return "error", "", str(exc)
+
+    if not stat.S_ISLNK(st.st_mode):
+        return "non_symlink", "", ""
+    try:
+        raw_link = os.readlink("skills", dir_fd=cfg_fd)
+    except OSError as exc:
+        return "error", "", str(exc)
+
+    cand = Path(raw_link) if os.path.isabs(raw_link) else (cfg_dir / raw_link)
+    try:
+        resolved = cand.resolve(strict=True)
+    except FileNotFoundError:
+        return "dangling", raw_link, ""
+    except (OSError, RuntimeError) as exc:
+        return "error", raw_link, str(exc)
+    if resolved == target_resolved:
+        return "valid_target", raw_link, ""
+    return "wrong_target", raw_link, ""
+
+
+def _check_legacy_skills_symlink_when_skills_json_ok(
+    cfg_dir: Path,
+    cfg_fd: int,
+    target_resolved: Path,
+    do_fix: bool,
+) -> tuple[str, list[str], list[str]]:
+    """Inspect legacy config/skills symlink once skills.json is valid/repaired."""
+    legacy_path = cfg_dir / "skills"
+    kind, raw_link, err_msg = _inspect_legacy_skills_symlink_via_dirfd(
+        cfg_dir, cfg_fd, target_resolved
+    )
+    if kind in ("absent", "non_symlink", "valid_target"):
+        return ("PASS", [], [])
+    if kind == "error":
+        return ("FAIL", [f"Cannot inspect legacy {legacy_path}: {err_msg}"], [])
+    if kind == "dangling":
+        if do_fix:
+            try:
+                os.unlink("skills", dir_fd=cfg_fd)
+                _fsync_fd(cfg_fd)
+            except FileNotFoundError:
+                return ("PASS", [], [])
+            except OSError as exc:
+                return ("FAIL", [f"Could not remove dangling legacy link {legacy_path}: {exc}"], [])
+            return ("PASS", [], [f"Removed dangling legacy link {legacy_path}"])
+        return (
+            "FAIL",
+            [f"T3 Antigravity dangling legacy link: {legacy_path} -> {raw_link} (run: t3-verify --fix)"],
+            [],
+        )
+    # kind == "wrong_target": never recreate config/skills, and never silently delete a live custom link.
+    return (
+        "FAIL",
+        [f"T3 Antigravity wrong-target legacy link: {legacy_path} -> {raw_link} (remove or point -> {target_resolved})"],
+        [],
+    )
+
+
+def _check_antigravity_profile_skills(
+    cfg_dir: Path,
+    cfg_fd: int,
+    skills_target: Path,
+    do_fix: bool,
+) -> tuple[str, list[str], list[str]]:
+    """Verify Antigravity profile skills wiring via pinned cfg_fd config/skills.json (or legacy symlink).
+
+    T3 Code 20261219.6451+ writes config/skills.json referencing ~/.gemini/config/skills and actively
+    retires the legacy config/skills symlink, so --fix must NEVER recreate config/skills as a symlink.
+    """
+    try:
+        target_resolved = skills_target.resolve()
+    except (OSError, RuntimeError) as exc:
+        return ("FAIL", [f"Cannot resolve Antigravity skills target {skills_target}: {exc}"], [])
+
+    skills_json = cfg_dir / "skills.json"
+    legacy_skills_link = cfg_dir / "skills"
+
+    for attempt in range(3):
+        state, data, file_mode, fingerprint, err_msg = _read_regular_json_nofollow(
+            "skills.json", dir_fd=cfg_fd
+        )
+
+        if state == "ok":
+            valid_entries, existing_entries, entries_err = _validate_antigravity_skills_entries(data)
+            if not valid_entries:
+                return ("FAIL", [f"T3 Antigravity malformed {skills_json}: {entries_err}"], [])
+            if _skills_json_references_target(existing_entries, target_resolved, cfg_dir, HOME):
+                return _check_legacy_skills_symlink_when_skills_json_ok(
+                    cfg_dir, cfg_fd, target_resolved, do_fix=do_fix
+                )
+            if do_fix:
+                updated = dict(data)
+                updated_entries = list(existing_entries)
+                # Insert ~/.gemini/config/skills at index 0 (before antigravity-cli/skills etc.)
+                # to match T3 antigravityAuthSupport.ts order so T3 keeps recognizing it as synced.
+                updated_entries.insert(0, {"path": str(skills_target)})
+                updated["entries"] = updated_entries
+                try:
+                    payload = json.dumps(updated, separators=(",", ":"), allow_nan=False) + "\n"
+                except (TypeError, ValueError) as exc:
+                    return ("FAIL", [f"Could not serialize {skills_json}: {exc}"], [])
+                try:
+                    _write_json_atomic_dirfd(
+                        cfg_fd,
+                        "skills.json",
+                        payload,
+                        mode=file_mode if file_mode is not None else 0o600,
+                        create_only=False,
+                        expected_fingerprint=fingerprint,
+                    )
+                except _ConcurrentFileChange:
+                    if attempt < 2:
+                        continue
+                    return (
+                        "FAIL",
+                        [f"T3 Antigravity {skills_json} changed concurrently during update; refusing overwrite"],
+                        [],
+                    )
+                except OSError as exc:
+                    return ("FAIL", [f"Could not update {skills_json}: {exc}"], [])
+                fixed_msgs = [f"Updated {skills_json} to reference {skills_target}"]
+                leg_status, leg_details, leg_fixed = _check_legacy_skills_symlink_when_skills_json_ok(
+                    cfg_dir, cfg_fd, target_resolved, do_fix=True
+                )
+                return (leg_status, leg_details, fixed_msgs + leg_fixed)
+            return (
+                "FAIL",
+                [f"T3 Antigravity skills.json missing entry for {skills_target}: {skills_json}"],
+                [],
+            )
+
+        if state == "missing":
+            leg_kind, _leg_raw, _leg_err = _inspect_legacy_skills_symlink_via_dirfd(
+                cfg_dir, cfg_fd, target_resolved
+            )
+            if leg_kind == "valid_target":
+                return ("PASS", [], [])
+            if do_fix:
+                try:
+                    payload = (
+                        json.dumps(
+                            {"entries": [{"path": str(skills_target)}]},
+                            separators=(",", ":"),
+                            allow_nan=False,
+                        )
+                        + "\n"
+                    )
+                except (TypeError, ValueError) as exc:
+                    return ("FAIL", [f"Could not serialize {skills_json}: {exc}"], [])
+                try:
+                    _write_json_atomic_dirfd(
+                        cfg_fd,
+                        "skills.json",
+                        payload,
+                        mode=0o600,
+                        create_only=True,
+                    )
+                except FileExistsError:
+                    if attempt < 2:
+                        continue
+                    return (
+                        "FAIL",
+                        [f"T3 Antigravity {skills_json} appeared concurrently during creation; refusing overwrite"],
+                        [],
+                    )
+                except OSError as exc:
+                    return ("FAIL", [f"Could not write {skills_json}: {exc}"], [])
+                fixed_msgs = [f"Wrote {skills_json} referencing {skills_target}"]
+                leg_status, leg_details, leg_fixed = _check_legacy_skills_symlink_when_skills_json_ok(
+                    cfg_dir, cfg_fd, target_resolved, do_fix=True
+                )
+                return (leg_status, leg_details, fixed_msgs + leg_fixed)
+            return (
+                "FAIL",
+                [
+                    f"T3 Antigravity missing skills config: {skills_json} "
+                    f"(expected entry -> {skills_target}) and no valid legacy link {legacy_skills_link}"
+                ],
+                [],
+            )
+
+        return ("FAIL", [f"T3 Antigravity invalid {skills_json} ({state}): {err_msg}"], [])
+
+    return ("FAIL", [f"T3 Antigravity {skills_json} check exceeded retry budget"], [])
+
+
+def _is_empty_regular_file_nofollow(dir_fd: int, name: str) -> tuple[str, str]:
+    """Check whether a regular file under dir_fd is empty/whitespace-only without following symlinks."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open(name, flags, dir_fd=dir_fd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return "non_regular", "not a regular file"
+        if st.st_size == 0:
+            return "empty", ""
+        if st.st_size > 4096:
+            return "non_empty", f"size {st.st_size} bytes"
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(4097)
+        if not raw.strip():
+            return "empty", ""
+        return "non_empty", f"size {len(raw)} bytes"
+    except FileNotFoundError:
+        return "missing", ""
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return "symlink", "is a symlink"
+        return "error", str(exc)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _is_antigravity_provider_enabled() -> bool:
+    """Return True if Antigravity provider cache indicates it is enabled and installed/ready."""
+    cache_path = CACHES / "antigravity.json"
+    if not cache_path.is_file():
+        return False
+    try:
+        data = read_json(cache_path)
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return False
+    return data.get("enabled") is True and (
+        data.get("installed") is True or data.get("status") == "ready"
+    )
+
+
+def check_integrations(do_fix: bool, pkg_name: str | None = None) -> CheckResult:
+    details: list[str] = []
+    fixed: list[str] = []
+    status = "PASS"
+
+    # 1. T3 Antigravity profile skills.json / symlinks + plugin enablement (pinned dir_fd walk)
+    ag_state, ag_fd, ag_path, ag_err = _open_antigravity_root_nofollow()
+    if ag_state in ("symlink", "not_dir", "error"):
+        status = "FAIL"
+        details.append(f"T3 Antigravity unsafe/unreadable root ({ag_state}): {ag_path} ({ag_err})")
+    elif ag_state == "missing":
+        if _is_antigravity_provider_enabled():
+            status = "WARN"
+            details.append(f"T3 Antigravity profile root missing while provider is enabled: {ag_path}")
+    elif ag_state == "ok":
+        try:
+            try:
+                prof_names = sorted(os.listdir(ag_fd))
+            except OSError as exc:
+                status = "FAIL"
+                details.append(f"Could not list {ag_path}: {exc}")
+                prof_names = []
+
+            profiles_checked = 0
+            skills_target = GEMINI_CONFIG / "skills"
+            for prof_name in prof_names:
+                prof_path = ag_path / prof_name
+                try:
+                    prof_st = os.lstat(prof_name, dir_fd=ag_fd)
+                except OSError as exc:
+                    status = "FAIL"
+                    details.append(f"Could not inspect {prof_path}: {exc}")
+                    continue
+                if stat.S_ISLNK(prof_st.st_mode):
+                    status = "FAIL"
+                    details.append(
+                        f"T3 Antigravity profile dir is a symlink (refusing unsafe profile): {prof_path}"
+                    )
+                    continue
+                if not stat.S_ISDIR(prof_st.st_mode):
+                    continue
+
+                p_state, prof_fd, p_err = _open_dir_component_nofollow(ag_fd, prof_name)
+                if p_state != "ok":
+                    status = "FAIL"
+                    details.append(f"T3 Antigravity unsafe/unreadable profile ({p_state}): {prof_path} ({p_err})")
+                    continue
+                try:
+                    cfg_dir = prof_path / "config"
+                    c_state, cfg_fd, c_err = _open_dir_component_nofollow(prof_fd, "config")
+                    if c_state == "missing":
+                        continue
+                    if c_state != "ok":
+                        status = "FAIL"
+                        details.append(
+                            f"T3 Antigravity config dir is invalid ({c_state}): {cfg_dir} ({c_err})"
+                        )
+                        continue
+                    profiles_checked += 1
+                    try:
+                        if skills_target.exists():
+                            sk_status, sk_details, sk_fixed = _check_antigravity_profile_skills(
+                                cfg_dir, cfg_fd, skills_target, do_fix=do_fix
+                            )
+                            if sk_status == "FAIL":
+                                status = "FAIL"
+                            details.extend(sk_details)
+                            fixed.extend(sk_fixed)
+
+                        for name in ("plugins", "hooks.json", "mcp_config.json"):
+                            link_path = cfg_dir / name
+                            target = GEMINI_CONFIG / name
+                            if not target.exists():
+                                continue
+                            target_res = target.resolve()
+                            link_ok = False
+                            entry_st: os.stat_result | None = None
+                            try:
+                                entry_st = os.lstat(name, dir_fd=cfg_fd)
+                            except FileNotFoundError:
+                                entry_st = None
+                            except OSError as exc:
+                                status = "FAIL"
+                                details.append(f"Could not inspect {link_path}: {exc}")
+                                continue
+                            if entry_st is not None and stat.S_ISLNK(entry_st.st_mode):
+                                try:
+                                    raw_lnk = os.readlink(name, dir_fd=cfg_fd)
+                                    cand = Path(raw_lnk) if os.path.isabs(raw_lnk) else (cfg_dir / raw_lnk)
+                                    link_ok = cand.resolve(strict=True) == target_res
+                                except (FileNotFoundError, OSError, RuntimeError):
+                                    link_ok = False
+                            if not link_ok:
+                                if do_fix and name in ("plugins", "hooks.json", "mcp_config.json"):
+                                    try:
+                                        if entry_st is not None:
+                                            if stat.S_ISLNK(entry_st.st_mode):
+                                                os.unlink(name, dir_fd=cfg_fd)
+                                            elif stat.S_ISREG(entry_st.st_mode):
+                                                empty_state, empty_detail = _is_empty_regular_file_nofollow(
+                                                    cfg_fd, name
+                                                )
+                                                if empty_state == "empty":
+                                                    os.unlink(name, dir_fd=cfg_fd)
+                                                elif empty_state == "non_empty":
+                                                    status = "FAIL"
+                                                    details.append(
+                                                        f"Refusing to overwrite non-empty regular file {link_path} ({empty_detail})"
+                                                    )
+                                                    continue
+                                                elif empty_state == "missing":
+                                                    pass
+                                                else:
+                                                    status = "FAIL"
+                                                    details.append(
+                                                        f"Cannot safely replace {link_path} ({empty_state}: {empty_detail})"
+                                                    )
+                                                    continue
+                                            else:
+                                                status = "FAIL"
+                                                details.append(f"Cannot auto-relink real directory {link_path}")
+                                                continue
+                                        os.symlink(str(target), name, dir_fd=cfg_fd)
+                                        _fsync_fd(cfg_fd)
+                                        fixed.append(f"Relinked {link_path} -> {target}")
+                                    except OSError as exc:
+                                        status = "FAIL"
+                                        details.append(f"Could not relink {link_path}: {exc}")
+                                else:
+                                    status = "FAIL"
+                                    details.append(
+                                        f"T3 Antigravity missing/drifted link: {link_path} (expected -> {target})"
+                                    )
+
+                        cfg_json_path = cfg_dir / "config.json"
+                        cj_state, cfg_data, cj_mode, cj_fp, cj_err = _read_regular_json_nofollow(
+                            "config.json", dir_fd=cfg_fd
+                        )
+                        if cj_state == "missing":
+                            pass
+                        elif cj_state != "ok":
+                            status = "FAIL"
+                            details.append(f"Invalid {cfg_json_path} ({cj_state}): {cj_err}")
+                        elif not isinstance(cfg_data, dict):
+                            status = "FAIL"
+                            details.append(f"Invalid JSON object in {cfg_json_path}")
+                        else:
+                            plugins_raw = cfg_data.get("plugins")
+                            if plugins_raw is not None and not isinstance(plugins_raw, dict):
+                                status = "FAIL"
+                                details.append(f"Invalid 'plugins' field in {cfg_json_path}: expected object")
+                            else:
+                                plugins_cfg = plugins_raw if isinstance(plugins_raw, dict) else {}
+                                hsi_raw = plugins_cfg.get("hermes-self-improvement")
+                                if hsi_raw is not None and not isinstance(hsi_raw, dict):
+                                    status = "FAIL"
+                                    details.append(
+                                        f"Invalid 'hermes-self-improvement' entry in {cfg_json_path}: expected object"
+                                    )
+                                else:
+                                    hsi = hsi_raw if isinstance(hsi_raw, dict) else {}
+                                    if hsi.get("enabled") is not True:
+                                        if do_fix:
+                                            updated_cfg = dict(cfg_data)
+                                            updated_plugins = dict(plugins_cfg)
+                                            updated_hsi = dict(hsi)
+                                            updated_hsi["enabled"] = True
+                                            updated_plugins["hermes-self-improvement"] = updated_hsi
+                                            updated_cfg["plugins"] = updated_plugins
+                                            try:
+                                                cfg_payload = (
+                                                    json.dumps(updated_cfg, indent=2, allow_nan=False) + "\n"
+                                                )
+                                                _write_json_atomic_dirfd(
+                                                    cfg_fd,
+                                                    "config.json",
+                                                    cfg_payload,
+                                                    mode=cj_mode if cj_mode is not None else 0o600,
+                                                    create_only=False,
+                                                    expected_fingerprint=cj_fp,
+                                                )
+                                                fixed.append(f"Re-enabled hermes-self-improvement in {cfg_json_path}")
+                                            except (OSError, _ConcurrentFileChange, TypeError, ValueError) as exc:
+                                                status = "FAIL"
+                                                details.append(f"Could not update {cfg_json_path}: {exc}")
+                                        else:
+                                            status = "FAIL"
+                                            details.append(f"hermes-self-improvement disabled in {cfg_json_path}")
+                    finally:
+                        os.close(cfg_fd)
+                finally:
+                    os.close(prof_fd)
+
+            if profiles_checked == 0 and status == "PASS":
+                status = "WARN"
+                details.append("No T3 Antigravity profile config dirs found")
+        finally:
+            os.close(ag_fd)
+
+    # 2. Cross-harness rules symlinks & hooks/plugins
+    rules_target = PLUGIN_DIR / "rules/AGENTS.md"
+    for rule_link in (
+        HOME / ".claude/CLAUDE.md",
+        HOME / ".codex/AGENTS.md",
+        HOME / ".config/opencode/AGENTS.md",
+        HOME / ".pi/agent/AGENTS.md",
+    ):
+        if not rule_link.exists() or rule_link.resolve() != rules_target.resolve():
+            if do_fix and rules_target.is_file():
+                try:
+                    rule_link.parent.mkdir(parents=True, exist_ok=True)
+                    if rule_link.is_symlink() or rule_link.is_file():
+                        rule_link.unlink()
+                    elif rule_link.exists():
+                        status = "FAIL"
+                        details.append(f"Cannot auto-relink real directory {rule_link}")
+                        continue
+                    rule_link.symlink_to(rules_target)
+                    fixed.append(f"Relinked {rule_link} -> {rules_target}")
+                except OSError as exc:
+                    status = "FAIL"
+                    details.append(f"Could not relink {rule_link}: {exc}")
+            else:
+                if status == "PASS":
+                    status = "WARN"
+                details.append(f"Rule link missing/drifted: {rule_link}")
+
+    for plugin_file in (
+        HOME / ".config/opencode/plugins/hermes-self-improvement.js",
+        HOME / ".pi/agent/extensions/hermes-self-improvement.ts",
+    ):
+        if not plugin_file.is_file():
+            status = "FAIL"
+            details.append(f"Missing harness plugin: {plugin_file}")
+
+    for hook_file in (HOME / ".claude/settings.json", HOME / ".codex/hooks.json"):
+        if not hook_file.is_file():
+            if status == "PASS":
+                status = "WARN"
+            details.append(f"Missing hook config: {hook_file}")
+        else:
+            txt = hook_file.read_text(encoding="utf-8", errors="replace")
+            if "hook_claude_codex_session_start.py" not in txt or "hook_claude_codex_stop_review.py" not in txt:
+                if status == "PASS":
+                    status = "WARN"
+                details.append(f"Self-improvement hooks missing in {hook_file}")
+
+    # 3. Desktop launchers (.desktop) bypassing launcher/APPDIR or carrying stale T3CODE_*_TIMEOUT_MS vars
+    url_desktop = HOME / ".local/share/applications/com.t3tools.T3Code.desktop"
+    main_desktop = HOME / ".local/share/applications/t3code.desktop"
+    expected_launcher = Path(
+        "/usr/bin/t3code-nightly" if pkg_name != "t3code-bin" else "/usr/bin/t3code"
+    )
+    probe_pairs = read_probe_env_assignments()
+    env_prefix = (
+        f"env {' '.join(f'{k}={v}' for k, v in probe_pairs)} "
+        if probe_pairs
+        else ""
+    )
+    for desktop_file, require_abs_launcher in (
+        (url_desktop, True),
+        (main_desktop, False),
+    ):
+        if not desktop_file.is_file():
+            continue
+        try:
+            desktop_lines = desktop_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError as exc:
+            if status == "PASS":
+                status = "WARN"
+            details.append(f"Could not read {desktop_file}: {exc}")
+            continue
+        exec_idx = next((i for i, ln in enumerate(desktop_lines) if ln.startswith("Exec=")), None)
+        if exec_idx is None:
+            continue
+        cur_exec = desktop_lines[exec_idx]
+        launcher_ref = expected_launcher if require_abs_launcher else expected_launcher.name
+        desired_exec = f"Exec={env_prefix}{expected_launcher if require_abs_launcher else expected_launcher.name} %U"
+        bypass_opt = "/opt/t3code" in cur_exec and str(expected_launcher) not in cur_exec
+        missing_launcher = (
+            str(expected_launcher) not in cur_exec
+            if require_abs_launcher
+            else (str(expected_launcher) not in cur_exec and expected_launcher.name not in cur_exec)
+        )
+        missing_probe_env = any(f"{k}=" not in cur_exec for k, _ in probe_pairs)
+        extra_stale_env = [
+            m.group(1)
+            for m in re.finditer(r"\b(T3CODE_[A-Z0-9_]+_TIMEOUT_MS)=", cur_exec)
+            if m.group(1) not in ALL_PROBE_ENV_KEYS
+        ]
+        if bypass_opt or missing_launcher or missing_probe_env or extra_stale_env:
+            if do_fix and expected_launcher.is_file():
+                new_lines = list(desktop_lines)
+                new_lines[exec_idx] = desired_exec
+                _write_text_atomic(desktop_file, "\n".join(new_lines) + "\n")
+                fixed.append(f"Updated {desktop_file} {desired_exec}")
+            else:
+                if status == "PASS":
+                    status = "WARN"
+                if bypass_opt or missing_launcher:
+                    reason = f"bypasses {launcher_ref} & APPDIR"
+                elif extra_stale_env:
+                    reason = f"stale timeout env var(s): {', '.join(extra_stale_env)}"
+                else:
+                    reason = "missing T3CODE_*_TIMEOUT_MS probe env wrapper"
+                details.append(
+                    f"{desktop_file} Exec= needs cleanup ({cur_exec}, {reason}; run: t3-verify --fix)"
+                )
+
+    summary = "T3 Antigravity & 5-harness self-improvement wiring intact"
+    if fixed:
+        summary += f" (fixed {len(fixed)})"
+    elif details and status != "PASS":
+        summary = details[0]
+    return CheckResult("integrations", status, summary, details, fixed)
+
+
+def check_skills() -> CheckResult:
+    if not SKILL_CURATOR.is_file():
+        return CheckResult("skills", "WARN", f"skill_curator.py not found at {SKILL_CURATOR}")
+    rc, out, err = run_cmd([sys.executable, str(SKILL_CURATOR), "sync-check"], timeout=60)
+    combined = "\n".join(x for x in (out, err) if x)
+    if rc == 124:
+        lines = [line.strip() for line in combined.splitlines() if line.strip()][:8]
+        return CheckResult("skills", "WARN", "Skill sync check timed out after 60s under disk load", lines)
+    if rc != 0:
+        lines = [line.strip() for line in combined.splitlines() if line.strip()][:8]
+        return CheckResult("skills", "WARN", "Skill sync drift detected (run skill_curator.py sync-check)", lines)
+    try:
+        data = json.loads(out)
+    except Exception as exc:
+        return CheckResult("skills", "WARN", f"Could not parse skill_curator.py sync-check JSON: {exc}")
+    if not isinstance(data, dict):
+        return CheckResult("skills", "WARN", "Unexpected skill_curator.py sync-check JSON payload")
+
+    drift_details: list[str] = []
+    affected_trees = 0
+    for tree_name, tree_info in data.items():
+        if not isinstance(tree_info, dict):
+            continue
+        tree_issues: list[str] = []
+        for field in ("missing_from_hermes", "content_drift_vs_hermes", "oversized_gt_24kb"):
+            vals = tree_info.get(field)
+            if isinstance(vals, list) and vals:
+                tree_issues.append(f"{field}: {', '.join(str(v) for v in vals)}")
+        if tree_issues:
+            affected_trees += 1
+            drift_details.append(f"{tree_name}: {'; '.join(tree_issues)}")
+
+    if drift_details:
+        return CheckResult(
+            "skills",
+            "WARN",
+            f"Skill sync drift detected across {affected_trees} harness tree(s)",
+            drift_details,
+        )
+    return CheckResult("skills", "PASS", "All harness skill trees in sync (0 drift)")
+
+
+def _is_t3_patches_flock_held(lock_name: str) -> bool:
+    """Return True if an exclusive flock is currently held on ~/.local/state/t3-patches/<lock_name>."""
+    patches_state = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "t3-patches"
+    lock_file = patches_state / lock_name
+    if not lock_file.is_file():
+        return False
+    fd = -1
+    try:
+        fd = os.open(str(lock_file), os.O_RDONLY)
+        try:
+            # Shared non-blocking probe avoids contending with concurrent readers while detecting any LOCK_EX holder.
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+        except BlockingIOError:
+            return True
+    except OSError:
+        return False
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def is_patches_lock_held() -> bool:
+    """Return True if t3-patches currently holds an exclusive flock on run.lock."""
+    return _is_t3_patches_flock_held("run.lock")
+
+
+def is_autofix_lock_held() -> bool:
+    """Return True if t3-patches-autofix currently holds an exclusive flock on autofix.lock."""
+    return _is_t3_patches_flock_held("autofix.lock")
+
+
+def _probe_env_patch_details(
+    runtime: dict[str, Any] | None,
+    enabled: list[dict[str, Any]],
+    missing: list[str],
+    parked: list[str],
+) -> list[str]:
+    runtime_env, env_src = read_runtime_probe_env(runtime)
+    if not runtime_env:
+        return []
+    enabled_ids = {p["id"] for p in enabled if p.get("id")}
+    unavailable = set(missing) | set(parked)
+
+    def _patch_group_missing(candidates: tuple[str, ...]) -> bool:
+        enabled_cands = [pid for pid in candidates if pid in enabled_ids]
+        if not enabled_cands:
+            return False
+        return not any(pid not in unavailable for pid in enabled_cands)
+
+    inactive: list[str] = []
+    partial: list[str] = []
+    active: list[str] = []
+    for k in ALL_PROBE_ENV_KEYS:
+        if k not in runtime_env:
+            continue
+        if k == "T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS":
+            if _patch_group_missing(("local-github-cold-start", "local-cold-start-probes")):
+                inactive.append(k)
+            else:
+                active.append(k)
+        elif k == "T3CODE_RELAY_PROBE_TIMEOUT_MS":
+            if _patch_group_missing(("local-relay-cold-start", "local-cold-start-probes")):
+                inactive.append(k)
+            else:
+                active.append(k)
+        elif k == "T3CODE_ANTIGRAVITY_PROBE_TIMEOUT_MS":
+            if _patch_group_missing(("pr-50251",)):
+                partial.append(f"{k} (health active; PATH & usage probes hardcoded 5s/30s)")
+            else:
+                active.append(k)
+        elif k == "T3CODE_OPENCODE_PROBE_TIMEOUT_MS":
+            if _patch_group_missing(("local-opencode-cold-start", "local-cold-start-probes")):
+                partial.append(f"{k} (health active; catalog/usage 3s/5s unpatched)")
+            else:
+                active.append(k)
+        elif k == "T3CODE_PI_PROBE_TIMEOUT_MS":
+            if _patch_group_missing(("local-pi-cold-start", "local-cold-start-probes")):
+                partial.append(f"{k} (health active; text-gen/flags unpatched)")
+            else:
+                active.append(k)
+        else:
+            active.append(k)
+
+    notes: list[str] = []
+    src_label = "running server env" if env_src == "server_proc" else "probe env config"
+    if inactive:
+        notes.append(
+            f"Inactive {src_label} overrides in app.asar ({len(inactive)} dead): {', '.join(inactive)}"
+        )
+    if partial:
+        notes.append(
+            f"Partial {src_label} overrides in app.asar ({len(partial)}): {'; '.join(partial)}"
+        )
+    if (inactive or partial) and active:
+        notes.append(
+            f"Active {src_label} overrides ({len(active)}/{len(runtime_env)}): {', '.join(active)}"
+        )
+    return notes
+
+
+AUTOFIX_OK_STATUSES = ("healed", "infra_healed", "dry_run_passed", "noop", "already_healthy")
+
+
+def _format_backend_ref(backend: Any, model: Any = None) -> str:
+    b = str(backend).strip() if isinstance(backend, str) and backend.strip() else ""
+    m = str(model).strip() if isinstance(model, str) and model.strip() else ""
+    if b and m:
+        return f"{b}/{m}"
+    return b or m
+
+
+def _format_chain_entries(entries: Any) -> str:
+    if not isinstance(entries, list):
+        return ""
+    parts: list[str] = []
+    for item in entries:
+        if isinstance(item, str):
+            val = item.strip()
+            if val:
+                parts.append(val)
+        elif isinstance(item, dict):
+            if item.get("enabled") is False:
+                continue
+            ref = _format_backend_ref(item.get("backend"), item.get("model"))
+            if not ref:
+                continue
+            outcome = str(item.get("outcome") or item.get("status") or "").strip()
+            parts.append(f"{ref}({outcome})" if outcome else ref)
+    return " -> ".join(parts)
+
+
+def _format_active_autofix(active_autofix: Any) -> tuple[str, str]:
+    base = "t3-patches-autofix.service running"
+    target_kind = ""
+    if not isinstance(active_autofix, dict):
+        return base, target_kind
+    af_pid = active_autofix.get("pid")
+    af_svc = active_autofix.get("service")
+    if af_svc:
+        svc_name = af_svc if isinstance(af_svc, str) else "t3-patches-autofix.service"
+        base = f"{svc_name} PID {af_pid} running" if af_pid else f"{svc_name} running"
+    elif af_pid:
+        base = f"t3-patches-autofix PID {af_pid} running"
+
+    tk = active_autofix.get("target_kind")
+    if isinstance(tk, str) and tk.strip():
+        target_kind = tk.strip()
+    cur_target = str(active_autofix.get("current_target") or "").strip()
+    backend_ref = _format_backend_ref(active_autofix.get("backend"), active_autofix.get("model"))
+    phase = str(active_autofix.get("phase") or "").strip()
+    attempt = active_autofix.get("attempt")
+    chain_idx = active_autofix.get("chain_index")
+
+    extra_parts: list[str] = []
+    if target_kind and cur_target:
+        if cur_target.startswith(f"{target_kind}:"):
+            extra_parts.append(cur_target)
+        else:
+            extra_parts.append(f"{target_kind} {cur_target}")
+    elif cur_target:
+        extra_parts.append(cur_target)
+    elif target_kind:
+        extra_parts.append(target_kind)
+    if backend_ref:
+        extra_parts.append(f"via {backend_ref}")
+    phase_bits: list[str] = []
+    if phase:
+        phase_bits.append(phase)
+    if isinstance(attempt, int) and attempt > 1:
+        phase_bits.append(f"attempt {attempt}")
+    if isinstance(chain_idx, int) and chain_idx > 0:
+        phase_bits.append(f"fallback #{chain_idx}")
+    if phase_bits:
+        extra_parts.append(f"[{' '.join(phase_bits)}]")
+    if extra_parts:
+        return f"{base}: {' '.join(extra_parts)}", target_kind
+    return base, target_kind
+
+
+def _format_latest_autofix_report(latest_autofix: dict[str, Any]) -> str:
+    af_st = str(latest_autofix.get("overall_status") or "?")
+    af_ver = str(latest_autofix.get("target_version") or "?")
+    af_rep = str(latest_autofix.get("report_md") or "").strip()
+    af_kind = str(latest_autofix.get("target_kind") or "").strip()
+
+    scope_parts: list[str] = []
+    infra_results = latest_autofix.get("infra_results")
+    infra_targets = latest_autofix.get("infra_targets")
+    if isinstance(infra_results, list) and infra_results:
+        ir_labels: list[str] = []
+        for ir in infra_results:
+            if isinstance(ir, dict):
+                ir_id = str(ir.get("id") or "?").removeprefix("infra:")
+                ir_st = str(ir.get("status") or "").strip()
+                ir_labels.append(f"{ir_id}={ir_st}" if ir_st and ir_st != af_st else ir_id)
+            elif isinstance(ir, str) and ir.strip():
+                ir_labels.append(ir.strip().removeprefix("infra:"))
+        if ir_labels:
+            scope_parts.append(f"infra: {', '.join(ir_labels)}")
+    elif isinstance(infra_targets, list) and infra_targets:
+        it_labels = [
+            (str(it.get("id") or "?") if isinstance(it, dict) else str(it)).strip().removeprefix("infra:")
+            for it in infra_targets
+            if (isinstance(it, dict) and it.get("id")) or (isinstance(it, str) and it.strip())
+        ]
+        if it_labels:
+            scope_parts.append(f"infra: {', '.join(it_labels)}")
+
+    patch_counts = latest_autofix.get("patch_counts")
+    if isinstance(patch_counts, dict) and patch_counts:
+        pc_bits = [
+            f"{patch_counts[k]} {k}"
+            for k in ("healed", "retired", "failed", "deferred", "skipped")
+            if isinstance(patch_counts.get(k), int) and patch_counts[k] > 0
+        ]
+        if pc_bits:
+            scope_parts.append(f"patches: {', '.join(pc_bits)}")
+
+    if not scope_parts and af_kind:
+        scope_parts.append(af_kind)
+    scope_str = f" [{'; '.join(scope_parts)}]" if scope_parts else ""
+
+    chain_str = _format_chain_entries(latest_autofix.get("healer_chain_used"))
+    if not chain_str:
+        chain_str = _format_backend_ref(latest_autofix.get("backend"), latest_autofix.get("model"))
+    via_str = f" via {chain_str}" if chain_str else ""
+
+    meta_bits: list[str] = []
+    reviewer = latest_autofix.get("reviewer")
+    if isinstance(reviewer, dict):
+        rev_ref = _format_backend_ref(reviewer.get("backend"), reviewer.get("model"))
+        verdict = str(reviewer.get("verdict") or "").strip()
+        if rev_ref and verdict:
+            meta_bits.append(f"reviewed by {rev_ref}: {verdict}")
+        elif rev_ref:
+            meta_bits.append(f"reviewed by {rev_ref}")
+        elif verdict:
+            meta_bits.append(f"review: {verdict}")
+    elif isinstance(reviewer, str) and reviewer.strip():
+        meta_bits.append(f"reviewed by {reviewer.strip()}")
+
+    backup_id = str(latest_autofix.get("backup_id") or "").strip()
+    if backup_id and (af_kind in ("infra", "mixed") or bool(infra_results)) and af_st in AUTOFIX_OK_STATUSES:
+        meta_bits.append(f"backup: {backup_id}")
+    if af_rep:
+        meta_bits.append(f"report: {af_rep}")
+
+    meta_str = f" ({'; '.join(meta_bits)})" if meta_bits else ""
+    return f"Last autofix run: {af_st}{scope_str} on {af_ver}{via_str}{meta_str}"
+
+
+def check_patches(
+    patches_status: tuple[int, dict[str, Any] | None, str] | None = None,
+    runtime: dict[str, Any] | None = None,
+) -> CheckResult:
+    t3_patches_bin = HOME / ".local/bin/t3-patches"
+    if not t3_patches_bin.is_file():
+        return CheckResult("patches", "PASS", "No local patch manifest configured")
+
+    rebuild_running = is_patches_lock_held()
+    autofix_running = is_autofix_lock_held()
+
+    if patches_status is None:
+        rc, data, err_msg = fetch_patches_status()
+    else:
+        rc, data, err_msg = patches_status
+    if rc != 0 or data is None:
+        return CheckResult("patches", "WARN", f"t3-patches status failed: {err_msg}")
+    enabled = [p for p in (data.get("patches") or []) if isinstance(p, dict) and p.get("enabled")]
+    missing = [str(p.get("id", "?")) for p in enabled if not p.get("applied")]
+    parked = [str(p.get("id", "?")) if isinstance(p, dict) else str(p) for p in (data.get("parked") or [])]
+    last_err = data.get("last_error")
+    active_sync = data.get("active_sync")
+    active_autofix = data.get("active_autofix")
+    latest_autofix = data.get("latest_autofix_report")
+    active_overrides = data.get("active_overrides")
+    autofix_chain = data.get("autofix_chain")
+    autofix_cb = data.get("autofix_circuit_breaker")
+    pending_req = data.get("pending_autofix_request")
+    current_upstream = str(data.get("upstream_version") or "").strip()
+    rebuild_running = bool(active_sync) or rebuild_running
+    autofix_running = bool(active_autofix) or autofix_running
+    if not enabled:
+        return CheckResult("patches", "PASS", "0 active local patches")
+    details: list[str] = []
+    if isinstance(active_overrides, dict) and active_overrides:
+        details.append(f"Active local PR overrides: {', '.join(sorted(active_overrides.keys()))}")
+    if parked:
+        details.append(f"Parked conflicts: {', '.join(parked)} (run: t3-patches parked)")
+
+    is_infra_err = isinstance(last_err, dict) and last_err.get("target_kind") in ("infra", "mixed")
+    err_script = str(last_err.get("script") or "").strip() if isinstance(last_err, dict) else ""
+    if isinstance(last_err, dict) and last_err.get("error"):
+        if is_infra_err:
+            err_scope = f"infra: {err_script}" if err_script else "infra"
+            details.append(f"Last background rebuild error ({err_scope}): {str(last_err['error'])[:140]}")
+        else:
+            details.append(f"Last background rebuild error: {str(last_err['error'])[:140]}")
+
+    if isinstance(pending_req, dict) and not autofix_running:
+        req_kind = str(pending_req.get("target_kind") or "patch").strip()
+        raw_targets = pending_req.get("targets") or []
+        req_targets: list[str] = []
+        if isinstance(raw_targets, list):
+            for t in raw_targets:
+                if isinstance(t, dict) and t.get("id"):
+                    req_targets.append(str(t["id"]))
+                elif isinstance(t, str) and t.strip():
+                    req_targets.append(t.strip())
+        if req_targets:
+            details.append(f"Queued autofix request ({req_kind}): {', '.join(req_targets)}")
+        else:
+            details.append(f"Queued autofix request ({req_kind})")
+
+    tamper_alert = False
+    if isinstance(latest_autofix, dict) and latest_autofix.get("overall_status"):
+        af_st = str(latest_autofix.get("overall_status"))
+        af_ver = str(latest_autofix.get("target_version") or "").strip()
+        af_kind = str(latest_autofix.get("target_kind") or "").strip()
+        af_is_current = (not current_upstream) or (not af_ver) or (af_ver == current_upstream)
+        tamper_mutations = latest_autofix.get("tamper_mutations")
+        has_tamper = af_st == "tamper_abort" or (isinstance(tamper_mutations, list) and len(tamper_mutations) > 0)
+        if has_tamper and af_is_current:
+            tamper_alert = True
+            mut_preview = (
+                "; ".join(str(m)[:80] for m in tamper_mutations[:3])
+                if isinstance(tamper_mutations, list) and tamper_mutations
+                else "tamper guard triggered"
+            )
+            details.append(f"Autofix tamper guard alert on {af_ver or current_upstream or '?'}: {mut_preview}")
+
+        has_infra_heal = af_is_current and (
+            af_kind in ("infra", "mixed") or bool(latest_autofix.get("infra_results"))
+        )
+        should_show_report = (
+            tamper_alert
+            or bool(missing)
+            or bool(parked)
+            or (af_is_current and af_st not in AUTOFIX_OK_STATUSES)
+            or (has_infra_heal and af_st in AUTOFIX_OK_STATUSES)
+        )
+        if should_show_report:
+            details.append(_format_latest_autofix_report(latest_autofix))
+
+    cb_tripped = isinstance(autofix_cb, dict) and autofix_cb.get("ok") is False
+    if cb_tripped:
+        cb_reason = str(autofix_cb.get("reason") or "limit reached")
+        runs_24h = autofix_cb.get("runs_24h")
+        max_runs = autofix_cb.get("max_runs_24h")
+        cb_counts = (
+            f" ({runs_24h}/{max_runs} runs/24h)"
+            if isinstance(runs_24h, int) and isinstance(max_runs, int)
+            else ""
+        )
+        details.append(f"Autofix circuit breaker tripped: {cb_reason}{cb_counts}")
+
+    if data.get("autofix_enabled") is False and (missing or parked):
+        details.append("Autofix: disabled")
+
+    if isinstance(autofix_chain, dict) and (missing or parked or autofix_running or tamper_alert or cb_tripped):
+        chain_parts: list[str] = []
+        healer_str = _format_chain_entries(autofix_chain.get("healer"))
+        reviewer_str = _format_chain_entries(autofix_chain.get("reviewer"))
+        if healer_str:
+            chain_parts.append(f"healer={healer_str}")
+        if reviewer_str:
+            chain_parts.append(f"reviewer={reviewer_str}")
+        if chain_parts:
+            details.append(f"Autofix chain: {'; '.join(chain_parts)}")
+
+    details.extend(_probe_env_patch_details(runtime, enabled, missing, parked))
+
+    autofix_label, af_active_kind = _format_active_autofix(active_autofix)
+
+    if missing:
+        if autofix_running:
+            next_hint = "infra self-healing in progress" if af_active_kind == "infra" else "self-healing in progress"
+            details.append(f"Missing in installed app.asar: {', '.join(missing)} ({autofix_label})")
+        elif rebuild_running:
+            next_hint = "rebuild in progress"
+            if isinstance(active_sync, dict):
+                holder_pid = active_sync.get("pid")
+                if active_sync.get("service"):
+                    svc_name = (
+                        active_sync["service"]
+                        if isinstance(active_sync["service"], str)
+                        else "t3-local-patches.service"
+                    )
+                    holder_label = f"{svc_name} PID {holder_pid}" if holder_pid else svc_name
+                elif active_sync.get("mode"):
+                    holder_label = (
+                        f"t3-patches {active_sync['mode']} PID {holder_pid}"
+                        if holder_pid
+                        else f"t3-patches {active_sync['mode']}"
+                    )
+                elif holder_pid:
+                    holder_label = f"t3-patches PID {holder_pid}"
+                else:
+                    holder_label = "t3-patches sync"
+                holder_label += " running"
+            else:
+                holder_label = "t3-local-patches.service running"
+            details.append(f"Missing in installed app.asar: {', '.join(missing)} ({holder_label})")
+        elif data.get("staged_ready"):
+            next_hint = "t3-patches install"
+            details.append(f"Missing in installed app.asar: {', '.join(missing)} (run: {next_hint})")
+        elif is_infra_err:
+            script_note = f" in {err_script}" if err_script else ""
+            next_hint = f"infra failure{script_note}; run: t3-patches heal"
+            details.append(
+                f"Missing in installed app.asar: {', '.join(missing)} (blocked by infra failure{script_note}; run: t3-patches heal)"
+            )
+        else:
+            next_hint = "t3-patches sync"
+            details.append(f"Missing in installed app.asar: {', '.join(missing)} (run: {next_hint})")
+        return CheckResult(
+            "patches",
+            "WARN",
+            f"{len(enabled) - len(missing)}/{len(enabled)} local patches applied ({next_hint})",
+            details,
+        )
+    if autofix_running:
+        active_hint = "infra self-healing in progress" if af_active_kind == "infra" else "self-healing in progress"
+        details.append(f"Background self-healing active ({autofix_label})")
+        return CheckResult("patches", "WARN", f"{len(enabled)}/{len(enabled)} applied ({active_hint})", details)
+    if tamper_alert:
+        return CheckResult("patches", "WARN", f"{len(enabled)}/{len(enabled)} applied; autofix tamper guard alert", details)
+    if parked:
+        return CheckResult("patches", "WARN", f"{len(enabled)}/{len(enabled)} applied; {len(parked)} parked", details)
+    return CheckResult(
+        "patches",
+        "PASS",
+        f"{len(enabled)}/{len(enabled)} local patches applied ({', '.join(str(p.get('id', '?')) for p in enabled)})",
+        details if details else [],
+    )
+
+
+FORBIDDEN_LIVE_PROBE_MODEL_SUBSTRINGS = ("minimax-m3.1",)
+
+
+def _is_forbidden_live_probe_model(slug: Any) -> bool:
+    """Return True if model slug is empty or matches any banned model substring (case-insensitive)."""
+    if not isinstance(slug, str):
+        return True
+    slug_low = slug.strip().lower()
+    if not slug_low:
+        return True
+    return any(bad in slug_low for bad in FORBIDDEN_LIVE_PROBE_MODEL_SUBSTRINGS)
+
+
+def run_live_probes() -> CheckResult:
+    """Opt-in serial 1-token prompt test (Procedure C). Never run by --on-update."""
+    db_path = USERDATA / "statev2.sqlite"
+    if not db_path.is_file():
+        return CheckResult("live_probes", "FAIL", f"Database not found: {db_path}")
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+        try:
+            row = con.execute("SELECT project_id FROM projection_projects LIMIT 1").fetchone()
+        finally:
+            con.close()
+    except (sqlite3.Error, OSError) as exc:
+        return CheckResult("live_probes", "FAIL", f"Could not query {db_path}: {exc}")
+    if not row:
+        return CheckResult("live_probes", "FAIL", "No project found in statev2.sqlite")
+    project_id = row[0]
+
+    # Cheapest preferred slugs per provider (never uses any minimax-m3.1* model)
+    probe_targets = [
+        ("antigravity", "antigravity", ("gemini-helium", "gemini-4-carbon", "gemini-4-neon"), "T3_AG_OK"),
+        ("claudeAgent", "claudeAgent", ("claude-haiku-5-5", "claude-haiku-4-5"), "T3_CLAUDE_OK"),
+        ("codex", "codex", ("gpt-5.6-luna", "gpt-6-luna", "gpt-6-sol"), "T3_CODEX_OK"),
+        ("opencode", "opencode", ("opencode-go/glm-5.3-flash", "opencode-go/qwen3.8-flash", "opencode-go/glm-5.3"), "T3_OPENCODE_OK"),
+        ("pi", "pi", ("openai-codex/gpt-5.6-luna", "default"), "T3_PI_OK"),
+    ]
+    t3_exe = str(HOME / ".local/bin/t3")
+    details: list[str] = []
+    passed = 0
+    skipped = 0
+    attempted = 0
+    has_fail = False
+
+    for label, instance_id, preferred, token in probe_targets:
+        cache_path = CACHES / f"{instance_id}.json"
+        if not cache_path.is_file():
+            skipped += 1
+            details.append(f"{label}: skipped (cache missing: {cache_path.name})")
+            continue
+        try:
+            cache = read_json(cache_path)
+        except (OSError, json.JSONDecodeError, ValueError, UnicodeDecodeError, RecursionError) as exc:
+            has_fail = True
+            details.append(f"{label}: invalid cache {cache_path.name}: {exc}")
+            continue
+        if not isinstance(cache, dict):
+            has_fail = True
+            details.append(f"{label}: malformed cache {cache_path.name} (expected JSON object)")
+            continue
+        raw_models = cache.get("models")
+        if not isinstance(raw_models, list) or any(not isinstance(m, dict) for m in raw_models):
+            has_fail = True
+            details.append(f"{label}: malformed cache {cache_path.name} (expected list of model objects)")
+            continue
+        models = [
+            m.get("slug")
+            for m in raw_models
+            if isinstance(m.get("slug"), str) and not _is_forbidden_live_probe_model(m.get("slug"))
+        ]
+        chosen = next((s for s in preferred if s in models), models[0] if models else None)
+        if not chosen:
+            has_fail = True
+            details.append(f"{label}: no models available")
+            continue
+        attempted += 1
+        cmd = [
+            t3_exe,
+            "thread",
+            "start",
+            project_id,
+            "--title",
+            f"verify-{label}-live",
+            "--provider",
+            instance_id,
+            "--model",
+            chosen,
+            "--wait",
+            "--json",
+            f"Reply with exactly: {token}",
+        ]
+        rc, out, err = run_cmd(cmd, timeout=90)
+        if rc != 0:
+            has_fail = True
+            details.append(f"{label} ({chosen}): rc={rc} {(err or out)[:140]}")
+            continue
+        try:
+            res = json.loads(out)
+        except json.JSONDecodeError:
+            has_fail = True
+            details.append(f"{label} ({chosen}): non-JSON output")
+            continue
+        if isinstance(res, dict) and res.get("status") == "completed" and token in str(res.get("reply") or ""):
+            passed += 1
+            details.append(f"{label} ({chosen}): OK")
+        else:
+            has_fail = True
+            err_label = res.get("error") or res.get("status") if isinstance(res, dict) else "unexpected JSON shape"
+            details.append(f"{label} ({chosen}): {err_label}")
+
+    if has_fail:
+        status = "FAIL"
+    elif attempted == 0:
+        status = "FAIL"
+        details.append("No provider caches found to probe")
+    elif skipped > 0:
+        status = "WARN"
+    else:
+        status = "PASS"
+
+    summary = (
+        f"{passed}/{len(probe_targets)} live probes passed ({skipped} skipped)"
+        if skipped > 0
+        else f"{passed}/{len(probe_targets)} live probes passed"
+    )
+    return CheckResult("live_probes", status, summary, details)
+
+
+def send_notification(overall: str, version: str, results: list[CheckResult]) -> None:
+    if not shutil.which("notify-send"):
+        return
+    passed = sum(1 for r in results if r.status == "PASS")
+    total = len(results)
+    bad = [r for r in results if r.status != "PASS"]
+    if overall == "PASS":
+        urgency = "normal"
+        title = f"T3 Code {version} verified"
+        body = f"All {total}/{total} post-update checks passed."
+    elif overall == "WARN":
+        urgency = "normal"
+        title = f"T3 Code {version}: {len(bad)} warning(s)"
+        body = "; ".join(f"{r.name}: {r.summary}" for r in bad[:3]) + "\nRun: t3-verify"
+    else:
+        urgency = "critical"
+        title = f"T3 Code {version}: post-update check FAILED"
+        body = "; ".join(f"{r.name}: {r.summary}" for r in bad[:3]) + "\nRun: t3-verify"
+
+    run_cmd(["notify-send", "-a", "T3 Code", "-u", urgency, title, body], timeout=5)
+
+
+def format_report(
+    results: list[CheckResult],
+    overall: str,
+    pkg_name: str | None,
+    pkg_ver: str | None,
+    server_ver: str | None,
+    color: bool,
+) -> str:
+    colors = {
+        "PASS": "\033[32m" if color else "",
+        "WARN": "\033[33m" if color else "",
+        "FAIL": "\033[31m" if color else "",
+        "BOLD": "\033[1m" if color else "",
+        "DIM": "\033[2m" if color else "",
+        "RESET": "\033[0m" if color else "",
+    }
+    now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+    lines = [
+        f"{colors['BOLD']}T3 Code Healthcheck — {overall}{colors['RESET']} ({now_str})",
+        f"Package: {pkg_name or 'none'} ({pkg_ver or 'unknown'}) | Running server: {server_ver or 'not running'}",
+        "",
+    ]
+    for r in results:
+        tag = f"{colors[r.status]}[{r.status:<4}]{colors['RESET']}"
+        lines.append(f"  {tag} {r.name:<13} {r.summary}")
+        for fmsg in r.fixed:
+            lines.append(f"         {colors['DIM']}fixed: {fmsg}{colors['RESET']}")
+        for d in r.details:
+            if d != r.summary:
+                lines.append(f"         {colors['DIM']}- {d}{colors['RESET']}")
+    return _sanitize_utf8_text("\n".join(lines) + "\n")
+
+
+def _normalize_utc(dt: datetime) -> datetime:
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def all_providers_ready_since(started_at: datetime) -> bool:
+    """Return True when present provider caches are fresh (>= started_at) and ready."""
+    started_utc = _normalize_utc(started_at)
+    present_count = 0
+    for name in CORE_PROVIDERS:
+        cache_path = CACHES / f"{name}.json"
+        if not cache_path.is_file():
+            continue
+        present_count += 1
+        try:
+            data = read_json(cache_path)
+        except Exception:
+            return False
+        if not isinstance(data, dict):
+            return False
+        checked_at = parse_iso_utc(data.get("checkedAt"))
+        if checked_at is None or _normalize_utc(checked_at) < started_utc:
+            return False
+        auth = data.get("auth")
+        if data.get("status") != "ready" or not isinstance(auth, dict) or auth.get("status") != "authenticated":
+            return False
+        if name in QUOTA_PROVIDERS:
+            ul = data.get("usageLimits")
+            if not isinstance(ul, dict):
+                return False
+            ul_checked = parse_iso_utc(ul.get("checkedAt"))
+            if ul_checked is None or _normalize_utc(ul_checked) < started_utc:
+                return False
+            if ul.get("unavailable"):
+                return False
+            windows = ul.get("windows")
+            if not isinstance(windows, list) or not windows:
+                return False
+    return present_count > 0
+
+
+def maybe_wait_for_startup(runtime: dict[str, Any] | None, wait_seconds: float) -> dict[str, Any] | None:
+    """Poll server runtime and caches up to wait_seconds, exiting early on stop or readiness."""
+    if not runtime or wait_seconds <= 0 or not is_server_running(runtime):
+        return runtime
+    started_at = parse_iso_utc(runtime.get("startedAt"))
+    if not started_at:
+        return runtime
+    started_at = _normalize_utc(started_at)
+
+    while True:
+        cur_rt = get_server_runtime()
+        if not is_server_running(cur_rt):
+            return cur_rt
+        assert cur_rt is not None
+        if cur_rt.get("startedAt") != runtime.get("startedAt"):
+            runtime = cur_rt
+            new_started = parse_iso_utc(cur_rt.get("startedAt"))
+            if not new_started:
+                return cur_rt
+            started_at = _normalize_utc(new_started)
+        else:
+            runtime = cur_rt
+
+        age = (datetime.now(timezone.utc) - started_at).total_seconds()
+        if age >= 15.0 and all_providers_ready_since(started_at):
+            return cur_rt
+        remaining = wait_seconds - age
+        if remaining <= 0:
+            return cur_rt
+        time.sleep(min(2.0, remaining))
+
+
+def _fallback_harness_notify(results: list[CheckResult], *, no_state: bool = False) -> None:
+    prov_res = next((r for r in results if r.name == "providers"), None)
+    upd_line = next(
+        (d for d in (prov_res.details if prov_res else []) if d.startswith("Updates available: ")),
+        None,
+    )
+    if not (upd_line and shutil.which("notify-send")):
+        return
+    # Share dedupe with t3-patches' 6h harness notification state so a 25s timeout fallback
+    # never sends a duplicate toast right after t3-patches notified.
+    patches_check = (
+        Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state"))
+        / "t3-patches"
+        / "last-harness-check.json"
+    )
+    if patches_check.is_file():
+        try:
+            pc = read_json(patches_check)
+            notified_at = parse_iso_utc(pc.get("notified_at") or pc.get("checked_at"))
+            if (
+                pc.get("notified_sig")
+                and notified_at is not None
+                and (datetime.now(timezone.utc) - _normalize_utc(notified_at)).total_seconds() < 6 * 3600
+            ):
+                return
+        except Exception:
+            pass
+    prev_hn: dict[str, Any] = {}
+    if LAST_HARNESS_NOTIFY_FILE.is_file():
+        try:
+            prev_hn = read_json(LAST_HARNESS_NOTIFY_FILE)
+        except Exception:
+            prev_hn = {}
+    if prev_hn.get("sig") == upd_line:
+        return
+    run_cmd(
+        [
+            "notify-send",
+            "-a",
+            "T3 Code",
+            "-u",
+            "normal",
+            "T3 Code harnesses: update(s) available",
+            f"{upd_line.removeprefix('Updates available: ')}\nRun: t3 update",
+        ],
+        timeout=5,
+    )
+    if not no_state:
+        _write_text_atomic(
+            LAST_HARNESS_NOTIFY_FILE,
+            json.dumps({"sig": upd_line, "at": datetime.now(timezone.utc).isoformat()}, indent=2) + "\n",
+        )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Verify T3 Code after updates or on demand.")
+    parser.add_argument(
+        "--on-update",
+        action="store_true",
+        help="Automatic systemd mode: run only when version changed (or previous check failed), wait for startup, notify.",
+    )
+    parser.add_argument(
+        "--fix",
+        action="store_true",
+        help="Safely auto-repair drifted CLI/Antigravity/harness symlinks and plugin enablement.",
+    )
+    parser.add_argument("--notify", action="store_true", help="Send a KDE desktop notification with the result.")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Print JSON output.")
+    parser.add_argument(
+        "--no-state",
+        action="store_true",
+        help="Skip acquiring run.lock and writing ~/.local/state/t3-verify/ files (cannot combine with --fix or --on-update; skips stateful harness notify).",
+    )
+    parser.add_argument(
+        "--live",
+        action="store_true",
+        help="Also run serial 1-token live prompts across providers (creates verify-* threads).",
+    )
+    parser.add_argument(
+        "--wait-startup",
+        type=float,
+        default=None,
+        help="Seconds after server startedAt to wait before inspecting caches (default: adaptive 40-115 in --on-update, 0 otherwise).",
+    )
+    args = parser.parse_args()
+    if args.no_state and args.fix:
+        parser.error("--no-state cannot be combined with --fix")
+    if args.no_state and args.on_update:
+        parser.error("--no-state cannot be combined with --on-update")
+
+    lock_fh = None
+    if not args.no_state:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        lock_fh = LOCK_FILE.open("w", encoding="utf-8")
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if not args.on_update and not args.as_json:
+                print("t3-verify: waiting for another t3-verify run to finish...", file=sys.stderr, flush=True)
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            except OSError:
+                lock_fh.close()
+                return 0
+        except OSError:
+            lock_fh.close()
+            return 0
+
+    try:
+        if args.on_update:
+            # If triggered by pacman extracting app.asar, wait for the pacman transaction to finish.
+            pac_lock = Path("/var/lib/pacman/db.lck")
+            waited = 0
+            while pac_lock.exists() and waited < 30:
+                time.sleep(1)
+                waited += 1
+            if waited > 0:
+                time.sleep(1)
+
+        pkgs = get_installed_packages()
+        pkg_name, raw_ver = next(iter(pkgs.items())) if len(pkgs) == 1 else (None, None)
+        pkg_ver = normalize_pkg_version(raw_ver) if raw_ver else None
+        runtime = get_server_runtime()
+        server_ver = (runtime or {}).get("serverVersion")
+        started_at = (runtime or {}).get("startedAt")
+
+        patches_status = fetch_patches_status()
+        applied_patches = extract_applied_patch_ids(patches_status[1])
+
+        if args.on_update:
+            # Defer automatic verification until the updated T3 Code server is actually running.
+            # When pacman updates app.asar while T3 is stopped or still on the old version/pkgrel,
+            # server-runtime.json still points to the old/dead PID; PathChanged on
+            # server-runtime.json will re-trigger this check once the new build launches.
+            if (
+                not is_server_running(runtime)
+                or (pkg_ver and server_ver != pkg_ver)
+                or is_server_predating_package(runtime, pkg_name, raw_ver)
+            ):
+                return 0
+
+            # Auto-repair safe symlinks on update so a Nightly upgrade never silently drops Antigravity plugins.
+            args.fix = True
+            args.notify = True
+            if LAST_CHECKED_FILE.is_file():
+                try:
+                    prev = read_json(LAST_CHECKED_FILE)
+                except Exception:
+                    prev = {}
+                same_ver = (
+                    prev.get("pkg_ver") == pkg_ver
+                    and prev.get("raw_ver") == raw_ver
+                    and prev.get("server_ver") == server_ver
+                )
+                if same_ver and prev.get("overall") == "PASS":
+                    return 0
+                if same_ver and prev.get("started_at") == started_at:
+                    return 0
+
+            if args.wait_startup is None:
+                max_probe_s = max(
+                    read_server_probe_timeout_s(
+                        runtime, p, 30.0, applied_patches=applied_patches, probe_kind="health"
+                    )
+                    for p in CORE_PROVIDERS
+                )
+                wait_s = min(115.0, max(40.0, max_probe_s + 45.0))
+            else:
+                wait_s = args.wait_startup
+            runtime = maybe_wait_for_startup(runtime, wait_s)
+            server_ver = (runtime or {}).get("serverVersion")
+            started_at = (runtime or {}).get("startedAt")
+            if (
+                not is_server_running(runtime)
+                or (pkg_ver and server_ver != pkg_ver)
+                or is_server_predating_package(runtime, pkg_name, raw_ver)
+            ):
+                return 0
+        elif args.wait_startup:
+            runtime = maybe_wait_for_startup(runtime, args.wait_startup)
+
+        server_alive = is_server_running(runtime)
+        results: list[CheckResult] = []
+        pkg_res, pkg_name, pkg_ver = check_package()
+        results.append(pkg_res)
+        results.append(check_cli(pkg_name, pkg_ver, do_fix=args.fix))
+        server_res = check_server(runtime, pkg_ver, pkg_name=pkg_name, raw_ver=raw_ver)
+        results.append(server_res)
+        server_healthy = server_res.status != "FAIL"
+        results.append(check_database(server_alive=server_alive))
+        results.append(check_settings())
+        results.append(check_providers(runtime, server_alive=server_alive, applied_patches=applied_patches))
+        results.append(
+            check_traces(
+                runtime,
+                server_alive=server_alive,
+                server_healthy=server_healthy,
+                applied_patches=applied_patches,
+            )
+        )
+        results.append(check_integrations(do_fix=args.fix, pkg_name=pkg_name))
+        results.append(check_skills())
+        results.append(check_patches(patches_status=patches_status, runtime=runtime))
+        if args.live:
+            if not server_alive:
+                results.append(CheckResult("live", "WARN", "Skipped live probes (T3 Code server is not running)"))
+            else:
+                results.append(run_live_probes())
+
+        statuses = {r.status for r in results}
+        if "FAIL" in statuses:
+            overall = "FAIL"
+            exit_code = 1
+        elif "WARN" in statuses:
+            overall = "WARN"
+            exit_code = 2
+        else:
+            overall = "PASS"
+            exit_code = 0
+
+        report_obj = {
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+            "overall": overall,
+            "pkg_name": pkg_name,
+            "pkg_ver": pkg_ver,
+            "server_ver": server_ver,
+            "started_at": started_at,
+            "checks": [asdict(r) for r in results],
+        }
+        plain_report = format_report(results, overall, pkg_name, pkg_ver, server_ver, color=False)
+        if not args.no_state:
+            _write_text_atomic(LAST_REPORT_TXT, plain_report)
+            _write_text_atomic(LAST_REPORT_JSON, json.dumps(report_obj, indent=2) + "\n")
+            # Do not record LAST_CHECKED_FILE while the server is stopped or predates the installed
+            # package, so a manual run before restart never suppresses the real post-restart check.
+            if server_alive and not is_server_predating_package(runtime, pkg_name, raw_ver):
+                _write_text_atomic(
+                    LAST_CHECKED_FILE,
+                    json.dumps(
+                        {
+                            "checked_at": report_obj["checked_at"],
+                            "pkg_name": pkg_name,
+                            "raw_ver": raw_ver,
+                            "pkg_ver": pkg_ver,
+                            "server_ver": server_ver,
+                            "started_at": started_at,
+                            "overall": overall,
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                )
+
+        if args.notify:
+            send_notification(overall, server_ver or pkg_ver or "unknown", results)
+            if not args.no_state:
+                t3_patches_bin = HOME / ".local/bin/t3-patches"
+                if t3_patches_bin.is_file():
+                    if not is_patches_lock_held():
+                        rc, _, _ = run_cmd(
+                            [str(t3_patches_bin), "harnesses", "--check", "--notify", "--quiet"],
+                            timeout=25,
+                        )
+                        if rc != 0:
+                            _fallback_harness_notify(results, no_state=False)
+                else:
+                    _fallback_harness_notify(results, no_state=False)
+
+        if args.as_json:
+            print(json.dumps(report_obj, indent=2))
+        else:
+            use_color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+            print(format_report(results, overall, pkg_name, pkg_ver, server_ver, color=use_color), end="")
+
+        return exit_code
+    finally:
+        if lock_fh is not None:
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                lock_fh.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

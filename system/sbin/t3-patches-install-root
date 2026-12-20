@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+"""Root-owned, strictly validated installer for locally patched t3code-nightly-bin packages.
+
+Security invariants (enforced before touching pacman):
+  1. Accepts ZERO CLI arguments and ignores user-supplied paths from env.
+  2. Reads staged package path only from frontstreet's staged.json (regular file, uid 1000).
+  3. Verifies candidate path is a regular file strictly inside /home/frontstreet/dev/t3code-local-pkg/.
+  4. Copies candidate into a root-owned 0700 temp directory on /var/tmp BEFORE validating
+     (eliminating TOCTOU swap races and avoiding tmpfs RAM pressure on /run).
+  5. Inspects the entire tar.zst stream from the root-owned copy:
+       - Rejects .INSTALL, .CHANGELOG, or any unexpected metadata/dotfile.
+       - Rejects path traversal, hardlinks, device nodes, and FIFOs.
+       - Verifies .PKGINFO pkgname == pkgbase == t3code-nightly-bin, arch == x86_64,
+         no install/backup/replaces entries, and pkgver == <installed_pkgver>-<next_pkgrel>
+         with next_pkgrel > installed_pkgrel.
+       - Allows ONLY opt/t3code-nightly-bin/resources/app.asar (regular file, mode 0644,
+         valid ASAR header) to differ in content from the installed official package.
+       - Requires EVERY other file and symlink in the archive to already be owned by
+         `pacman -Ql t3code-nightly-bin`, match mode & symlink target exactly (with setuid
+         restricted strictly to chrome-sandbox), and match SHA-256 byte-for-byte on disk.
+  6. Waits cleanly for /var/lib/pacman/db.lck to clear, installs the root-owned temp copy
+     via `pacman -U --noconfirm`, and confirms `pacman -Qkk t3code-nightly-bin` passes.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import pwd
+import re
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from pathlib import Path, PurePosixPath
+
+TARGET_USER = "frontstreet"
+PKG_NAME = "t3code-nightly-bin"
+ALLOWED_PKG_DIR = Path("/home/frontstreet/dev/t3code-local-pkg").resolve()
+STAGED_DIR = Path("/home/frontstreet/.local/state/t3-patches").resolve()
+STAGED_FILE = STAGED_DIR / "staged.json"
+ALLOWED_ASAR_REL = "opt/t3code-nightly-bin/resources/app.asar"
+ALLOWED_SETUID_REL = "opt/t3code-nightly-bin/chrome-sandbox"
+ALLOWED_META = frozenset({".PKGINFO", ".BUILDINFO", ".MTREE"})
+PKG_FILENAME_RE = re.compile(r"^t3code-nightly-bin-[0-9A-Za-z._]+-(\d+)-x86_64\.pkg\.tar\.zst$")
+MAX_PKG_BYTES = 700 * 1024 * 1024
+PACMAN_LOCK = Path("/var/lib/pacman/db.lck")
+ROOT_LOCK = Path("/run/t3-patches-install-root.lock")
+LOCK_WAIT_MAX_S = 180
+SAFE_ENV = {
+    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/bin",
+    "LC_ALL": "C",
+    "HOME": "/root",
+}
+
+
+def fail(msg: str, code: int = 1) -> None:
+    print(f"t3-patches-install-root: ERROR: {msg}", file=sys.stderr, flush=True)
+    raise SystemExit(code)
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sha256_stream(stream) -> tuple[str, bytes]:
+    h = hashlib.sha256()
+    head = b""
+    while True:
+        chunk = stream.read(1024 * 1024)
+        if not chunk:
+            break
+        if len(head) < 16:
+            head += chunk[: 16 - len(head)]
+        h.update(chunk)
+    return h.hexdigest(), head
+
+
+def open_regular_owned(path: Path, expected_uid: int, max_bytes: int) -> tuple[int, os.stat_result]:
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        fail(f"cannot open {path}: {exc}")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            fail(f"{path} is not a regular file")
+        if st.st_uid != expected_uid:
+            fail(f"{path} owner uid {st.st_uid} != expected {expected_uid}")
+        if st.st_size <= 0 or st.st_size > max_bytes:
+            fail(f"{path} size {st.st_size} out of bounds (1..{max_bytes})")
+        return fd, st
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def get_installed_pkg() -> tuple[str, str, int]:
+    proc = subprocess.run(
+        ["pacman", "-Q", PKG_NAME], capture_output=True, text=True, env=SAFE_ENV, check=False
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        fail(f"{PKG_NAME} is not currently installed")
+    raw = proc.stdout.strip().split()[1]
+    m = re.match(r"^(.+)-(\d+)$", raw)
+    if not m:
+        fail(f"could not parse installed version: {raw}")
+    return raw, m.group(1), int(m.group(2))
+
+
+def get_owned_paths() -> set[str]:
+    proc = subprocess.run(
+        ["pacman", "-Ql", PKG_NAME], capture_output=True, text=True, env=SAFE_ENV, check=False
+    )
+    if proc.returncode != 0:
+        fail(f"pacman -Ql {PKG_NAME} failed: {proc.stderr.strip()}")
+    owned: set[str] = set()
+    for line in proc.stdout.splitlines():
+        parts = line.split(" ", 1)
+        if len(parts) == 2:
+            owned.add(parts[1].rstrip("/") or "/")
+    if not owned:
+        fail(f"pacman -Ql {PKG_NAME} returned no files")
+    return owned
+
+
+def wait_for_pacman_lock() -> None:
+    waited = 0
+    while PACMAN_LOCK.exists() and waited < LOCK_WAIT_MAX_S:
+        if waited == 0:
+            print("t3-patches-install-root: waiting for /var/lib/pacman/db.lck...", flush=True)
+        time.sleep(1)
+        waited += 1
+    if PACMAN_LOCK.exists():
+        fail(f"/var/lib/pacman/db.lck still present after {LOCK_WAIT_MAX_S}s")
+
+
+def verify_asar_header(head: bytes) -> None:
+    if len(head) < 16:
+        fail("app.asar too small to contain ASAR header")
+    payload_size, header_wrapper_size, header_size, json_len = struct.unpack("<IIII", head[:16])
+    if payload_size != 4 or header_wrapper_size < 8 or json_len == 0 or json_len > header_size:
+        fail(
+            f"app.asar header failed sanity check "
+            f"(payload={payload_size}, wrapper={header_wrapper_size}, header={header_size}, json={json_len})"
+        )
+
+
+def validate_candidate_archive(
+    candidate: Path,
+    installed_pkgver: str,
+    installed_pkgrel: int,
+    expected_pkgrel: int,
+    owned_paths: set[str],
+) -> None:
+    if expected_pkgrel <= installed_pkgrel:
+        fail(f"expected pkgrel {expected_pkgrel} must be > installed pkgrel {installed_pkgrel}")
+
+    proc = subprocess.Popen(
+        ["zstd", "-dc", "--", str(candidate)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=SAFE_ENV,
+    )
+    assert proc.stdout is not None and proc.stderr is not None
+
+    seen: set[str] = set()
+    pkginfo: dict[str, list[str]] = {}
+    saw_mtree = False
+    saw_asar = False
+    saw_sandbox = False
+    saw_launcher = False
+    verified_identical = 0
+
+    try:
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
+            for m in tf:
+                raw_name = m.name
+                if not raw_name or "\x00" in raw_name or raw_name.startswith("/"):
+                    fail(f"unsafe archive entry path: {raw_name!r}")
+                rel = raw_name[2:] if raw_name.startswith("./") else raw_name
+                rel = rel.rstrip("/")
+                if not rel or rel == ".":
+                    continue
+                parts = PurePosixPath(rel).parts
+                if any(part in ("", ".", "..") for part in parts):
+                    fail(f"path traversal entry rejected: {raw_name!r}")
+                if rel in seen:
+                    fail(f"duplicate archive entry rejected: {rel!r}")
+                seen.add(rel)
+
+                if rel in ALLOWED_META:
+                    if not m.isreg():
+                        fail(f"metadata entry {rel} is not a regular file")
+                    if (m.mode & 0o6000) != 0:
+                        fail(f"metadata entry {rel} has special mode bits {oct(m.mode)}")
+                    fh = tf.extractfile(m)
+                    if fh is None:
+                        fail(f"could not read metadata entry {rel}")
+                    data = fh.read()
+                    if rel == ".PKGINFO":
+                        for line in data.decode("utf-8", errors="strict").splitlines():
+                            line = line.strip()
+                            if not line or line.startswith("#") or " = " not in line:
+                                continue
+                            k, v = line.split(" = ", 1)
+                            pkginfo.setdefault(k.strip(), []).append(v.strip())
+                    elif rel == ".MTREE":
+                        if not data:
+                            fail(".MTREE is empty")
+                        saw_mtree = True
+                    continue
+
+                if rel.startswith("."):
+                    fail(f"forbidden package metadata/script entry: {rel!r}")
+
+                if m.islnk() or m.ischr() or m.isblk() or m.isfifo():
+                    fail(f"forbidden entry type for {rel!r} (type={m.type!r})")
+
+                abs_path = "/" + rel
+                if abs_path not in owned_paths:
+                    fail(f"archive entry {abs_path!r} is not owned by installed {PKG_NAME}")
+
+                mode_bits = m.mode & 0o7777
+                if m.isdir():
+                    if (mode_bits & 0o6002) != 0:
+                        fail(f"unsafe directory mode {oct(mode_bits)} on {rel!r}")
+                    continue
+
+                if rel == ALLOWED_ASAR_REL:
+                    if not m.isreg():
+                        fail(f"{ALLOWED_ASAR_REL} must be a regular file")
+                    if mode_bits != 0o644:
+                        fail(f"{ALLOWED_ASAR_REL} mode {oct(mode_bits)} != 0o644")
+                    if m.size <= 1024 or m.size > MAX_PKG_BYTES:
+                        fail(f"{ALLOWED_ASAR_REL} size out of bounds ({m.size} bytes)")
+                    fh = tf.extractfile(m)
+                    if fh is None:
+                        fail(f"could not read {ALLOWED_ASAR_REL}")
+                    _, head = sha256_stream(fh)
+                    verify_asar_header(head)
+                    saw_asar = True
+                    continue
+
+                disk_path = Path(abs_path)
+                try:
+                    disk_st = os.lstat(disk_path)
+                except OSError as exc:
+                    fail(f"installed file {abs_path} missing on disk: {exc}")
+
+                if m.issym():
+                    if not stat.S_ISLNK(disk_st.st_mode):
+                        fail(f"archive symlink {abs_path} is not a symlink on disk")
+                    if os.readlink(disk_path) != m.linkname:
+                        fail(
+                            f"symlink target mismatch for {abs_path}: "
+                            f"archive={m.linkname!r} disk={os.readlink(disk_path)!r}"
+                        )
+                    verified_identical += 1
+                    continue
+
+                if m.isreg():
+                    if not stat.S_ISREG(disk_st.st_mode):
+                        fail(f"archive regular file {abs_path} is not a regular file on disk")
+                    disk_mode = disk_st.st_mode & 0o7777
+                    if mode_bits != disk_mode:
+                        fail(f"mode mismatch on {abs_path}: archive={oct(mode_bits)} disk={oct(disk_mode)}")
+                    if (mode_bits & 0o6000) != 0 and rel != ALLOWED_SETUID_REL:
+                        fail(f"unexpected setuid/setgid bit on {abs_path}: {oct(mode_bits)}")
+                    fh = tf.extractfile(m)
+                    if fh is None:
+                        fail(f"could not read archive member {rel}")
+                    arc_sha, _ = sha256_stream(fh)
+                    disk_sha = sha256_file(disk_path)
+                    if arc_sha != disk_sha:
+                        fail(f"content SHA-256 mismatch on non-app.asar file {abs_path}")
+                    verified_identical += 1
+                    if rel == ALLOWED_SETUID_REL:
+                        saw_sandbox = True
+                    elif rel == "usr/bin/t3code-nightly":
+                        saw_launcher = True
+                    continue
+
+                fail(f"unsupported archive member type for {rel!r}: {m.type!r}")
+    except tarfile.TarError as exc:
+        fail(f"corrupt tar archive: {exc}")
+    finally:
+        proc.stdout.close()
+        stderr_data = proc.stderr.read().decode("utf-8", errors="replace").strip()
+        proc.stderr.close()
+        zrc = proc.wait()
+        if zrc != 0:
+            fail(f"zstd decompression failed (rc={zrc}): {stderr_data}")
+
+    if pkginfo.get("pkgname") != [PKG_NAME]:
+        fail(f".PKGINFO pkgname mismatch: {pkginfo.get('pkgname')!r}")
+    if pkginfo.get("pkgbase") not in (None, [PKG_NAME]):
+        fail(f".PKGINFO pkgbase mismatch: {pkginfo.get('pkgbase')!r}")
+    expected_full_ver = f"{installed_pkgver}-{expected_pkgrel}"
+    if pkginfo.get("pkgver") != [expected_full_ver]:
+        fail(f".PKGINFO pkgver mismatch: {pkginfo.get('pkgver')!r} != [{expected_full_ver!r}]")
+    if pkginfo.get("arch") != ["x86_64"]:
+        fail(f".PKGINFO arch mismatch: {pkginfo.get('arch')!r}")
+    for forbidden_key in ("replaces", "install", "backup"):
+        if pkginfo.get(forbidden_key):
+            fail(f".PKGINFO {forbidden_key} not allowed: {pkginfo.get(forbidden_key)!r}")
+    if not (saw_mtree and saw_asar and saw_sandbox and saw_launcher):
+        fail(
+            f"missing required package entries "
+            f"(mtree={saw_mtree}, asar={saw_asar}, sandbox={saw_sandbox}, launcher={saw_launcher})"
+        )
+
+    print(
+        f"t3-patches-install-root: verified {expected_full_ver} "
+        f"({verified_identical} non-asar files byte-for-byte identical, app.asar valid, no .INSTALL).",
+        flush=True,
+    )
+
+
+def main() -> int:
+    if os.geteuid() != 0:
+        fail("must be run as root")
+    if len(sys.argv) != 1:
+        fail("no arguments are permitted")
+
+    try:
+        target_uid = pwd.getpwnam(TARGET_USER).pw_uid
+    except KeyError:
+        fail(f"unknown user {TARGET_USER}")
+
+    lock_fd = os.open(str(ROOT_LOCK), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+
+        if STAGED_FILE.resolve().parent != STAGED_DIR:
+            fail("staged.json resolves outside expected state directory")
+        staged_fd, _ = open_regular_owned(STAGED_FILE, target_uid, 1024 * 1024)
+        with os.fdopen(staged_fd, "r", encoding="utf-8") as fh:
+            try:
+                staged = json.load(fh)
+            except json.JSONDecodeError as exc:
+                fail(f"invalid JSON in staged.json: {exc}")
+
+        raw_pkg_path = staged.get("pkg_path")
+        if not isinstance(raw_pkg_path, str) or not raw_pkg_path:
+            fail("staged.json missing pkg_path")
+        src_path = Path(raw_pkg_path)
+        resolved_pkg = src_path.resolve()
+        if resolved_pkg.parent != ALLOWED_PKG_DIR:
+            fail(f"staged package {resolved_pkg} outside allowed dir {ALLOWED_PKG_DIR}")
+        m = PKG_FILENAME_RE.match(resolved_pkg.name)
+        if not m:
+            fail(f"staged package filename rejected: {resolved_pkg.name}")
+        staged_pkgrel = int(m.group(1))
+        if staged.get("pkgrel") != staged_pkgrel:
+            fail(f"staged.json pkgrel {staged.get('pkgrel')} != filename pkgrel {staged_pkgrel}")
+
+        wait_for_pacman_lock()
+        raw_installed, installed_pkgver, installed_pkgrel = get_installed_pkg()
+        if staged.get("pkgver") != installed_pkgver:
+            fail(
+                f"staged pkgver {staged.get('pkgver')} != installed pkgver {installed_pkgver} "
+                f"(rebuild needed for new upstream version)"
+            )
+        if staged_pkgrel <= installed_pkgrel:
+            print(
+                f"t3-patches-install-root: {PKG_NAME} {raw_installed} is already >= staged pkgrel {staged_pkgrel}; nothing to do.",
+                flush=True,
+            )
+            return 0
+
+        # Copy candidate to root-owned 0700 temp dir on /var/tmp BEFORE validating (eliminates TOCTOU)
+        tmpdir = Path(tempfile.mkdtemp(prefix="t3-patches-install-", dir="/var/tmp"))
+        try:
+            os.chmod(tmpdir, 0o700)
+            candidate = tmpdir / resolved_pkg.name
+            src_fd, _ = open_regular_owned(resolved_pkg, target_uid, MAX_PKG_BYTES)
+            with os.fdopen(src_fd, "rb") as src_fh:
+                dst_fd = os.open(str(candidate), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(dst_fd, "wb") as dst_fh:
+                    shutil.copyfileobj(src_fh, dst_fh, length=1024 * 1024)
+
+            owned_paths = get_owned_paths()
+            validate_candidate_archive(
+                candidate=candidate,
+                installed_pkgver=installed_pkgver,
+                installed_pkgrel=installed_pkgrel,
+                expected_pkgrel=staged_pkgrel,
+                owned_paths=owned_paths,
+            )
+
+            wait_for_pacman_lock()
+            print(f"t3-patches-install-root: installing {candidate.name} via pacman -U...", flush=True)
+            inst = subprocess.run(
+                ["pacman", "-U", "--noconfirm", "--noprogressbar", "--", str(candidate)],
+                env=SAFE_ENV,
+                check=False,
+            )
+            if inst.returncode != 0:
+                fail(f"pacman -U failed (rc={inst.returncode})")
+
+            qkk = subprocess.run(
+                ["pacman", "-Qkk", PKG_NAME],
+                capture_output=True,
+                text=True,
+                env=SAFE_ENV,
+                check=False,
+            )
+            print((qkk.stdout or qkk.stderr).strip(), flush=True)
+            if qkk.returncode != 0:
+                fail(f"pacman -Qkk {PKG_NAME} reported integrity failure (rc={qkk.returncode})")
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

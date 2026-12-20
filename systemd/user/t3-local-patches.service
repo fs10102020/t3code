@@ -1,0 +1,19 @@
+[Unit]
+Description=Re-apply or park local T3 Code patches after an upstream package update
+
+[Service]
+Type=oneshot
+Slice=background.slice
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/.local/bin/t3-patches sync --on-update --auto-install
+SuccessExitStatus=0 1
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=4
+MemoryHigh=3G
+MemoryMax=4G
+TimeoutStartSec=30min
+KillMode=control-group
+# Note: intentionally omit NoNewPrivileges=yes, PrivateTmp=yes, and Protect* here;
+# user-systemd mount namespaces imply NoNewPrivileges=yes, which breaks setuid
+# sudo -n /usr/local/sbin/t3-patches-install-root.

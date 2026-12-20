@@ -1,0 +1,20 @@
+[Unit]
+Description=Autonomous fail-closed self-healing for conflicted or failing T3 Code local patches
+
+[Service]
+Type=oneshot
+Slice=background.slice
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/.local/bin/t3-patches-autofix --from-request
+SuccessExitStatus=0
+OOMPolicy=continue
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=4
+MemoryHigh=3G
+MemoryMax=4G
+TasksMax=256
+TimeoutStartSec=30min
+KillMode=control-group
+NoNewPrivileges=yes
+UMask=0077

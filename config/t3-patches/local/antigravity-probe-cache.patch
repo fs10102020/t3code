@@ -1,0 +1,243 @@
+diff --git a/apps/server/src/provider/AntigravityInstallation.local.test.ts b/apps/server/src/provider/AntigravityInstallation.local.test.ts
+new file mode 100644
+index 0000000000..4aac07cf89
+--- /dev/null
++++ b/apps/server/src/provider/AntigravityInstallation.local.test.ts
+@@ -0,0 +1,179 @@
++import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
++import * as NodeServices from "@effect/platform-node/NodeServices";
++import { expect, it } from "@effect/vitest";
++import * as HostProcess from "@t3tools/shared/HostProcess";
++import * as Effect from "effect/Effect";
++import * as FileSystem from "effect/FileSystem";
++import * as Layer from "effect/Layer";
++import * as Path from "effect/Path";
++import * as Sink from "effect/Sink";
++import * as Stream from "effect/Stream";
++import { HttpClient } from "effect/http";
++import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
++
++import * as AntigravityInstallation from "./AntigravityInstallation.ts";
++import * as ModelManifest from "./ModelManifest.ts";
++
++const makeLocalInstallation = Effect.fn("test.makeLocalAntigravityInstallation")(function* (input: {
++  readonly baseDir: string;
++  readonly spawner: ChildProcessSpawner.ChildProcessSpawner["Service"];
++  readonly environment: NodeJS.ProcessEnv;
++}) {
++  return yield* AntigravityInstallation.makeAntigravityInstallation({
++    baseDir: input.baseDir,
++    releaseAsset: null,
++    updateChecksEnabled: Effect.succeed(false),
++    validate: () => Effect.void,
++  }).pipe(
++    Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, input.spawner),
++    Effect.provideService(HostProcess.Platform, "linux"),
++    Effect.provideService(HostProcess.Architecture, "x64"),
++    Effect.provideService(HostProcess.Environment, input.environment),
++    Effect.provideService(ModelManifest.ModelManifest, {
++      current: Effect.succeed(ModelManifest.BUNDLED_MODEL_MANIFEST),
++      refresh: Effect.succeed(ModelManifest.BUNDLED_MODEL_MANIFEST),
++      forceRefresh: Effect.succeed(ModelManifest.BUNDLED_MODEL_MANIFEST),
++      refreshOnDemand: Effect.succeed(ModelManifest.BUNDLED_MODEL_MANIFEST),
++      refreshInBackground: Effect.void,
++    }),
++    Effect.provideService(
++      HttpClient.HttpClient,
++      HttpClient.make((request) => Effect.die(`Unexpected HTTP request: ${request.url}`)),
++    ),
++  );
++});
++
++it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
++  "AntigravityInstallation local probe cache hardening",
++  (it) => {
++    it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
++      "keeps native persisted probe cache warm across AppImage scrubbing and in-process env mutations",
++      () =>
++        Effect.gen(function* () {
++          const fs = yield* FileSystem.FileSystem;
++          const path = yield* Path.Path;
++          const baseDir = yield* fs
++            .makeTempDirectoryScoped({ prefix: "t3-agy-env-mutation-" })
++            .pipe(Effect.flatMap((directory) => fs.realPath(directory)));
++          const binDir = path.join(baseDir, "bin");
++          const agyPath = path.join(binDir, "agy");
++          yield* fs.makeDirectory(binDir);
++          yield* fs.writeFileString(agyPath, "\x7fELF-native-agy", { mode: 0o755 });
++
++          let spawns = 0;
++          const spawner = ChildProcessSpawner.make((command) => {
++            if (command._tag !== "StandardCommand") return Effect.die("unexpected command");
++            spawns += 1;
++            const isVersion = command.args[0] === "--version";
++            return Effect.succeed(
++              ChildProcessSpawner.makeHandle({
++                pid: ChildProcessSpawner.ProcessId(1010),
++                stdin: Sink.drain,
++                stdout: Stream.fromIterable([
++                  new TextEncoder().encode(isVersion ? "1.5.30\n" : "acp\n"),
++                ]),
++                stderr: Stream.empty,
++                all: Stream.empty,
++                exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
++                exitStatus: Effect.succeed({
++                  _tag: "Exited",
++                  code: ChildProcessSpawner.ExitCode(0),
++                }),
++                isRunning: Effect.succeed(false),
++                kill: () => Effect.void,
++                unref: Effect.succeed(Effect.void),
++                getInputFd: () => Sink.drain,
++                getOutputFd: () => Stream.empty,
++              }),
++            );
++          });
++
++          // Host starts inside an AppImage runtime; probeBaseEnvironment freezes the scrubbed env.
++          const liveHostEnv: NodeJS.ProcessEnv = {
++            PATH: binDir,
++            HOME: baseDir,
++            APPDIR: "/opt/t3code-nightly-bin",
++            APPIMAGE: "/opt/t3code-nightly-bin/t3code",
++          };
++          const driverEnvBeforeMutation: NodeJS.ProcessEnv = { PATH: binDir, HOME: baseDir };
++          const first = yield* makeLocalInstallation({
++            baseDir,
++            spawner,
++            environment: liveHostEnv,
++          });
++          // Simulate @anthropic-ai/claude-agent-sdk & whisper mutating global process.env mid-session.
++          liveHostEnv.CLAUDE_AGENT_SDK_VERSION = "0.3.321";
++          liveHostEnv.TRANSCRIBE_LIBRARY = "/usr/lib/libwhisper.so";
++          expect(yield* first.resolve(undefined, driverEnvBeforeMutation)).toMatchObject({
++            source: "path",
++            executablePath: agyPath,
++            version: "1.5.30",
++          });
++          expect(spawns).toBe(2);
++
++          // Next boot: global process.env does NOT have volatile SDK vars yet; must HIT disk cache.
++          const nextBootHostEnv: NodeJS.ProcessEnv = { PATH: binDir, HOME: baseDir };
++          const second = yield* makeLocalInstallation({
++            baseDir,
++            spawner,
++            environment: nextBootHostEnv,
++          });
++          expect(yield* second.resolve(undefined, { ...nextBootHostEnv })).toMatchObject({
++            source: "path",
++            executablePath: agyPath,
++            version: "1.5.30",
++          });
++          expect(spawns).toBe(2);
++
++          // Recreating a driver AFTER Claude SDK / whisper mutate process.env must still hit cache.
++          const postMutationDriverEnv: NodeJS.ProcessEnv = {
++            ...nextBootHostEnv,
++            CLAUDE_AGENT_SDK_VERSION: "0.3.321",
++            TRANSCRIBE_LIBRARY: "/usr/lib/libwhisper.so",
++          };
++          expect(yield* second.resolve(undefined, postMutationDriverEnv)).toMatchObject({
++            source: "path",
++            executablePath: agyPath,
++            version: "1.5.30",
++          });
++          expect(spawns).toBe(2);
++
++          // A copied env whose PATH changed after refreshPathFromLoginShell must still hit cache
++          // because the resolved executable path is already part of the probe cache key.
++          const postLoginShellPathEnv: NodeJS.ProcessEnv = {
++            ...nextBootHostEnv,
++            PATH: `${binDir}:/usr/local/bin:/opt/login-shell/bin`,
++          };
++          expect(yield* second.resolve(undefined, postLoginShellPathEnv)).toMatchObject({
++            source: "path",
++            executablePath: agyPath,
++            version: "1.5.30",
++          });
++          expect(spawns).toBe(2);
++
++          // Non-AppImage builds pass liveHostEnv directly (env === environment); late mutations
++          // on liveHostEnv must still short-circuit envHash to null and hit cache.
++          nextBootHostEnv.UNRELATED_LATE_RUNTIME_VAR = "1";
++          expect(yield* second.resolve(undefined, nextBootHostEnv)).toMatchObject({
++            source: "path",
++            executablePath: agyPath,
++            version: "1.5.30",
++          });
++          expect(spawns).toBe(2);
++
++          // A genuine per-instance env override still separates the probe cache key.
++          expect(
++            yield* second.resolve(undefined, {
++              ...nextBootHostEnv,
++              CUSTOM_PROBE_OVERRIDE: "1",
++            }),
++          ).toMatchObject({
++            source: "path",
++            executablePath: agyPath,
++            version: "1.5.30",
++          });
++          expect(spawns).toBe(4);
++        }),
++    );
++  },
++);
+diff --git a/apps/server/src/provider/AntigravityInstallation.ts b/apps/server/src/provider/AntigravityInstallation.ts
+index 2c7060bbe8..d0ed993044 100644
+--- a/apps/server/src/provider/AntigravityInstallation.ts
++++ b/apps/server/src/provider/AntigravityInstallation.ts
+@@ -10,6 +10,7 @@ import {
+   type ProviderInstallState,
+   type ServerProviderCompatibilityAdvisory,
+ } from "@t3tools/contracts";
++import { stripAppImageRuntimeEnv } from "@t3tools/shared/appImageRuntimeEnv";
+ import * as HostProcess from "@t3tools/shared/HostProcess";
+ import { resolveNodeExecutable, nodeRuntimeUnavailableMessage } from "@t3tools/shared/nodeRuntime";
+ import { resolveCommandPath, resolveSpawnCommand } from "@t3tools/shared/shell";
+@@ -193,6 +194,13 @@ function parseAntigravityCliVersion(output: string): string | null {
+   return match?.[1] ?? null;
+ }
+ 
++// Cross-provider/runtime in-process env mutations that never affect native CLI version probes.
++const NON_OVERRIDE_NATIVE_PROBE_ENV_KEYS = new Set([
++  "CLAUDE_AGENT_SDK_VERSION",
++  "PATH",
++  "TRANSCRIBE_LIBRARY",
++]);
++
+ /** Hashes `env`, or only the keys that differ from `base`; null when nothing differs. */
+ function hashProbeEnvironment(env: NodeJS.ProcessEnv, base?: NodeJS.ProcessEnv): string | null {
+   if (env === base) return null;
+@@ -201,7 +209,8 @@ function hashProbeEnvironment(env: NodeJS.ProcessEnv, base?: NodeJS.ProcessEnv):
+     base === undefined
+       ? Object.keys(env)
+       : [...new Set([...Reflect.ownKeys(base), ...Reflect.ownKeys(env)])].filter(
+-          (key): key is string => typeof key === "string",
++          (key): key is string =>
++            typeof key === "string" && !NON_OVERRIDE_NATIVE_PROBE_ENV_KEYS.has(key),
+         );
+   const entries = keys
+     .filter((key) => (base === undefined ? env[key] !== undefined : env[key] !== base[key]))
+@@ -236,6 +245,10 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
+   const platform = yield* HostProcess.Platform;
+   const arch = yield* HostProcess.Architecture;
+   const environment = yield* HostProcess.Environment;
++  // Freeze a scrubbed host env snapshot at service startup so AppImage env scrubbing and later
++  // in-process mutations (e.g. Claude SDK setting process.env.CLAUDE_AGENT_SDK_VERSION) do not
++  // invalidate the persisted native-binary probe cache on cold boot.
++  const probeBaseEnvironment = stripAppImageRuntimeEnv({ ...environment });
+   let releaseAsset = options.releaseAsset ?? null;
+   const supported =
+     options.releaseAsset === undefined
+@@ -696,7 +709,9 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
+       // launchers, and an instance's env overrides (such as LD_LIBRARY_PATH) for native binaries.
+       const envHash = launcher
+         ? launcherEnvironmentHash(processEnvironment)
+-        : hashProbeEnvironment(processEnvironment, environment);
++        : processEnvironment === environment
++          ? null
++          : hashProbeEnvironment(stripAppImageRuntimeEnv(processEnvironment), probeBaseEnvironment);
+       const fingerprint = localBinaryFingerprint({ realExecutablePath, info, extra: envHash });
+       const probed = yield* localProbeCache.probe({
+         executablePath,

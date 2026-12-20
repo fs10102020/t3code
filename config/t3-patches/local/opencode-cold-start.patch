@@ -1,0 +1,1551 @@
+diff --git a/packages/provider-opencode/src/server/OpenCodeRuntime.ts b/packages/provider-opencode/src/server/OpenCodeRuntime.ts
+index 39378f6e4d..8d1355e09d 100644
+--- a/packages/provider-opencode/src/server/OpenCodeRuntime.ts
++++ b/packages/provider-opencode/src/server/OpenCodeRuntime.ts
+@@ -120,7 +120,12 @@ export class OpenCodeRuntimeError extends Schema.TaggedError<OpenCodeRuntimeErro
+     detail: Schema.String,
+     reason: Schema.optional(OpenCodeStartupFailureReason),
+   },
+-) {}
++) {
++  override get message(): string {
++    // Expose only the summary line so raw stdout/stderr dumps never misclassify probe errors.
++    return this.detail.split(/\r?\n/, 1)[0]?.trim() || this.operation;
++  }
++}
+ 
+ // Classify stderr database locks at exit so callers need not parse diagnostics.
+ function classifyStartupExit(stderr: string): OpenCodeStartupFailureReason | undefined {
+diff --git a/packages/provider-opencode/src/server/driver.ts b/packages/provider-opencode/src/server/driver.ts
+index cc29d0f86f..2ed6638688 100644
+--- a/packages/provider-opencode/src/server/driver.ts
++++ b/packages/provider-opencode/src/server/driver.ts
+@@ -1,14 +1,17 @@
+ import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
+ import {
++  DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL,
+   ProviderDriverKind,
+   settingsSecretLiteral,
+   type ServerProviderModel,
+ } from "@t3tools/contracts";
+ import { OpenCodeSettings } from "../settings.ts";
+ import * as Cause from "effect/Cause";
++import * as Context from "effect/Context";
+ import * as Digest from "effect/crypto/Digest";
+ import * as SecureRandom from "effect/crypto/SecureRandom";
+ import * as Deferred from "effect/Deferred";
++import * as Duration from "effect/Duration";
+ import * as Effect from "effect/Effect";
+ import * as DateTime from "effect/DateTime";
+ import * as Equal from "effect/Equal";
+@@ -21,6 +24,7 @@ import * as Schema from "effect/Schema";
+ import * as Scope from "effect/Scope";
+ import * as Semaphore from "effect/Semaphore";
+ import * as Stream from "effect/Stream";
++import * as Tracer from "effect/Tracer";
+ import * as HttpClient from "effect/http/HttpClient";
+ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+ 
+@@ -34,6 +38,7 @@ import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderL
+ import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+ import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
+ import { AgentScope } from "@t3tools/shared/AgentScope";
++import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
+ import * as HostProcess from "@t3tools/shared/HostProcess";
+ import { compareSemverVersions } from "@t3tools/shared/semver";
+ import type * as OpenCodeAdapter from "./adapter.ts";
+@@ -44,6 +49,7 @@ import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
+ import { openCodeUsageReader, type OpenCodeUsageReaderEnv } from "./usage.ts";
+ import { withUsageAccess, workspaceUsage } from "@t3tools/provider-core/server/usageLimits";
+ import { readOpenCodeGoUsageLimits } from "./usageLimits.ts";
++import { isServerUsageTimeout } from "./v2/usageLimits.ts";
+ import { loadOpenCode2Catalog, loadOpenCode2DirectoryCatalog } from "./openCode2Catalog.ts";
+ import {
+   checkOpenCodeProviderStatus,
+@@ -443,7 +449,7 @@ export const OpenCodeDriver: ProviderDriver<
+       catalogWatch.follow(
+         connection.url,
+         connection.events,
+-        loadOpenCode2DirectoryCatalog(connection.client, machineDirectory(connection)),
++        loadOpenCode2DirectoryCatalog(connection.client, machineDirectory(connection), processEnv),
+       );
+     // Locations whose scan T3 saw end on the current server; a scan is announced only once.
+     let scans = { url: "", scanned: new Set<string>() };
+@@ -512,7 +518,9 @@ export const OpenCodeDriver: ProviderDriver<
+     const loadOpenCode2Models = yield* makeOpenCode2ModelLoader(
+       openCode2Server.withConnection((connection) =>
+         followMachineCatalog(connection).pipe(
+-          Effect.andThen(loadOpenCode2Catalog(connection.client, machineDirectory(connection))),
++          Effect.andThen(
++            loadOpenCode2Catalog(connection.client, machineDirectory(connection), processEnv),
++          ),
+         ),
+       ),
+       processEnv,
+@@ -616,18 +624,77 @@ export const OpenCodeDriver: ProviderDriver<
+       Effect.provideService(Digest.Digest, digest),
+     );
+     let unsupportedUsageVersion: string | undefined;
++    let hasPublishedWorkspaceLimits = false;
++    let pendingWorkspaceUsageRetry = false;
++    const workspaceUsageRetrySignal = yield* Queue.sliding<void>(1);
+     const checkUsageLimits = Effect.gen(function* () {
+-      if (!effectiveConfig.enabled) return yield* legacyUsageLimits;
++      if (!effectiveConfig.enabled) {
++        hasPublishedWorkspaceLimits = false;
++        pendingWorkspaceUsageRetry = false;
++        return yield* legacyUsageLimits;
++      }
+       const runtime = yield* runtimeProbe.get;
+-      if (runtime.generation === "v1" || runtime.version === unsupportedUsageVersion)
++      if (runtime.generation === "v1" || runtime.version === unsupportedUsageVersion) {
++        hasPublishedWorkspaceLimits = false;
++        pendingWorkspaceUsageRetry = false;
+         return yield* legacyUsageLimits;
++      }
+       const limits = yield* openCode2Server.withConnection((connection) =>
+-        connection.usageLimits(machineDirectory(connection)),
++        connection.usageLimits(machineDirectory(connection), processEnv),
+       );
+-      if (limits === undefined) unsupportedUsageVersion = runtime.version;
+-      if (limits !== undefined && limits.unavailable?.reason !== "unsupported") return limits;
+-      // Without a Console workspace the server reports nothing, but a local Go key still has usage.
++      if (limits === undefined) {
++        unsupportedUsageVersion = runtime.version;
++        hasPublishedWorkspaceLimits = false;
++      }
++      if (limits?.unavailable?.reason === "unsupported") {
++        hasPublishedWorkspaceLimits = false;
++      }
++      if (
++        limits !== undefined &&
++        !limits.needsUsageAccess &&
++        limits.unavailable === undefined &&
++        limits.windows.length > 0
++      ) {
++        hasPublishedWorkspaceLimits = true;
++      }
++      const serverTimedOut = isServerUsageTimeout(limits);
++      if (limits !== undefined && limits.unavailable?.reason !== "unsupported" && !serverTimedOut) {
++        if (limits.unavailable?.reason === "probeFailed") {
++          // A retry after local Go fallback retains the healthy Go snapshot via
++          // resolveUsageLimitsAfterProbe, so managedProvider's needsUsageRecovery will not run.
++          // Preserve pendingWorkspaceUsageRetry until Console gives an authoritative response.
++          if (pendingWorkspaceUsageRetry) {
++            yield* Queue.offer(workspaceUsageRetrySignal, undefined);
++          }
++        } else {
++          pendingWorkspaceUsageRetry = false;
++        }
++        return limits;
++      }
++      // If valid workspace limits were already published, retain them instead of overwriting with
++      // the local Go key on a transient timeout.
++      if (serverTimedOut && hasPublishedWorkspaceLimits) {
++        pendingWorkspaceUsageRetry = false;
++        return limits;
++      }
++      // Without a Console workspace (or if the initial server usage read timed out), a local Go key
++      // still has usage. Preserve non-2xx Console error messages and never turn a timeout into an
++      // access prompt.
+       const legacy = yield* legacyUsageLimits;
++      if (serverTimedOut) {
++        const useLocalFallback =
++          !legacy.needsUsageAccess && legacy.unavailable === undefined && legacy.windows.length > 0;
++        if (useLocalFallback) {
++          pendingWorkspaceUsageRetry = true;
++          yield* Queue.offer(workspaceUsageRetrySignal, undefined);
++          return legacy;
++        }
++        if (pendingWorkspaceUsageRetry) {
++          yield* Queue.offer(workspaceUsageRetrySignal, undefined);
++        }
++        return limits;
++      }
++      pendingWorkspaceUsageRetry = false;
+       if (limits?.credentialFingerprint && legacy.windows.length)
+         workspaceUsage.set(legacy, limits);
+       if (limits?.credentialFingerprint && legacy.needsUsageAccess)
+@@ -637,14 +704,20 @@ export const OpenCodeDriver: ProviderDriver<
+       // Each inner stage (version probe, server startup/verify, usage HTTP reads) bounds itself,
+       // so cold starts and T3CODE_OPENCODE_PROBE_TIMEOUT_MS overrides are not cut off at 10s.
+       Effect.catch(() =>
+-        Effect.map(DateTime.now, (now) => ({
+-          checkedAt: DateTime.formatIso(now),
+-          windows: [],
+-          unavailable: {
+-            reason: "probeFailed" as const,
+-            message: "OpenCode could not read workspace usage.",
+-          },
+-        })),
++        Effect.gen(function* () {
++          if (pendingWorkspaceUsageRetry) {
++            yield* Queue.offer(workspaceUsageRetrySignal, undefined);
++          }
++          const now = yield* DateTime.now;
++          return {
++            checkedAt: DateTime.formatIso(now),
++            windows: [],
++            unavailable: {
++              reason: "probeFailed" as const,
++              message: "OpenCode could not read workspace usage.",
++            },
++          };
++        }),
+       ),
+     );
+     const checkProvider = Effect.all(
+@@ -888,6 +961,49 @@ export const OpenCodeDriver: ProviderDriver<
+       ),
+     );
+ 
++    const getWorkspaceUsageRetryInterval = host.settings.get.pipe(
++      Effect.map(
++        (settings) =>
++          resolveServerBackgroundActivitySettings(settings).providerHealthRefreshInterval,
++      ),
++      Effect.orElseSucceed(() => DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL),
++    );
++    // When an initial cold-start workspace usage timeout falls back to the healthy local Go key,
++    // managedProvider's needsUsageRecovery does not run (unavailable is undefined). Keep an
++    // independent ~5m retry signal until Console responds authoritatively or the provider stops.
++    yield* Effect.forever(
++      Effect.gen(function* () {
++        if (!pendingWorkspaceUsageRetry) {
++          yield* Queue.take(workspaceUsageRetrySignal);
++          if (!pendingWorkspaceUsageRetry) return;
++        }
++        const configuredInterval = yield* getWorkspaceUsageRetryInterval;
++        const configuredMs = Duration.toMillis(configuredInterval);
++        yield* Effect.sleep(configuredMs <= 0 ? "60 seconds" : configuredInterval);
++        if (!pendingWorkspaceUsageRetry || configuredMs <= 0) return;
++        const current = yield* snapshot.getSnapshot;
++        if (!current.enabled) {
++          pendingWorkspaceUsageRetry = false;
++          return;
++        }
++        if (
++          !current.installed ||
++          current.status !== "ready" ||
++          current.auth.status !== "authenticated"
++        ) {
++          return;
++        }
++        const [genericDemand, instanceDemand] = yield* Effect.all([
++          host.shouldRunBackgroundWork({ type: "provider-status" }),
++          host.shouldRunBackgroundWork({ type: "provider-status", instanceId }),
++        ]);
++        if (!genericDemand && !instanceDemand) return;
++        if (snapshot.refreshUsage) {
++          yield* snapshot.refreshUsage();
++        }
++      }).pipe(Effect.ignoreCause({ log: true })),
++    ).pipe(Effect.updateContext(Context.omit(Tracer.ParentSpan)<never>), Effect.forkScoped);
++
+     return {
+       instanceId,
+       driverKind: DRIVER_KIND,
+@@ -919,7 +1035,7 @@ export const OpenCodeDriver: ProviderDriver<
+                       // A project's opencode.jsonc can define its own providers.
+                       openCode2Server
+                         .withConnection(({ client, events, url }) => {
+-                          const read = loadOpenCode2DirectoryCatalog(client, cwd);
++                          const read = loadOpenCode2DirectoryCatalog(client, cwd, processEnv);
+                           return readSettledOpenCode2Catalog(read, processEnv).pipe(
+                             Effect.tap((settled) =>
+                               catalogWatch.follow(url, events, read, {
+diff --git a/packages/provider-opencode/src/server/openCode2Catalog.ts b/packages/provider-opencode/src/server/openCode2Catalog.ts
+index f23f2eab42..48eb4f9149 100644
+--- a/packages/provider-opencode/src/server/openCode2Catalog.ts
++++ b/packages/provider-opencode/src/server/openCode2Catalog.ts
+@@ -1,13 +1,33 @@
+ import type { OpenCodeClient } from "@opencode/client/effect";
++import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
+ import * as Effect from "effect/Effect";
+ 
+ import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
+ import { openCodePrice, type OpenCode2Model } from "./status.ts";
+ 
+ // Cold catalogs take seconds; model reads already retry empty catalogs.
+-const PROVIDER_NAME_TIMEOUT = "3 seconds";
+-// A settled catalog needs two reads inside the probe's 5 second budget, so this must stay short.
+-const DEFAULT_MODEL_TIMEOUT = "1 second";
++const PROVIDER_NAME_TIMEOUT_MS = 3_000;
++const PROVIDER_NAME_MAX_TIMEOUT_MS = 20_000;
++// A settled catalog needs two reads (plus a 250ms pause) inside the settle budget, so the default
++// stays at 1s and probe overrides stay strictly below half the settle budget, capped at 10s.
++const DEFAULT_MODEL_SETTLE_BUDGET_MS = 5_000;
++const DEFAULT_MODEL_TIMEOUT_MS = 1_000;
++const DEFAULT_MODEL_MAX_TIMEOUT_MS = 10_000;
++
++const resolveDefaultModelTimeoutMs = (environment: NodeJS.ProcessEnv = {}): number => {
++  const settleBudgetMs = resolveProviderProbeTimeoutMs(
++    "opencode",
++    DEFAULT_MODEL_SETTLE_BUDGET_MS,
++    environment,
++  );
++  if (settleBudgetMs <= DEFAULT_MODEL_SETTLE_BUDGET_MS) {
++    return DEFAULT_MODEL_TIMEOUT_MS;
++  }
++  return Math.min(
++    DEFAULT_MODEL_MAX_TIMEOUT_MS,
++    Math.floor((settleBudgetMs - DEFAULT_MODEL_TIMEOUT_MS) / 2),
++  );
++};
+ 
+ const locationOf = (directory: string | undefined) =>
+   directory === undefined ? {} : { location: { directory } };
+@@ -16,10 +36,14 @@ const listProviders = (client: OpenCodeClient, directory: string | undefined) =>
+   client.provider.list(locationOf(directory)).pipe(Effect.map((list) => list.data));
+ 
+ /** OpenCode's own pick (configured default, else its fallback); optional, so it cannot stall models. */
+-const readDefaultModel = (client: OpenCodeClient, directory: string | undefined) =>
++const readDefaultModel = (
++  client: OpenCodeClient,
++  directory: string | undefined,
++  environment: NodeJS.ProcessEnv = {},
++) =>
+   client.model.default(locationOf(directory)).pipe(
+     Effect.map((result) => result.data),
+-    Effect.timeout(DEFAULT_MODEL_TIMEOUT),
++    Effect.timeout(resolveDefaultModelTimeoutMs(environment)),
+     Effect.orElseSucceed(() => undefined),
+   );
+ 
+@@ -27,13 +51,14 @@ const readCatalog = <E>(
+   client: OpenCodeClient,
+   directory: string | undefined,
+   providers: Effect.Effect<ReadonlyArray<{ readonly id: string; readonly name: string }>, E>,
++  environment: NodeJS.ProcessEnv = {},
+ ): Effect.Effect<ReadonlyArray<OpenCode2Model>, OpenCodeRuntime.OpenCodeRuntimeError> =>
+   Effect.all(
+     {
+       // Callers bound the read: a busy host can hold it past OpenCode's own activation wait.
+       models: client.model.list(locationOf(directory)).pipe(Effect.map((list) => list.data)),
+       providers,
+-      defaultModel: readDefaultModel(client, directory),
++      defaultModel: readDefaultModel(client, directory, environment),
+     },
+     { concurrency: "unbounded" },
+   ).pipe(
+@@ -69,14 +94,24 @@ const readCatalog = <E>(
+   );
+ 
+ /** Provider names are optional decoration; bound their read so models cannot stall. */
+-export const loadOpenCode2Catalog = (client: OpenCodeClient, directory: string | undefined) =>
++export const loadOpenCode2Catalog = (
++  client: OpenCodeClient,
++  directory: string | undefined,
++  environment: NodeJS.ProcessEnv = {},
++) =>
+   readCatalog(
+     client,
+     directory,
+     listProviders(client, directory).pipe(
+-      Effect.timeout(PROVIDER_NAME_TIMEOUT),
++      Effect.timeout(
++        Math.min(
++          PROVIDER_NAME_MAX_TIMEOUT_MS,
++          resolveProviderProbeTimeoutMs("opencode", PROVIDER_NAME_TIMEOUT_MS, environment),
++        ),
++      ),
+       Effect.orElseSucceed(() => []),
+     ),
++    environment,
+   );
+ 
+ /**
+@@ -85,6 +120,6 @@ export const loadOpenCode2Catalog = (client: OpenCodeClient, directory: string |
+  */
+ export const loadOpenCode2DirectoryCatalog = Effect.fn(
+   "OpenCodeRuntime.loadOpenCode2DirectoryCatalog",
+-)((client: OpenCodeClient, directory: string | undefined) =>
+-  readCatalog(client, directory, listProviders(client, directory)),
++)((client: OpenCodeClient, directory: string | undefined, environment: NodeJS.ProcessEnv = {}) =>
++  readCatalog(client, directory, listProviders(client, directory), environment),
+ );
+diff --git a/packages/provider-opencode/src/server/openCodeColdStart.local.test.ts b/packages/provider-opencode/src/server/openCodeColdStart.local.test.ts
+new file mode 100644
+index 0000000000..32fb23eed7
+--- /dev/null
++++ b/packages/provider-opencode/src/server/openCodeColdStart.local.test.ts
+@@ -0,0 +1,1094 @@
++import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
++import * as NodeServices from "@effect/platform-node/NodeServices";
++import { assert, describe, it } from "@effect/vitest";
++import {
++  DEFAULT_SERVER_SETTINGS,
++  ProviderInstanceId,
++  type ServerProviderUsageLimits,
++} from "@t3tools/contracts";
++import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
++import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
++import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
++import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
++import { workspaceUsage } from "@t3tools/provider-core/server/usageLimits";
++import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
++import * as Deferred from "effect/Deferred";
++import * as Duration from "effect/Duration";
++import * as Effect from "effect/Effect";
++import * as Fiber from "effect/Fiber";
++import * as Layer from "effect/Layer";
++import * as Option from "effect/Option";
++import * as Stream from "effect/Stream";
++import * as TestClock from "effect/testing/TestClock";
++import * as HttpClient from "effect/http/HttpClient";
++import * as HttpClientRequest from "effect/http/HttpClientRequest";
++import * as HttpClientResponse from "effect/http/HttpClientResponse";
++import { vi } from "vite-plus/test";
++
++import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
++import { OpenCodeDriver } from "./driver.ts";
++import { loadOpenCode2Catalog, loadOpenCode2DirectoryCatalog } from "./openCode2Catalog.ts";
++import { OPENCODE_2_RESPONSES } from "./probeResponses.fixture.ts";
++import { readSettledOpenCode2Catalog } from "./status.ts";
++import * as OpenCode2Client from "./v2/OpenCode2Client.ts";
++import * as OpenCode2ClientService from "./v2/OpenCode2ClientService.ts";
++import { isServerUsageTimeout, readServerUsageLimits } from "./v2/usageLimits.ts";
++
++const MODELS_BODY = `{"location":{"directory":"/project"},"data":[{"id":"step-5-preview-free","modelID":"step-5-preview-free","providerID":"opencode-go","name":"Step 5 Preview Free","compatibility":{"reasoningField":"reasoning_content"},"package":"@opencode/ai/providers/openai-compatible","settings":{"apiKey":"sk-demo-not-real","baseURL":"http://127.0.0.1:48990/v1","provider":"opencode-go"},"capabilities":{"tools":true,"input":["text","image","video"],"output":["text"]},"variants":[{"id":"low","settings":{"reasoningEffort":"low"}}],"time":{"released":1789516800000},"cost":[{"input":0,"output":0,"cache":{"read":0,"write":0}}],"status":"active","enabled":true,"limit":{"context":1000000,"input":1000000,"output":65536}}]}`;
++
++const DEFAULT_MODEL_BODY = JSON.stringify({
++  location: { directory: "/project" },
++  data: JSON.parse(MODELS_BODY).data[0],
++});
++
++const PROVIDERS_BODY = `{"location":{"directory":"/project"},"data":[{"id":"opencode-go","integrationID":"opencode-go","name":"OpenCode Go","activation":"enabled","package":"@opencode/ai/providers/openai-compatible","settings":{"apiKey":"sk-demo-not-real","baseURL":"http://127.0.0.1:48990/v1","provider":"opencode-go"}}]}`;
++
++const layerServerReplying = (bodies: Readonly<Record<string, string | Effect.Effect<string>>>) =>
++  Layer.succeed(
++    HttpClient.HttpClient,
++    HttpClient.make((request) =>
++      Effect.gen(function* () {
++        const path = new URL(request.url).pathname;
++        const recorded = bodies[path];
++        const body = Effect.isEffect(recorded) ? yield* recorded : recorded;
++        return HttpClientResponse.fromWeb(
++          request,
++          new Response(body ?? '{"_tag":"NotFoundError","message":"not recorded"}', {
++            status: body === undefined ? 404 : 200,
++            headers: { "content-type": "application/json" },
++          }),
++        );
++      }),
++    ),
++  );
++
++const openCode2Runtime = {
++  runOpenCodeCommand: () => Effect.succeed({ stdout: "opencode v2.0.18\n", stderr: "", code: 0 }),
++  startOpenCodeServerProcess: ({
++    verify,
++  }: Parameters<OpenCodeRuntime.OpenCodeRuntime["Service"]["startOpenCodeServerProcess"]>[0]) =>
++    Effect.gen(function* () {
++      const url = "http://127.0.0.1:4096";
++      const version = verify ? yield* verify(url) : "2.0.18";
++      return { url, version, isRunning: Effect.succeed(true), exitCode: Effect.never };
++    }),
++  connectToOpenCodeServer: () => Effect.die("unexpected 1.x connect"),
++} as unknown as OpenCodeRuntime.OpenCodeRuntime["Service"];
++
++const noHttp = HttpClient.make(() => Effect.die("unexpected HTTP during lazy client warmup"));
++
++const driverLayer = Layer.mergeAll(
++  IdAllocator.layer,
++  McpProviderSessions.layer,
++  ProviderLatestVersions.layer,
++  TestProviderHost.layer({
++    settings: { ...DEFAULT_SERVER_SETTINGS, enableProviderUpdateChecks: false },
++  }),
++  Layer.succeed(
++    ProviderEventLoggers.ProviderEventLoggers,
++    ProviderEventLoggers.NoOpProviderEventLoggers,
++  ),
++  Layer.succeed(OpenCodeRuntime.OpenCodeRuntime, openCode2Runtime),
++  // Warm the lazy client module once so TestClock tests never race dynamic import transform.
++  Layer.effectDiscard(
++    OpenCode2ClientService.makeLazy.pipe(
++      Effect.flatMap((client) =>
++        client.connect({ baseUrl: "http://127.0.0.1:4096", password: "" }),
++      ),
++      Effect.provideService(HttpClient.HttpClient, noHttp),
++    ),
++  ),
++).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
++
++describe("OpenCode cold-start local hardening", () => {
++  it("exposes only the summary line from OpenCodeRuntimeError.message", () => {
++    const err = new OpenCodeRuntime.OpenCodeRuntimeError({
++      operation: "startOpenCodeServerProcess",
++      detail:
++        "OpenCode server exited before startup completed (code: 1).\n\nstderr:\nENOENT: plugin missing",
++    });
++    assert.strictEqual(err.message, "OpenCode server exited before startup completed (code: 1).");
++
++    const blank = new OpenCodeRuntime.OpenCodeRuntimeError({
++      operation: "model.list",
++      detail: "   \nstderr: noisy dump",
++    });
++    assert.strictEqual(blank.message, "model.list");
++  });
++
++  it.effect(
++    "honors T3CODE_OPENCODE_PROBE_TIMEOUT_MS for slow /api/provider reads in loadOpenCode2Catalog and caps at 20s",
++    () =>
++      Effect.gen(function* () {
++        const runCatalog = (
++          providerReply: string | Effect.Effect<string>,
++          environment: NodeJS.ProcessEnv,
++        ) =>
++          Effect.gen(function* () {
++            const opencode = yield* OpenCode2Client.OpenCode2Client;
++            const { client } = yield* opencode.connect({
++              baseUrl: "http://127.0.0.1:4096",
++              password: "secret",
++            });
++            return yield* loadOpenCode2Catalog(client, "/project", environment);
++          }).pipe(
++            Effect.provide(
++              OpenCode2Client.layer.pipe(
++                Layer.provide(
++                  layerServerReplying({
++                    "/api/model": MODELS_BODY,
++                    "/api/provider": providerReply,
++                  }),
++                ),
++              ),
++            ),
++            Effect.forkChild,
++          );
++
++        // Default 3s bound drops a 5s /api/provider read without failing models.
++        const defaultStarted = yield* Deferred.make<void>();
++        const defaultFiber = yield* runCatalog(
++          Deferred.succeed(defaultStarted, undefined).pipe(
++            Effect.andThen(Effect.as(Effect.sleep("5 seconds"), PROVIDERS_BODY)),
++          ),
++          {},
++        );
++        yield* Deferred.await(defaultStarted);
++        yield* TestClock.adjust(Duration.millis(3_000 - 1));
++        assert.isUndefined(defaultFiber.pollUnsafe());
++        yield* TestClock.adjust(Duration.millis(1));
++        const defaultModels = yield* Fiber.join(defaultFiber);
++        assert.isUndefined(defaultModels[0]?.providerName);
++
++        // Extended override waits for a 5s /api/provider read.
++        const extendedStarted = yield* Deferred.make<void>();
++        const extendedFiber = yield* runCatalog(
++          Deferred.succeed(extendedStarted, undefined).pipe(
++            Effect.andThen(Effect.as(Effect.sleep("5 seconds"), PROVIDERS_BODY)),
++          ),
++          { T3CODE_OPENCODE_PROBE_TIMEOUT_MS: "15000" },
++        );
++        yield* Deferred.await(extendedStarted);
++        yield* TestClock.adjust("5 seconds");
++        const extendedModels = yield* Fiber.join(extendedFiber);
++        assert.strictEqual(extendedModels[0]?.providerName, "OpenCode Go");
++
++        // Overrides above 20s are capped at 20s.
++        const cappedStarted = yield* Deferred.make<void>();
++        const cappedFiber = yield* runCatalog(
++          Deferred.succeed(cappedStarted, undefined).pipe(Effect.andThen(Effect.never)),
++          { T3CODE_OPENCODE_PROBE_TIMEOUT_MS: "60000" },
++        );
++        yield* Deferred.await(cappedStarted);
++        yield* TestClock.adjust(Duration.millis(20_000 - 1));
++        assert.isUndefined(cappedFiber.pollUnsafe());
++        yield* TestClock.adjust(Duration.millis(1));
++        const cappedModels = yield* Fiber.join(cappedFiber);
++        assert.isUndefined(cappedModels[0]?.providerName);
++      }),
++  );
++
++  it.effect.each([
++    { name: "loadOpenCode2Catalog", load: loadOpenCode2Catalog },
++    { name: "loadOpenCode2DirectoryCatalog", load: loadOpenCode2DirectoryCatalog },
++  ])(
++    "bounds /api/model/default against the settle budget, caps at 10s, and ignores host process.env when omitted ($name)",
++    ({ load }) =>
++      Effect.gen(function* () {
++        const runCatalog = (
++          defaultModelReply: string | Effect.Effect<string>,
++          environment?: NodeJS.ProcessEnv,
++        ) =>
++          Effect.gen(function* () {
++            const opencode = yield* OpenCode2Client.OpenCode2Client;
++            const { client } = yield* opencode.connect({
++              baseUrl: "http://127.0.0.1:4096",
++              password: "secret",
++            });
++            return environment === undefined
++              ? yield* load(client, "/project")
++              : yield* load(client, "/project", environment);
++          }).pipe(
++            Effect.provide(
++              OpenCode2Client.layer.pipe(
++                Layer.provide(
++                  layerServerReplying({
++                    "/api/model": MODELS_BODY,
++                    "/api/provider": PROVIDERS_BODY,
++                    "/api/model/default": defaultModelReply,
++                  }),
++                ),
++              ),
++            ),
++            Effect.forkChild,
++          );
++
++        const assertExactBound = (expectedMs: number, environment?: NodeJS.ProcessEnv) =>
++          Effect.gen(function* () {
++            const passStarted = yield* Deferred.make<void>();
++            const passFiber = yield* runCatalog(
++              Deferred.succeed(passStarted, undefined).pipe(
++                Effect.andThen(
++                  Effect.as(Effect.sleep(Duration.millis(expectedMs - 1)), DEFAULT_MODEL_BODY),
++                ),
++              ),
++              environment,
++            );
++            yield* Deferred.await(passStarted);
++            yield* TestClock.adjust(Duration.millis(expectedMs - 1));
++            const passModels = yield* Fiber.join(passFiber);
++            assert.strictEqual(passModels[0]?.isDefault, true);
++
++            const timeoutStarted = yield* Deferred.make<void>();
++            const timeoutFiber = yield* runCatalog(
++              Deferred.succeed(timeoutStarted, undefined).pipe(
++                Effect.andThen(
++                  Effect.as(Effect.sleep(Duration.millis(expectedMs + 1)), DEFAULT_MODEL_BODY),
++                ),
++              ),
++              environment,
++            );
++            yield* Deferred.await(timeoutStarted);
++            yield* TestClock.adjust(Duration.millis(expectedMs - 1));
++            assert.isUndefined(timeoutFiber.pollUnsafe());
++            yield* TestClock.adjust(Duration.millis(1));
++            const timeoutModels = yield* Fiber.join(timeoutFiber);
++            assert.isUndefined(timeoutModels[0]?.isDefault);
++          });
++
++        // Empty env and <= 5s overrides stay at the exact 1000ms upstream default.
++        yield* assertExactBound(1_000, {});
++        yield* assertExactBound(1_000, { T3CODE_OPENCODE_PROBE_TIMEOUT_MS: "5000" });
++
++        // 6000ms -> floor((6000 - 1000) / 2) = 2500ms (2 * 2500 + 250 = 5250 < 6000).
++        yield* assertExactBound(2_500, { T3CODE_OPENCODE_PROBE_TIMEOUT_MS: "6000" });
++
++        // 15000ms -> floor((15000 - 1000) / 2) = 7000ms (2 * 7000 + 250 = 14250 < 15000).
++        yield* assertExactBound(7_000, { T3CODE_OPENCODE_PROBE_TIMEOUT_MS: "15000" });
++
++        // 60000ms -> capped at 10000ms (2 * 10000 + 250 = 20250 < 60000).
++        yield* assertExactBound(10_000, { T3CODE_OPENCODE_PROBE_TIMEOUT_MS: "60000" });
++
++        // Omitting environment stays at 1000ms even when host process.env sets an override.
++        yield* Effect.acquireUseRelease(
++          Effect.sync(() => vi.stubEnv("T3CODE_OPENCODE_PROBE_TIMEOUT_MS", "15000")),
++          () => assertExactBound(1_000),
++          () => Effect.sync(() => vi.unstubAllEnvs()),
++        );
++      }),
++  );
++
++  it.effect(
++    "settles a directory catalog inside the 15s settle budget when /api/model/default hangs",
++    () =>
++      Effect.gen(function* () {
++        const env: NodeJS.ProcessEnv = { T3CODE_OPENCODE_PROBE_TIMEOUT_MS: "15000" };
++        const firstDefaultStarted = yield* Deferred.make<void>();
++        let defaultRequests = 0;
++        const fiber = yield* Effect.gen(function* () {
++          const opencode = yield* OpenCode2Client.OpenCode2Client;
++          const { client } = yield* opencode.connect({
++            baseUrl: "http://127.0.0.1:4096",
++            password: "secret",
++          });
++          return yield* readSettledOpenCode2Catalog(
++            loadOpenCode2DirectoryCatalog(client, "/project", env),
++            env,
++          );
++        }).pipe(
++          Effect.provide(
++            OpenCode2Client.layer.pipe(
++              Layer.provide(
++                layerServerReplying({
++                  "/api/model": MODELS_BODY,
++                  "/api/provider": PROVIDERS_BODY,
++                  "/api/model/default": Effect.suspend(() => {
++                    defaultRequests += 1;
++                    return Deferred.succeed(firstDefaultStarted, undefined).pipe(
++                      Effect.andThen(Effect.never),
++                    );
++                  }),
++                }),
++              ),
++            ),
++          ),
++          Effect.forkChild,
++        );
++
++        // Two 7000ms default-model timeouts + 250ms settle pause = 14250ms (< 15000ms budget).
++        yield* Deferred.await(firstDefaultStarted);
++        yield* TestClock.adjust(Duration.millis(7_000));
++        yield* TestClock.adjust(Duration.millis(250));
++        yield* TestClock.adjust(Duration.millis(7_000 - 1));
++        assert.isUndefined(fiber.pollUnsafe());
++        yield* TestClock.adjust(Duration.millis(1));
++        const settled = yield* Fiber.join(fiber);
++        assert.strictEqual(defaultRequests, 2);
++        assert.strictEqual(Option.getOrThrow(settled).length, 1);
++      }),
++  );
++
++  it.effect(
++    "tags only genuine readServerUsageLimits timeouts via WeakSet and caps overrides at 20s",
++    () =>
++      Effect.gen(function* () {
++        assert.strictEqual(isServerUsageTimeout(undefined), false);
++        const spoofed: ServerProviderUsageLimits = {
++          checkedAt: "2026-12-14T00:00:00.000Z",
++          windows: [],
++          unavailable: {
++            reason: "probeFailed",
++            message: "OpenCode workspace usage request timed out.",
++          },
++        };
++        assert.strictEqual(isServerUsageTimeout(spoofed), false);
++
++        const started = yield* Deferred.make<void>();
++        const hanging = Layer.succeed(
++          HttpClient.HttpClient,
++          HttpClient.mapRequest(
++            HttpClient.make(() =>
++              Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)),
++            ),
++            HttpClientRequest.prependUrl("http://127.0.0.1:4096"),
++          ),
++        );
++        const fiber = yield* readServerUsageLimits("/work", {
++          T3CODE_OPENCODE_PROBE_TIMEOUT_MS: "60000",
++        }).pipe(Effect.provide(hanging), Effect.forkChild);
++        yield* Deferred.await(started);
++        yield* TestClock.adjust(Duration.millis(20_000 - 1));
++        assert.isUndefined(fiber.pollUnsafe());
++        yield* TestClock.adjust(Duration.millis(1));
++        const timedOut = yield* Fiber.join(fiber);
++        assert.strictEqual(isServerUsageTimeout(timedOut), true);
++        assert.strictEqual(
++          timedOut?.unavailable?.message,
++          "OpenCode workspace usage request timed out.",
++        );
++      }),
++  );
++
++  it.layer(driverLayer)("OpenCodeDriver workspace usage fallback & retention", (it) => {
++    it.effect.each([
++      {
++        name: "falls back to Go key when workspace usage times out and usageAccess is true",
++        serverBehavior: "timeout" as const,
++        usageAccess: true,
++        expectGoFallback: true,
++        expectMessage: undefined,
++      },
++      {
++        name: "keeps timeout error when usageAccess is false instead of showing access prompt",
++        serverBehavior: "timeout" as const,
++        usageAccess: false,
++        expectGoFallback: false,
++        expectMessage: "OpenCode workspace usage request timed out.",
++      },
++      {
++        name: "preserves HTTP 401 Console error message without falling back to Go key",
++        serverBehavior: "http401" as const,
++        usageAccess: true,
++        expectGoFallback: false,
++        expectMessage: "Console session expired.",
++      },
++      {
++        name: "reports generic probe failure instead of timeout on malformed 200 usage body",
++        serverBehavior: "malformed" as const,
++        usageAccess: true,
++        expectGoFallback: false,
++        expectMessage: "OpenCode could not read workspace usage.",
++      },
++    ])("$name", ({ serverBehavior, usageAccess, expectGoFallback, expectMessage }) =>
++      Effect.gen(function* () {
++        let goUsageReads = 0;
++        const usageStarted = yield* Deferred.make<void>();
++        const server = HttpClient.make((request) => {
++          if (request.url === "https://opencode.ai/zen/go/v1/usage") {
++            goUsageReads += 1;
++            const window = { percent: 25, resetsAt: "2026-11-01T00:00:00.000Z" };
++            return Effect.succeed(
++              HttpClientResponse.fromWeb(
++                request,
++                Response.json({ usage: { rolling: window, weekly: window, monthly: window } }),
++              ),
++            );
++          }
++          const path = new URL(request.url).pathname;
++          if (path === "/api/experimental/usage/limits") {
++            if (serverBehavior === "timeout") {
++              return Deferred.succeed(usageStarted, undefined).pipe(Effect.andThen(Effect.never));
++            }
++            if (serverBehavior === "malformed") {
++              return Deferred.succeed(usageStarted, undefined).pipe(
++                Effect.as(
++                  HttpClientResponse.fromWeb(
++                    request,
++                    new Response('{"unexpected":true}', {
++                      status: 200,
++                      headers: { "content-type": "application/json" },
++                    }),
++                  ),
++                ),
++              );
++            }
++            return Deferred.succeed(usageStarted, undefined).pipe(
++              Effect.as(
++                HttpClientResponse.fromWeb(
++                  request,
++                  Response.json({ message: "Console session expired." }, { status: 401 }),
++                ),
++              ),
++            );
++          }
++          const body =
++            path === "/api/info"
++              ? JSON.parse(OPENCODE_2_RESPONSES["/api/info"].body)
++              : { location: { directory: "/work" }, data: [] };
++          return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(body)));
++        });
++        const instance = yield* OpenCodeDriver.create({
++          instanceId: ProviderInstanceId.make("opencode-usage-fallback"),
++          usageAccess: Effect.succeed(usageAccess),
++          displayName: undefined,
++          environment: [
++            {
++              name: "OPENCODE_AUTH_CONTENT",
++              sensitive: true,
++              value: JSON.stringify({ "opencode-go": { type: "api", key: "test-go-key" } }),
++            },
++            { name: "OPENCODE_API_KEY", sensitive: true, value: "" },
++            { name: "T3CODE_OPENCODE_PROBE_TIMEOUT_MS", sensitive: false, value: "" },
++          ],
++          enabled: true,
++          config: OpenCodeDriver.defaultConfig(),
++        }).pipe(
++          Effect.provide(
++            TestProviderHost.layer({
++              settings: { ...DEFAULT_SERVER_SETTINGS, enableProviderUpdateChecks: false },
++            }),
++          ),
++          Effect.provideService(HttpClient.HttpClient, server),
++        );
++        const initial = yield* instance.snapshot.streamChanges.pipe(
++          Stream.filter((entry) => entry.usageLimits !== undefined),
++          Stream.take(1),
++          Stream.runCollect,
++          Effect.forkChild,
++        );
++        yield* Deferred.await(usageStarted);
++        yield* TestClock.adjust("6 seconds");
++        const [snapshot] = Array.from(yield* Fiber.join(initial));
++        if (expectGoFallback) {
++          assert.strictEqual(snapshot?.usageLimits?.unavailable, undefined);
++          assert.strictEqual(snapshot?.usageLimits?.windows.length, 3);
++          assert.strictEqual(goUsageReads, 1);
++          assert.isUndefined(workspaceUsage.get(snapshot!.usageLimits!));
++        } else {
++          assert.strictEqual(snapshot?.usageLimits?.needsUsageAccess, undefined);
++          assert.strictEqual(snapshot?.usageLimits?.unavailable?.reason, "probeFailed");
++          assert.strictEqual(snapshot?.usageLimits?.unavailable?.message, expectMessage);
++          assert.strictEqual(goUsageReads, 0);
++        }
++      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
++    );
++
++    it.effect.each([
++      { label: "with usageAccess enabled", usageAccess: true },
++      { label: "with usageAccess disabled", usageAccess: false },
++    ] as const)(
++      "preserves Zen-only workspaceUsage association and credentialFingerprint ($label)",
++      ({ usageAccess }) =>
++        Effect.gen(function* () {
++          let goUsageReads = 0;
++          const usageStarted = yield* Deferred.make<void>();
++          const goWindow = { percent: 33, resetsAt: "2026-11-01T00:00:00.000Z" };
++          const server = HttpClient.make((request) => {
++            if (request.url === "https://opencode.ai/zen/go/v1/usage") {
++              goUsageReads += 1;
++              return Effect.succeed(
++                HttpClientResponse.fromWeb(
++                  request,
++                  Response.json({
++                    usage: { rolling: goWindow, weekly: goWindow, monthly: goWindow },
++                  }),
++                ),
++              );
++            }
++            const path = new URL(request.url).pathname;
++            if (path === "/api/experimental/usage/limits") {
++              return Deferred.succeed(usageStarted, undefined).pipe(
++                Effect.as(
++                  HttpClientResponse.fromWeb(
++                    request,
++                    Response.json({
++                      location: { directory: "/work" },
++                      data: {
++                        workspace: {
++                          id: "ws_zen",
++                          name: "Zen Workspace",
++                          usageURL: "https://opencode.ai/console",
++                        },
++                        budgets: [],
++                      },
++                    }),
++                  ),
++                ),
++              );
++            }
++            const body =
++              path === "/api/info"
++                ? JSON.parse(OPENCODE_2_RESPONSES["/api/info"].body)
++                : { location: { directory: "/work" }, data: [] };
++            return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(body)));
++          });
++          const instance = yield* OpenCodeDriver.create({
++            instanceId: ProviderInstanceId.make("opencode-zen-workspace"),
++            usageAccess: Effect.succeed(usageAccess),
++            displayName: undefined,
++            environment: [
++              {
++                name: "OPENCODE_AUTH_CONTENT",
++                sensitive: true,
++                value: JSON.stringify({ "opencode-go": { type: "api", key: "test-go-key" } }),
++              },
++              { name: "OPENCODE_API_KEY", sensitive: true, value: "" },
++              { name: "T3CODE_OPENCODE_PROBE_TIMEOUT_MS", sensitive: false, value: "" },
++            ],
++            enabled: true,
++            config: OpenCodeDriver.defaultConfig(),
++          }).pipe(
++            Effect.provide(
++              TestProviderHost.layer({
++                settings: { ...DEFAULT_SERVER_SETTINGS, enableProviderUpdateChecks: false },
++              }),
++            ),
++            Effect.provideService(HttpClient.HttpClient, server),
++          );
++          const initial = yield* instance.snapshot.streamChanges.pipe(
++            Stream.filter((entry) => entry.usageLimits !== undefined),
++            Stream.take(1),
++            Stream.runCollect,
++            Effect.forkChild,
++          );
++          yield* Deferred.await(usageStarted);
++          yield* TestClock.adjust("5 seconds");
++          const [snapshot] = Array.from(yield* Fiber.join(initial));
++          const usageLimits = snapshot?.usageLimits;
++          assert.isDefined(usageLimits);
++          if (usageAccess) {
++            assert.strictEqual(goUsageReads, 1);
++            assert.strictEqual(usageLimits?.windows.length, 3);
++            assert.strictEqual(
++              workspaceUsage.get(usageLimits!)?.credentialFingerprint,
++              "workspace:ws_zen",
++            );
++          } else {
++            assert.strictEqual(goUsageReads, 0);
++            assert.strictEqual(usageLimits?.needsUsageAccess, true);
++            assert.strictEqual(usageLimits?.credentialFingerprint, "workspace:ws_zen");
++          }
++        }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
++    );
++
++    it.effect(
++      "retains previously published workspace limits instead of falling back to the local Go key on a later timeout",
++      () =>
++        Effect.gen(function* () {
++          let goUsageReads = 0;
++          let timeoutUsageReads = false;
++          let workspacePercent = 88;
++          let usageStarted = yield* Deferred.make<void>();
++          const goWindow = { percent: 25, resetsAt: "2026-11-01T00:00:00.000Z" };
++          const server = HttpClient.make((request) => {
++            if (request.url === "https://opencode.ai/zen/go/v1/usage") {
++              goUsageReads += 1;
++              return Effect.succeed(
++                HttpClientResponse.fromWeb(
++                  request,
++                  Response.json({
++                    usage: { rolling: goWindow, weekly: goWindow, monthly: goWindow },
++                  }),
++                ),
++              );
++            }
++            const path = new URL(request.url).pathname;
++            if (path === "/api/experimental/usage/limits") {
++              return Deferred.succeed(usageStarted, undefined).pipe(
++                Effect.andThen(
++                  timeoutUsageReads
++                    ? Effect.never
++                    : Effect.sync(() => {
++                        const workspaceMeter = {
++                          percent: workspacePercent,
++                          limited: false,
++                          resetsAt: Date.parse("2026-12-07T00:00:00Z"),
++                        };
++                        return HttpClientResponse.fromWeb(
++                          request,
++                          Response.json({
++                            location: { directory: "/work" },
++                            data: {
++                              workspace: {
++                                id: "ws_live",
++                                name: "Workspace",
++                                usageURL: "https://opencode.ai/console",
++                              },
++                              go: {
++                                rolling: workspaceMeter,
++                                weekly: workspaceMeter,
++                                monthly: workspaceMeter,
++                              },
++                              budgets: [],
++                            },
++                          }),
++                        );
++                      }),
++                ),
++              );
++            }
++            const body =
++              path === "/api/info"
++                ? JSON.parse(OPENCODE_2_RESPONSES["/api/info"].body)
++                : { location: { directory: "/work" }, data: [] };
++            return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(body)));
++          });
++          const instance = yield* OpenCodeDriver.create({
++            instanceId: ProviderInstanceId.make("opencode-retain-workspace-limits"),
++            usageAccess: Effect.succeed(true),
++            displayName: undefined,
++            environment: [
++              {
++                name: "OPENCODE_AUTH_CONTENT",
++                sensitive: true,
++                value: JSON.stringify({ "opencode-go": { type: "api", key: "test-go-key" } }),
++              },
++              { name: "OPENCODE_API_KEY", sensitive: true, value: "" },
++              { name: "T3CODE_OPENCODE_PROBE_TIMEOUT_MS", sensitive: false, value: "" },
++            ],
++            enabled: true,
++            config: OpenCodeDriver.defaultConfig(),
++          }).pipe(
++            Effect.provide(
++              TestProviderHost.layer({
++                settings: { ...DEFAULT_SERVER_SETTINGS, enableProviderUpdateChecks: false },
++              }),
++            ),
++            Effect.provideService(HttpClient.HttpClient, server),
++          );
++          const initial = yield* instance.snapshot.streamChanges.pipe(
++            Stream.filter((entry) => (entry.usageLimits?.windows.length ?? 0) > 0),
++            Stream.take(1),
++            Stream.runCollect,
++            Effect.forkChild,
++          );
++          yield* Deferred.await(usageStarted);
++          yield* TestClock.adjust("5 seconds");
++          const [firstSnapshot] = Array.from(yield* Fiber.join(initial));
++          assert.strictEqual(firstSnapshot?.usageLimits?.windows[0]?.usedPercent, 88);
++          assert.strictEqual(goUsageReads, 0);
++
++          usageStarted = yield* Deferred.make<void>();
++          timeoutUsageReads = true;
++          const refreshFiber = yield* instance.snapshot.refresh.pipe(Effect.forkChild);
++          yield* Deferred.await(usageStarted);
++          yield* TestClock.adjust("6 seconds");
++          yield* Fiber.join(refreshFiber);
++
++          const afterTimeout = yield* instance.snapshot.getSnapshot;
++          assert.strictEqual(goUsageReads, 0);
++          assert.strictEqual(afterTimeout.usageLimits?.windows[0]?.usedPercent, 88);
++
++          // Once workspace limits recover to a new reading, subsequent timeouts keep the newer reading.
++          usageStarted = yield* Deferred.make<void>();
++          timeoutUsageReads = false;
++          workspacePercent = 42;
++          const recoveryRefresh = yield* instance.snapshot.refresh.pipe(Effect.forkChild);
++          yield* Deferred.await(usageStarted);
++          yield* TestClock.adjust("6 seconds");
++          yield* Fiber.join(recoveryRefresh);
++          assert.strictEqual(
++            (yield* instance.snapshot.getSnapshot).usageLimits?.windows[0]?.usedPercent,
++            42,
++          );
++
++          usageStarted = yield* Deferred.make<void>();
++          timeoutUsageReads = true;
++          const secondRefresh = yield* instance.snapshot.refresh.pipe(Effect.forkChild);
++          yield* Deferred.await(usageStarted);
++          yield* TestClock.adjust("6 seconds");
++          yield* Fiber.join(secondRefresh);
++          assert.strictEqual(goUsageReads, 0);
++          assert.strictEqual(
++            (yield* instance.snapshot.getSnapshot).usageLimits?.windows[0]?.usedPercent,
++            42,
++          );
++        }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
++    );
++
++    it.effect.each([
++      {
++        name: "recovers Console workspace limits on the ~5m retry after initial cold-start Go fallback",
++        recoveryMode: "workspace" as const,
++      },
++      {
++        name: "stops ~5m workspace usage retries once Console responds authoritatively with no workspace",
++        recoveryMode: "no-workspace" as const,
++      },
++    ])("$name", ({ recoveryMode }) =>
++      Effect.gen(function* () {
++        let goUsageReads = 0;
++        let serverUsageCalls = 0;
++        let modelReads = 0;
++        let mode: "timeout" | "workspace" | "no-workspace" = "timeout";
++        let usageStarted = yield* Deferred.make<void>();
++        const goWindow = { percent: 25, resetsAt: "2026-11-01T00:00:00.000Z" };
++        const workspaceMeter = {
++          percent: 88,
++          limited: false,
++          resetsAt: Date.parse("2026-12-07T00:00:00Z"),
++        };
++        const server = HttpClient.make((request) => {
++          if (request.url === "https://opencode.ai/zen/go/v1/usage") {
++            goUsageReads += 1;
++            return Effect.succeed(
++              HttpClientResponse.fromWeb(
++                request,
++                Response.json({
++                  usage: { rolling: goWindow, weekly: goWindow, monthly: goWindow },
++                }),
++              ),
++            );
++          }
++          const path = new URL(request.url).pathname;
++          if (path === "/api/model") {
++            modelReads += 1;
++          }
++          if (path === "/api/experimental/usage/limits") {
++            serverUsageCalls += 1;
++            return Deferred.succeed(usageStarted, undefined).pipe(
++              Effect.andThen(
++                mode === "timeout"
++                  ? Effect.never
++                  : Effect.succeed(
++                      HttpClientResponse.fromWeb(
++                        request,
++                        Response.json(
++                          mode === "workspace"
++                            ? {
++                                location: { directory: "/work" },
++                                data: {
++                                  workspace: {
++                                    id: "ws_recovered",
++                                    name: "Recovered Workspace",
++                                    usageURL: "https://opencode.ai/console",
++                                  },
++                                  go: {
++                                    rolling: workspaceMeter,
++                                    weekly: workspaceMeter,
++                                    monthly: workspaceMeter,
++                                  },
++                                  budgets: [],
++                                },
++                              }
++                            : { location: { directory: "/work" }, data: null },
++                        ),
++                      ),
++                    ),
++              ),
++            );
++          }
++          const body =
++            path === "/api/info"
++              ? JSON.parse(OPENCODE_2_RESPONSES["/api/info"].body)
++              : path === "/api/model"
++                ? JSON.parse(MODELS_BODY)
++                : { location: { directory: "/work" }, data: [] };
++          return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(body)));
++        });
++        const instance = yield* OpenCodeDriver.create({
++          instanceId: ProviderInstanceId.make("opencode-usage-5m-retry"),
++          usageAccess: Effect.succeed(true),
++          displayName: undefined,
++          environment: [
++            {
++              name: "OPENCODE_AUTH_CONTENT",
++              sensitive: true,
++              value: JSON.stringify({ "opencode-go": { type: "api", key: "test-go-key" } }),
++            },
++            { name: "OPENCODE_API_KEY", sensitive: true, value: "" },
++            { name: "T3CODE_OPENCODE_PROBE_TIMEOUT_MS", sensitive: false, value: "" },
++          ],
++          enabled: true,
++          config: OpenCodeDriver.defaultConfig(),
++        }).pipe(
++          Effect.provide(
++            TestProviderHost.layer({
++              settings: { ...DEFAULT_SERVER_SETTINGS, enableProviderUpdateChecks: false },
++            }),
++          ),
++          Effect.provideService(HttpClient.HttpClient, server),
++        );
++
++        const initial = yield* instance.snapshot.streamChanges.pipe(
++          Stream.filter((entry) => entry.status === "ready" && entry.usageLimits !== undefined),
++          Stream.take(1),
++          Stream.runCollect,
++          Effect.forkChild,
++        );
++        yield* Deferred.await(usageStarted);
++        yield* TestClock.adjust("6 seconds");
++        const [initialSnapshot] = Array.from(yield* Fiber.join(initial));
++        assert.strictEqual(initialSnapshot?.status, "ready");
++        assert.strictEqual(initialSnapshot?.usageLimits?.unavailable, undefined);
++        assert.strictEqual(initialSnapshot?.usageLimits?.windows[0]?.usedPercent, 25);
++        assert.strictEqual(goUsageReads, 1);
++        assert.strictEqual(serverUsageCalls, 1);
++        const modelReadsAfterInit = modelReads;
++
++        // Flip server to healthy recovery mode and advance 5 minutes (no manual refresh).
++        usageStarted = yield* Deferred.make<void>();
++        mode = recoveryMode;
++        const nextUpdate = yield* instance.snapshot.streamChanges.pipe(
++          Stream.filter(
++            (entry) => entry.usageLimits?.checkedAt !== initialSnapshot?.usageLimits?.checkedAt,
++          ),
++          Stream.take(1),
++          Stream.runCollect,
++          Effect.forkChild,
++        );
++        yield* TestClock.adjust("5 minutes");
++        yield* Deferred.await(usageStarted);
++        const [recoveredSnapshot] = Array.from(yield* Fiber.join(nextUpdate));
++
++        assert.strictEqual(serverUsageCalls, 2);
++        assert.strictEqual(modelReads, modelReadsAfterInit);
++        if (recoveryMode === "workspace") {
++          assert.strictEqual(recoveredSnapshot?.usageLimits?.windows[0]?.usedPercent, 88);
++          assert.strictEqual(
++            recoveredSnapshot?.usageLimits?.credentialFingerprint,
++            "workspace:ws_recovered",
++          );
++          assert.strictEqual(goUsageReads, 1);
++        } else {
++          assert.strictEqual(recoveredSnapshot?.usageLimits?.windows[0]?.usedPercent, 25);
++          assert.strictEqual(goUsageReads, 2);
++        }
++
++        // Once Console responded authoritatively, no further periodic retries run.
++        yield* TestClock.adjust("15 minutes");
++        assert.strictEqual(serverUsageCalls, 2);
++      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
++    );
++
++    it.effect.each([
++      {
++        name: "keeps retrying after transient HTTP 500 failure following local Go fallback until workspace limits succeed",
++        transientFailure: "http500" as const,
++      },
++      {
++        name: "keeps retrying after transient connection error (Effect.catch) following local Go fallback until workspace limits succeed",
++        transientFailure: "connectionError" as const,
++      },
++    ])("$name", ({ transientFailure }) =>
++      Effect.gen(function* () {
++        let goUsageReads = 0;
++        let serverUsageCalls = 0;
++        let serverRunning = true;
++        let failNextStart = false;
++        let mode: "timeout" | "http500" | "workspace" = "timeout";
++        let usageStarted = yield* Deferred.make<void>();
++        let failedStartAttempted = yield* Deferred.make<void>();
++        const goWindow = { percent: 25, resetsAt: "2026-11-01T00:00:00.000Z" };
++        const workspaceMeter = {
++          percent: 88,
++          limited: false,
++          resetsAt: Date.parse("2026-12-07T00:00:00Z"),
++        };
++        const runtime = {
++          runOpenCodeCommand: () =>
++            Effect.succeed({ stdout: "opencode v2.0.18\n", stderr: "", code: 0 }),
++          startOpenCodeServerProcess: ({
++            verify,
++          }: Parameters<
++            OpenCodeRuntime.OpenCodeRuntime["Service"]["startOpenCodeServerProcess"]
++          >[0]) =>
++            Effect.gen(function* () {
++              if (failNextStart) {
++                yield* Deferred.succeed(failedStartAttempted, undefined);
++                return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
++                  operation: "startOpenCodeServerProcess",
++                  detail: "transient server restart failure",
++                });
++              }
++              const url = "http://127.0.0.1:4096";
++              const version = verify ? yield* verify(url) : "2.0.18";
++              return {
++                url,
++                version,
++                isRunning: Effect.sync(() => serverRunning),
++                exitCode: Effect.never,
++              };
++            }),
++          connectToOpenCodeServer: () => Effect.die("unexpected 1.x connect"),
++        } as unknown as OpenCodeRuntime.OpenCodeRuntime["Service"];
++
++        const server = HttpClient.make((request) => {
++          if (request.url === "https://opencode.ai/zen/go/v1/usage") {
++            goUsageReads += 1;
++            return Effect.succeed(
++              HttpClientResponse.fromWeb(
++                request,
++                Response.json({
++                  usage: { rolling: goWindow, weekly: goWindow, monthly: goWindow },
++                }),
++              ),
++            );
++          }
++          const path = new URL(request.url).pathname;
++          if (path === "/api/experimental/usage/limits") {
++            serverUsageCalls += 1;
++            if (mode === "timeout") {
++              return Deferred.succeed(usageStarted, undefined).pipe(Effect.andThen(Effect.never));
++            }
++            if (mode === "http500") {
++              return Deferred.succeed(usageStarted, undefined).pipe(
++                Effect.as(
++                  HttpClientResponse.fromWeb(
++                    request,
++                    Response.json({ message: "Upstream Console unavailable." }, { status: 500 }),
++                  ),
++                ),
++              );
++            }
++            return Deferred.succeed(usageStarted, undefined).pipe(
++              Effect.as(
++                HttpClientResponse.fromWeb(
++                  request,
++                  Response.json({
++                    location: { directory: "/work" },
++                    data: {
++                      workspace: {
++                        id: "ws_recovered_after_500",
++                        name: "Recovered Workspace",
++                        usageURL: "https://opencode.ai/console",
++                      },
++                      go: {
++                        rolling: workspaceMeter,
++                        weekly: workspaceMeter,
++                        monthly: workspaceMeter,
++                      },
++                      budgets: [],
++                    },
++                  }),
++                ),
++              ),
++            );
++          }
++          const body =
++            path === "/api/info"
++              ? JSON.parse(OPENCODE_2_RESPONSES["/api/info"].body)
++              : path === "/api/model"
++                ? JSON.parse(MODELS_BODY)
++                : { location: { directory: "/work" }, data: [] };
++          return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(body)));
++        });
++
++        const instance = yield* OpenCodeDriver.create({
++          instanceId: ProviderInstanceId.make(`opencode-usage-retry-${transientFailure}`),
++          usageAccess: Effect.succeed(true),
++          displayName: undefined,
++          environment: [
++            {
++              name: "OPENCODE_AUTH_CONTENT",
++              sensitive: true,
++              value: JSON.stringify({ "opencode-go": { type: "api", key: "test-go-key" } }),
++            },
++            { name: "OPENCODE_API_KEY", sensitive: true, value: "" },
++            { name: "T3CODE_OPENCODE_PROBE_TIMEOUT_MS", sensitive: false, value: "" },
++          ],
++          enabled: true,
++          config: OpenCodeDriver.defaultConfig(),
++        }).pipe(
++          Effect.provide(
++            TestProviderHost.layer({
++              settings: { ...DEFAULT_SERVER_SETTINGS, enableProviderUpdateChecks: false },
++            }),
++          ),
++          Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, runtime),
++          Effect.provideService(HttpClient.HttpClient, server),
++        );
++
++        // 1. Cold-start timeout falls back to healthy local Go usage limits.
++        const initial = yield* instance.snapshot.streamChanges.pipe(
++          Stream.filter((entry) => entry.status === "ready" && entry.usageLimits !== undefined),
++          Stream.take(1),
++          Stream.runCollect,
++          Effect.forkChild,
++        );
++        yield* Deferred.await(usageStarted);
++        yield* TestClock.adjust("6 seconds");
++        const [initialSnapshot] = Array.from(yield* Fiber.join(initial));
++        assert.strictEqual(initialSnapshot?.status, "ready");
++        assert.strictEqual(initialSnapshot?.usageLimits?.unavailable, undefined);
++        assert.strictEqual(initialSnapshot?.usageLimits?.windows[0]?.usedPercent, 25);
++        assert.strictEqual(goUsageReads, 1);
++        assert.strictEqual(serverUsageCalls, 1);
++
++        // 2. First ~5m retry hits transient failure (HTTP 500 or Effect.catch connection error):
++        //    healthy Go fallback is retained, AND retry loop remains active.
++        usageStarted = yield* Deferred.make<void>();
++        failedStartAttempted = yield* Deferred.make<void>();
++        if (transientFailure === "http500") {
++          mode = "http500";
++        } else {
++          serverRunning = false;
++          failNextStart = true;
++        }
++        yield* TestClock.adjust("5 minutes");
++        if (transientFailure === "http500") {
++          yield* Deferred.await(usageStarted);
++          assert.strictEqual(serverUsageCalls, 2);
++        } else {
++          yield* Deferred.await(failedStartAttempted);
++          assert.strictEqual(serverUsageCalls, 1);
++        }
++        const afterTransient = yield* instance.snapshot.getSnapshot;
++        assert.strictEqual(afterTransient.usageLimits?.unavailable, undefined);
++        assert.strictEqual(afterTransient.usageLimits?.windows[0]?.usedPercent, 25);
++        assert.strictEqual(goUsageReads, 1);
++
++        // 3. Subsequent ~5m retry recovers Console workspace limits cleanly without manual refresh.
++        usageStarted = yield* Deferred.make<void>();
++        serverRunning = true;
++        failNextStart = false;
++        mode = "workspace";
++        const recovered = yield* instance.snapshot.streamChanges.pipe(
++          Stream.filter(
++            (entry) =>
++              entry.usageLimits?.credentialFingerprint === "workspace:ws_recovered_after_500",
++          ),
++          Stream.take(1),
++          Stream.runCollect,
++          Effect.forkChild,
++        );
++        yield* TestClock.adjust("5 minutes");
++        yield* Deferred.await(usageStarted);
++        const [recoveredSnapshot] = Array.from(yield* Fiber.join(recovered));
++        assert.strictEqual(recoveredSnapshot?.usageLimits?.unavailable, undefined);
++        assert.strictEqual(recoveredSnapshot?.usageLimits?.windows[0]?.usedPercent, 88);
++        assert.strictEqual(
++          recoveredSnapshot?.usageLimits?.credentialFingerprint,
++          "workspace:ws_recovered_after_500",
++        );
++        assert.strictEqual(goUsageReads, 1);
++        const expectedCallsAfterRecovery = transientFailure === "http500" ? 3 : 2;
++        assert.strictEqual(serverUsageCalls, expectedCallsAfterRecovery);
++
++        // 4. Once Console responded authoritatively with workspace limits, no further retries run.
++        yield* TestClock.adjust("15 minutes");
++        assert.strictEqual(serverUsageCalls, expectedCallsAfterRecovery);
++      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
++    );
++  });
++});
+diff --git a/packages/provider-opencode/src/server/v2/OpenCode2Client.ts b/packages/provider-opencode/src/server/v2/OpenCode2Client.ts
+index 8b3e30024e..f70d092ee7 100644
+--- a/packages/provider-opencode/src/server/v2/OpenCode2Client.ts
++++ b/packages/provider-opencode/src/server/v2/OpenCode2Client.ts
+@@ -212,8 +212,8 @@ export const make: Effect.Effect<OpenCode2Client["Service"], never, HttpClient.H
+           Effect.provideService(HttpClient.HttpClient, fillCompactionRecents(authenticated)),
+           Effect.map((client) => ({
+             client,
+-            usageLimits: (directory) =>
+-              readServerUsageLimits(directory).pipe(
++            usageLimits: (directory, environment) =>
++              readServerUsageLimits(directory, environment).pipe(
+                 Effect.provideService(
+                   HttpClient.HttpClient,
+                   HttpClient.mapRequest(authenticated, HttpClientRequest.prependUrl(baseUrl)),
+diff --git a/packages/provider-opencode/src/server/v2/OpenCode2ClientService.ts b/packages/provider-opencode/src/server/v2/OpenCode2ClientService.ts
+index 75f0297f4b..38bece8b3a 100644
+--- a/packages/provider-opencode/src/server/v2/OpenCode2ClientService.ts
++++ b/packages/provider-opencode/src/server/v2/OpenCode2ClientService.ts
+@@ -95,6 +95,7 @@ export interface OpenCode2Api {
+   readonly client: OpenCodeClient;
+   readonly usageLimits: (
+     directory: string | undefined,
++    environment?: NodeJS.ProcessEnv,
+   ) => Effect.Effect<ServerProviderUsageLimits | undefined>;
+   readonly shellJobs?: (
+     sessionID: string,
+diff --git a/packages/provider-opencode/src/server/v2/usageLimits.ts b/packages/provider-opencode/src/server/v2/usageLimits.ts
+index 29356b87a9..46962e6f42 100644
+--- a/packages/provider-opencode/src/server/v2/usageLimits.ts
++++ b/packages/provider-opencode/src/server/v2/usageLimits.ts
+@@ -1,4 +1,5 @@
+-import type { ServerProviderUsageWindow } from "@t3tools/contracts";
++import type { ServerProviderUsageLimits, ServerProviderUsageWindow } from "@t3tools/contracts";
++import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
+ import {
+   clampPercent,
+   makeUnavailableUsageLimits,
+@@ -63,6 +64,15 @@ const Providers = Schema.Struct({
+ 
+ const ErrorBody = Schema.Struct({ message: Schema.String });
+ const probeFailedMessage = "OpenCode could not read workspace usage.";
++const serverUsageTimeoutMessage = "OpenCode workspace usage request timed out.";
++const timedOutServerUsageLimits = new WeakSet<ServerProviderUsageLimits>();
++
++export const isServerUsageTimeout = (limits: ServerProviderUsageLimits | undefined): boolean =>
++  limits !== undefined && timedOutServerUsageLimits.has(limits);
++// Keep default health checks fast (5s), while allowing cold-boot overrides up to 20s
++// (covering OpenCode's own 15s upstream usage fetch without blocking checkProvider for 60s).
++const SERVER_USAGE_LIMITS_TIMEOUT_MS = 5_000;
++const SERVER_USAGE_LIMITS_MAX_TIMEOUT_MS = 20_000;
+ 
+ const resetTime = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
+ const budgetPercent = (spent: number, limit: number) =>
+@@ -71,6 +81,7 @@ const budgetPercent = (spent: number, limit: number) =>
+ /** Undefined alone permits the legacy credential reader; null data is authoritative. */
+ export const readServerUsageLimits = Effect.fn("OpenCode2Client.usageLimits")(function* (
+   directory: string | undefined,
++  environment?: NodeJS.ProcessEnv,
+ ) {
+   const checkedAt = DateTime.formatIso(yield* DateTime.now);
+   const options =
+@@ -199,7 +210,21 @@ export const readServerUsageLimits = Effect.fn("OpenCode2Client.usageLimits")(fu
+       ...externalUsage,
+     };
+   }).pipe(
+-    Effect.timeout("5 seconds"),
++    Effect.timeoutOrElse({
++      duration: Math.min(
++        SERVER_USAGE_LIMITS_MAX_TIMEOUT_MS,
++        resolveProviderProbeTimeoutMs("opencode", SERVER_USAGE_LIMITS_TIMEOUT_MS, environment),
++      ),
++      orElse: () => {
++        const limits = makeUnavailableUsageLimits({
++          checkedAt,
++          reason: "probeFailed",
++          message: serverUsageTimeoutMessage,
++        });
++        timedOutServerUsageLimits.add(limits);
++        return Effect.succeed(limits);
++      },
++    }),
+     Effect.orElseSucceed(() =>
+       makeUnavailableUsageLimits({
+         checkedAt,
