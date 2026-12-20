@@ -95,6 +95,7 @@ export interface OpenCode2Api {
   readonly client: OpenCodeClient;
   readonly usageLimits: (
     directory: string | undefined,
+    environment?: NodeJS.ProcessEnv,
   ) => Effect.Effect<ServerProviderUsageLimits | undefined>;
   readonly shellJobs?: (
     sessionID: string,

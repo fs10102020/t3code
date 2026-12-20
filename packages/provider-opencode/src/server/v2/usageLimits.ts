@@ -1,4 +1,5 @@
-import type { ServerProviderUsageWindow } from "@t3tools/contracts";
+import type { ServerProviderUsageLimits, ServerProviderUsageWindow } from "@t3tools/contracts";
+import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import {
   clampPercent,
   makeUnavailableUsageLimits,
@@ -63,6 +64,15 @@ const Providers = Schema.Struct({
 
 const ErrorBody = Schema.Struct({ message: Schema.String });
 const probeFailedMessage = "OpenCode could not read workspace usage.";
+const serverUsageTimeoutMessage = "OpenCode workspace usage request timed out.";
+const timedOutServerUsageLimits = new WeakSet<ServerProviderUsageLimits>();
+
+export const isServerUsageTimeout = (limits: ServerProviderUsageLimits | undefined): boolean =>
+  limits !== undefined && timedOutServerUsageLimits.has(limits);
+// Keep default health checks fast (5s), while allowing cold-boot overrides up to 20s
+// (covering OpenCode's own 15s upstream usage fetch without blocking checkProvider for 60s).
+const SERVER_USAGE_LIMITS_TIMEOUT_MS = 5_000;
+const SERVER_USAGE_LIMITS_MAX_TIMEOUT_MS = 20_000;
 
 const resetTime = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const budgetPercent = (spent: number, limit: number) =>
@@ -71,6 +81,7 @@ const budgetPercent = (spent: number, limit: number) =>
 /** Undefined alone permits the legacy credential reader; null data is authoritative. */
 export const readServerUsageLimits = Effect.fn("OpenCode2Client.usageLimits")(function* (
   directory: string | undefined,
+  environment?: NodeJS.ProcessEnv,
 ) {
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
   const options =
@@ -199,7 +210,21 @@ export const readServerUsageLimits = Effect.fn("OpenCode2Client.usageLimits")(fu
       ...externalUsage,
     };
   }).pipe(
-    Effect.timeout("5 seconds"),
+    Effect.timeoutOrElse({
+      duration: Math.min(
+        SERVER_USAGE_LIMITS_MAX_TIMEOUT_MS,
+        resolveProviderProbeTimeoutMs("opencode", SERVER_USAGE_LIMITS_TIMEOUT_MS, environment),
+      ),
+      orElse: () => {
+        const limits = makeUnavailableUsageLimits({
+          checkedAt,
+          reason: "probeFailed",
+          message: serverUsageTimeoutMessage,
+        });
+        timedOutServerUsageLimits.add(limits);
+        return Effect.succeed(limits);
+      },
+    }),
     Effect.orElseSucceed(() =>
       makeUnavailableUsageLimits({
         checkedAt,
