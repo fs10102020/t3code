@@ -296,15 +296,15 @@ scrub_secrets = backends.scrub_secrets
 
 
 def _scrub_obj(val: Any) -> Any:
-    """Recursively scrub secrets from all strings inside report/telemetry structures."""
+    """Recursively strip terminal controls BEFORE scrubbing secrets across report/telemetry structures."""
     if isinstance(val, str):
-        return scrub_secrets(val)
+        return scrub_secrets(ledger_lib.strip_terminal_controls(val))
     if isinstance(val, list):
         return [_scrub_obj(v) for v in val]
     if isinstance(val, tuple):
         return tuple(_scrub_obj(v) for v in val)
     if isinstance(val, dict):
-        return {k: _scrub_obj(v) for k, v in val.items()}
+        return {(_scrub_obj(k) if isinstance(k, str) else k): _scrub_obj(v) for k, v in val.items()}
     return val
 
 
@@ -1295,7 +1295,7 @@ def preflight_agy(
 
 def preflight_claude() -> tuple[bool, dict[str, Any]]:
     st, detail = backends.preflight_backend(
-        {"backend": "claude", "model": "claude-opus-5-5", "effort": "xhigh"},
+        {"backend": "claude", "model": "claude-opus-5-6", "effort": "xhigh"},
         cache_dir=CACHE_DIR,
         run_cmd_fn=run_cmd,
     )
@@ -3420,8 +3420,8 @@ def _format_md_inline(
     max_len: int = MAX_BASELINE_TSC_MSG_CHARS,
     escape_md: bool = True,
 ) -> str:
-    """Collapse newlines, escape backslashes/HTML/Markdown syntax, scrub secrets, and cap length."""
-    clean = scrub_secrets(str(text))
+    """Collapse newlines, strip terminal escapes before scrubbing secrets, escape Markdown, and cap length."""
+    clean = scrub_secrets(ledger_lib.strip_terminal_controls(str(text)))
     clean = re.sub(r"[\r\n]+", " | ", clean)
     clean = re.sub(r"\s+", " ", clean).strip()
     if escape_md:
@@ -8068,7 +8068,7 @@ def _resolve_reviewer_candidates(
             {
                 "backend": "claude",
                 "provider_family": "anthropic",
-                "model": str(config.get("reviewer_model") or "claude-opus-5-5"),
+                "model": str(config.get("reviewer_model") or "claude-opus-5-6"),
                 "effort": str(config.get("reviewer_effort") or "xhigh"),
                 "timeout_s": 300,
                 "enabled": True,
@@ -8436,16 +8436,18 @@ def gate_i1_infra_scope_and_security(
     allowed_files: list[str],
     max_changed_lines: int = 200,
     max_changed_files: int = 2,
+    deadline_monotonic: float | None = None,
 ) -> tuple[bool, list[str], str, dict[str, Any]]:
     """Verify strict allowlist, diff size cap, zero symlinks/new/deleted files, security rules, and `node --check`."""
     violations: list[str] = []
+    deadline_exceeded = False
     effective_allow = [f for f in allowed_files if f in INFRA_ALLOWLIST_FILES]
     allow_set = set(effective_allow)
 
     # Check untracked / unexpected files or symlinks
     rc_st, st_out, _ = run_cmd(git_wt_cmd(staging_dir, "status", "--porcelain"), timeout=15)
     if rc_st != 0:
-        return False, ["git status failed in infra staging dir"], "", {}
+        return False, ["git status failed in infra staging dir"], "", {"deadline_exceeded": False}
     for line in st_out.splitlines():
         if line.startswith("?? "):
             violations.append(f"forbidden new/untracked file in infra staging: {line[3:].strip()}")
@@ -8530,12 +8532,22 @@ def gate_i1_infra_scope_and_security(
         if not target_f.is_file() or target_f.is_symlink():
             continue
         if rel.endswith((".mjs", ".js", ".cjs")):
+            ast_budget = remaining_budget(deadline_monotonic, float(INFRA_AST_GUARD_TIMEOUT_S), min_s=0.0)
+            if ast_budget <= 0:
+                deadline_exceeded = True
+                violations.append(f"{rel}: soft deadline exceeded before ast_test_guard --check-infra")
+                break
+            ast_clamped = deadline_monotonic is not None and ast_budget < float(INFRA_AST_GUARD_TIMEOUT_S)
             is_ro = Path(rel).name in INFRA_READONLY_FILES
             ast_cmd = ["node", str(AST_GUARD_SCRIPT), "--check-infra", str(target_f)]
             if is_ro:
                 ast_cmd.append("--readonly")
-            rc_ast, out_ast, err_ast = run_cmd(ast_cmd, timeout=INFRA_AST_GUARD_TIMEOUT_S, kill_pg=True)
+            rc_ast, out_ast, err_ast = run_cmd(ast_cmd, timeout=ast_budget, kill_pg=True)
             if rc_ast != 0:
+                if rc_ast == 124 and (ast_clamped or _is_deadline_timeout(rc_ast, deadline_monotonic)):
+                    deadline_exceeded = True
+                    violations.append(f"{rel}: soft deadline exceeded during ast_test_guard --check-infra (rc={rc_ast})")
+                    break
                 try:
                     ast_parsed = json.loads(out_ast)
                     raw_viols = ast_parsed.get("violations") if isinstance(ast_parsed, dict) else None
@@ -8545,6 +8557,12 @@ def gate_i1_infra_scope_and_security(
                 for av in ast_viols:
                     violations.append(f"{rel}: introduces forbidden infra pattern (AST): {av}")
 
+        chk_budget = remaining_budget(deadline_monotonic, 20.0, min_s=0.0)
+        if chk_budget <= 0:
+            deadline_exceeded = True
+            violations.append(f"{rel}: soft deadline exceeded before node --check")
+            break
+        chk_clamped = deadline_monotonic is not None and chk_budget < 20.0
         chk_cmd = build_bwrap_cmd(
             ["node", "--check", str(target_f)],
             cwd=staging_dir,
@@ -8552,9 +8570,13 @@ def gate_i1_infra_scope_and_security(
             hide_pkg_dir=True,
             allow_network=False,
         )
-        rc_c, out_c, err_c = run_cmd(chk_cmd, timeout=20, kill_pg=True)
+        rc_c, out_c, err_c = run_cmd(chk_cmd, timeout=chk_budget, kill_pg=True)
         if rc_c != 0:
-            violations.append(f"node --check failed on {rel}: {(err_c or out_c).strip()[:300]}")
+            chk_dl = rc_c == 124 and (chk_clamped or _is_deadline_timeout(rc_c, deadline_monotonic))
+            if chk_dl:
+                deadline_exceeded = True
+            prefix = "soft deadline exceeded: " if chk_dl else ""
+            violations.append(f"{prefix}node --check failed on {rel}: {(err_c or out_c).strip()[:300]}")
 
     summary = {
         "files": parsed["files"],
@@ -8562,6 +8584,7 @@ def gate_i1_infra_scope_and_security(
         "added_lines": parsed["added_count"],
         "removed_lines": parsed["removed_count"],
         "total_changed": parsed["total_changed"],
+        "deadline_exceeded": deadline_exceeded,
     }
     return len(violations) == 0, violations, cand_diff, summary
 
@@ -10390,6 +10413,246 @@ def ensure_autofix_deps(wt: Path, *, need_desktop: bool = False) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _clean_diag_text(text: str) -> str:
+    """Strip ANSI/OSC/C0/C1 control sequences BEFORE scrubbing secrets so split tokens are redacted completely."""
+    return re.sub(r"\s+", " ", scrub_secrets(ledger_lib.strip_terminal_controls(str(text or "")))).strip()
+
+
+def _diag_val_to_str(val: Any) -> str:
+    """Recursively strip controls & scrub secrets BEFORE str()/json.dumps() so escapes aren't literalized."""
+    if val is None or val == "":
+        return ""
+    scrubbed = _scrub_obj(val)
+    if isinstance(scrubbed, str):
+        return scrubbed
+    return json.dumps(
+        scrubbed,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        default=lambda x: _clean_diag_text(str(x)),
+    )
+
+
+def _extract_envelope_error(obj: dict[str, Any]) -> str:
+    """Extract error message across agy, claude, codex, and hermes JSON envelope schemas."""
+    if not isinstance(obj, dict):
+        return ""
+    raw_err = obj.get("error")
+    if isinstance(raw_err, dict):
+        for k in ("message", "detail", "error"):
+            v = raw_err.get(k)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+        if raw_err:
+            return _diag_val_to_str(raw_err)
+    elif isinstance(raw_err, list) and raw_err:
+        return _diag_val_to_str(raw_err)
+    elif isinstance(raw_err, str) and raw_err.strip():
+        return raw_err.strip()
+    raw_msg = obj.get("message")
+    if isinstance(raw_msg, str) and raw_msg.strip():
+        return raw_msg.strip()
+    if obj.get("is_error") or obj.get("isError"):
+        raw_res = obj.get("result")
+        if isinstance(raw_res, str) and raw_res.strip():
+            return raw_res.strip()
+    return ""
+
+
+def _format_healer_error_detail(tail: str, meta: dict[str, Any] | None = None) -> str:
+    """Extract clean, scrubbed, control-stripped error diagnostics from healer envelope/meta."""
+    envelope = meta.get("envelope") if isinstance(meta, dict) and isinstance(meta.get("envelope"), dict) else {}
+    rc = meta.get("rc") if isinstance(meta, dict) else None
+    rc_int = rc if isinstance(rc, int) and not isinstance(rc, bool) else None
+
+    env_err = _clean_diag_text(_extract_envelope_error(envelope))
+    fin_reason = _clean_diag_text(_diag_val_to_str(envelope.get("finished_reason")))
+    schema_errs = envelope.get("_schema_errors")
+
+    if not env_err and tail:
+        stripped_tail = tail.strip()
+        parsed_obj: dict[str, Any] | None = None
+        if stripped_tail.startswith("{"):
+            try:
+                cand = json.loads(stripped_tail)
+                if isinstance(cand, dict):
+                    parsed_obj = cand
+            except Exception:
+                pass
+        if parsed_obj is None:
+            for line in reversed(stripped_tail.splitlines()):
+                ls = line.strip()
+                if ls.startswith("{") and ls.endswith("}"):
+                    try:
+                        cand = json.loads(ls)
+                        if isinstance(cand, dict) and _extract_envelope_error(cand):
+                            parsed_obj = cand
+                            break
+                    except Exception:
+                        continue
+        if parsed_obj is not None:
+            env_err = _clean_diag_text(_extract_envelope_error(parsed_obj))
+            if not fin_reason:
+                fin_reason = _clean_diag_text(_diag_val_to_str(parsed_obj.get("finished_reason")))
+        elif stripped_tail.startswith("{"):
+            m_err = re.search(r'"error"\s*:\s*"((?:[^"\\]|\\.)*)"', stripped_tail)
+            if m_err:
+                try:
+                    raw_e = json.loads(f'"{m_err.group(1)}"')
+                except Exception:
+                    raw_e = m_err.group(1)
+                env_err = _clean_diag_text(str(raw_e))
+
+    def _with_timeout_prefix(msg: str) -> str:
+        if rc_int == 124 and "timed out" not in msg.lower() and "timeout" not in msg.lower():
+            return f"timed out: {msg}" if msg else "timed out"
+        return msg
+
+    if env_err:
+        parts = [_with_timeout_prefix(env_err)]
+        if rc_int is not None and rc_int != 0 and f"rc={rc_int}" not in env_err and f"exited {rc_int}" not in env_err:
+            parts.append(f"(rc={rc_int})")
+        if fin_reason and fin_reason.lower() not in env_err.lower():
+            parts.append(f"[{fin_reason}]")
+        return _clean_diag_text(" ".join(parts))[:600]
+
+    if isinstance(schema_errs, list) and schema_errs:
+        detail = "; ".join(
+            cleaned
+            for e in schema_errs[:4]
+            if (cleaned := _clean_diag_text(_diag_val_to_str(e)))
+        )
+        if detail:
+            return _clean_diag_text(f"schema validation failed: {detail}")[:600]
+
+    clean_tail = _clean_diag_text(tail or "")
+    if clean_tail:
+        prefixed = _with_timeout_prefix(clean_tail)
+        if rc_int == 124 and "rc=124" not in prefixed and "exited 124" not in prefixed:
+            prefixed = f"{prefixed} (rc=124)"
+        return _clean_diag_text(prefixed)[:600]
+    if rc_int == 124:
+        return "timed out (rc=124)"
+    if rc_int is not None and rc_int != 0:
+        return f"healer exited with rc={rc_int}"
+    return "healer failed with empty output"
+
+
+def _make_hop_record(
+    backend: str,
+    model: str,
+    outcome: str,
+    *,
+    elapsed_s: float | None = None,
+    rc: int | None = None,
+    summary: str | None = None,
+    gates: dict[str, Any] | None = None,
+    violations: list[str] | None = None,
+) -> dict[str, Any]:
+    hop: dict[str, Any] = {
+        "backend": backend,
+        "model": model,
+        "outcome": outcome,
+    }
+    if elapsed_s is not None:
+        hop["elapsed_s"] = elapsed_s
+    if isinstance(rc, int) and not isinstance(rc, bool):
+        hop["rc"] = rc
+    if summary:
+        clean_sum = _clean_diag_text(str(summary))
+        if clean_sum:
+            hop["summary"] = clean_sum[:300]
+    if isinstance(gates, dict) and gates:
+        hop["gates"] = {
+            str(k): ("skipped" if v == "skipped" or v is None else bool(v))
+            for k, v in gates.items()
+        }
+    if isinstance(violations, list) and violations:
+        clean_viols = [
+            _clean_diag_text(str(v))[:240]
+            for v in violations[:6]
+            if str(v).strip()
+        ]
+        if clean_viols:
+            hop["violations"] = clean_viols
+    return hop
+
+
+def _summarize_preflight_detail(pf_det: dict[str, Any] | None) -> str:
+    if not isinstance(pf_det, dict):
+        return ""
+    detail = _clean_diag_text(str(pf_det.get("detail") or ""))
+    step = _clean_diag_text(str(pf_det.get("step") or ""))
+    http_st = pf_det.get("http_status")
+    rc_val = pf_det.get("rc")
+    extras: list[str] = []
+    if isinstance(http_st, int) and not isinstance(http_st, bool):
+        extras.append(f"HTTP {http_st}")
+    if isinstance(rc_val, int) and not isinstance(rc_val, bool) and rc_val != 0:
+        extras.append(f"rc={rc_val}")
+    body = detail
+    if extras:
+        extra_s = ", ".join(extras)
+        body = f"{extra_s}; {body}" if body and extra_s.lower() not in body.lower() else (body or extra_s)
+    if body and step and step.lower() not in body.lower():
+        return f"{step}: {body}"[:240]
+    if body:
+        return body[:240]
+    if step:
+        return step[:240]
+    return ""
+
+
+def _log_hop_outcome(target_id: str, hop: dict[str, Any]) -> None:
+    hb = hop.get("backend", "?")
+    hm = hop.get("model", "?")
+    out = hop.get("outcome", "?")
+    meta_parts: list[str] = []
+    if hop.get("elapsed_s") is not None:
+        meta_parts.append(f"{hop['elapsed_s']}s")
+    if hop.get("rc") is not None:
+        meta_parts.append(f"rc={hop['rc']}")
+    gates = hop.get("gates")
+    if isinstance(gates, dict):
+        failed_g = [str(k) for k, v in gates.items() if v is False]
+        if failed_g:
+            meta_parts.append(f"failed_gates={','.join(failed_g)}")
+    meta_str = f" ({', '.join(meta_parts)})" if meta_parts else ""
+    detail = ""
+    viols = hop.get("violations")
+    if isinstance(viols, list) and viols:
+        detail = f" — {_clean_diag_text(str(viols[0]))[:220]}"
+    elif hop.get("summary"):
+        detail = f" — {_clean_diag_text(str(hop['summary']))[:220]}"
+    _safe_print(
+        f"[t3-patches-autofix] {target_id}: {hb}/{hm} -> {out}{meta_str}{detail}",
+        flush=True,
+    )
+
+
+def _build_skipped_report_item(
+    ledger: AutofixLedger,
+    target_commit: str,
+    target_id: str,
+    target_rev: str,
+    reason: str,
+    *,
+    target_kind: str,
+) -> dict[str, Any]:
+    item: dict[str, Any] = {"id": target_id, "status": "skipped", "summary": reason}
+    _, prev = ledger._lookup_entry(target_commit, target_id, target_rev, target_kind=target_kind)
+    if isinstance(prev, dict):
+        if prev.get("status"):
+            item["prior_status"] = str(prev["status"])
+        if prev.get("summary"):
+            item["prior_summary"] = _clean_diag_text(str(prev["summary"]))[:500]
+        if prev.get("report_path"):
+            item["prior_report_path"] = str(prev["report_path"])
+        if isinstance(prev.get("backends_tried"), list) and prev["backends_tried"]:
+            item["prior_backends_tried"] = copy.deepcopy(prev["backends_tried"])
+    return item
+
+
 def invoke_healer(
     *,
     backend: str,
@@ -10407,8 +10670,10 @@ def invoke_healer(
     extra_ro_binds: list[Path] | None = None,
     worktree_ro: bool = False,
     hide_pkg_dir: bool = False,
+    meta_out: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any] | None, str]:
-    remaining = int(deadline_monotonic - time.monotonic())
+    t_start = time.monotonic()
+    remaining = int(deadline_monotonic - t_start)
     if remaining < 60:
         return "deferred_unstarted", None, "soft deadline reached before invoking healer"
 
@@ -10421,10 +10686,12 @@ def invoke_healer(
                 (e for e in ledger_lib.DEFAULT_HEALER_CHAIN if e["backend"] == backend),
                 ledger_lib.DEFAULT_HEALER_CHAIN[0],
             )
-    cap_s = int(entry.get("timeout_s") or config.get("agy_print_timeout_s", 600))
-    timeout_s = min(cap_s, max(60, remaining - 45))
+    cap_s = int(entry.get("timeout_s") or config.get("agy_print_timeout_s", 480))
+    clamped_budget_s = max(60, remaining - 45)
+    clamped_by_deadline = clamped_budget_s < cap_s
+    timeout_s = min(cap_s, clamped_budget_s)
 
-    st, payload, tail, _meta = backends.run_healer_in_bwrap(
+    st, payload, tail, meta = backends.run_healer_in_bwrap(
         entry,
         work_dir=work_dir or wt,
         wt=wt,
@@ -10440,9 +10707,74 @@ def invoke_healer(
         hide_pkg_dir=hide_pkg_dir,
         run_cmd_fn=run_cmd,
     )
-    if st == "timeout" and remaining_budget(deadline_monotonic, 60.0, min_s=0.0) <= 1.0:
-        return "deferred_deadline", payload, f"soft deadline exceeded during healer: {tail}"
-    return st, payload, tail
+    t_end = time.monotonic()
+    elapsed_s = max(0.0, t_end - t_start)
+    rem_after = deadline_monotonic - t_end
+
+    if meta_out is not None and isinstance(meta, dict):
+        meta_out.clear()
+        meta_out.update(meta)
+
+    clean_tail = _format_healer_error_detail(tail, meta) if st != "ok" else tail
+    if st == "timeout" and (
+        (clamped_by_deadline and (elapsed_s >= timeout_s * 0.85 or rem_after <= 60.0))
+        or rem_after <= 0.0
+    ):
+        clamp_note = f" (budget clamped to {timeout_s}s/{cap_s}s)" if clamped_by_deadline else ""
+        return (
+            "deferred_deadline",
+            payload,
+            _clean_diag_text(f"soft deadline exceeded during healer{clamp_note}: {clean_tail}"),
+        )
+    return st, payload, clean_tail
+
+
+def _render_backends_tried_md(lines: list[str], hops: list[Any], *, heading: str = "Backends tried") -> None:
+    valid_hops = [h for h in hops if isinstance(h, dict)]
+    if not valid_hops:
+        return
+    lines.append(f"- **{heading}:**")
+    for idx, hop in enumerate(valid_hops, 1):
+        hb = _format_md_inline(str(hop.get("backend", "?")), max_len=60, escape_md=False).replace("`", "'")
+        hm = _format_md_inline(str(hop.get("model", "?")), max_len=120, escape_md=False).replace("`", "'")
+        out = _format_md_inline(str(hop.get("outcome", "?")), max_len=80, escape_md=False).replace("`", "'")
+        meta_bits: list[str] = []
+        if hop.get("elapsed_s") is not None:
+            meta_bits.append(f"{hop['elapsed_s']}s")
+        if hop.get("rc") is not None:
+            meta_bits.append(f"rc={hop['rc']}")
+        gates = hop.get("gates")
+        if isinstance(gates, dict) and gates:
+            failed_g = [str(k) for k, v in gates.items() if v is False]
+            if failed_g:
+                meta_bits.append(f"failed gates: {', '.join(failed_g)}")
+            elif all(v is True for v in gates.values()):
+                meta_bits.append("all gates passed")
+        meta_str = f" ({'; '.join(meta_bits)})" if meta_bits else ""
+        sum_str = ""
+        if hop.get("summary"):
+            sum_str = f": {_format_md_inline(str(hop['summary']), max_len=350, escape_md=True)}"
+        lines.append(f"  - #{idx} `{hb}/{hm}` -> `{out}`{meta_str}{sum_str}")
+        viols = hop.get("violations")
+        if isinstance(viols, list):
+            for v in viols[:6]:
+                if str(v).strip():
+                    lines.append(f"    - {_format_md_inline(str(v), max_len=300, escape_md=True)}")
+
+
+def _render_prior_context_md(lines: list[str], item: dict[str, Any]) -> None:
+    if item.get("prior_status"):
+        ps = _format_md_inline(str(item["prior_status"]), max_len=80, escape_md=False).replace("`", "'")
+        lines.append(f"- **Prior attempt status:** `{ps}`")
+    if item.get("prior_summary"):
+        lines.append(
+            f"- **Prior attempt summary:** {_format_md_inline(str(item['prior_summary']), max_len=500, escape_md=True)}"
+        )
+    if item.get("prior_report_path"):
+        rp = _format_md_inline(str(item["prior_report_path"]), max_len=400, escape_md=False).replace("`", "'")
+        lines.append(f"- **Prior report:** `{rp}`")
+    if isinstance(item.get("prior_backends_tried"), list) and item["prior_backends_tried"]:
+        _render_backends_tried_md(lines, item["prior_backends_tried"], heading="Prior attempts")
 
 
 # ---------------------------------------------------------------------------
@@ -10500,6 +10832,9 @@ def write_audit_report(
                 lines.append(f"- **Summary:** {_format_md_inline(str(item['summary']), max_len=1500, escape_md=True)}")
             if item.get("backend"):
                 lines.append(f"- **Healer:** `{item.get('backend')}/{item.get('model')}`")
+            if item.get("backends_tried"):
+                _render_backends_tried_md(lines, item["backends_tried"])
+            _render_prior_context_md(lines, item)
             if item.get("backup_id"):
                 lines.append(f"- **Backup ID:** `{item['backup_id']}`")
             if item.get("gates"):
@@ -10529,7 +10864,8 @@ def write_audit_report(
             if item.get("backend"):
                 lines.append(f"- **Healer:** `{item.get('backend')}/{item.get('model')}`")
             if item.get("backends_tried"):
-                lines.append(f"- **Backends tried:** `{json.dumps(item['backends_tried'])[:400]}`")
+                _render_backends_tried_md(lines, item["backends_tried"])
+            _render_prior_context_md(lines, item)
             if item.get("backup_id"):
                 lines.append(f"- **Backup ID:** `{item['backup_id']}`")
             if item.get("gates"):
@@ -10932,7 +11268,15 @@ def cmd_status(as_json: bool = False) -> int:
             backups.sort(reverse=True)
             backups = backups[:10]
 
-    latest_report = read_json_dict_if_exists(REPORTS_DIR / "latest.json")
+    latest_report_raw = ledger_lib._read_regular_file_nofollow(REPORTS_DIR / "latest.json")
+    latest_report: dict[str, Any] = {}
+    if latest_report_raw is not None:
+        try:
+            parsed_lr = json.loads(latest_report_raw.decode("utf-8"))
+            if isinstance(parsed_lr, dict):
+                latest_report = _scrub_obj(parsed_lr)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            latest_report = {}
     healer_chain_summary = [
         f"{e['backend']}/{e['model']}" for e in (cfg.get("healer_chain") or []) if e.get("enabled", True)
     ]
@@ -10994,20 +11338,35 @@ def cmd_status(as_json: bool = False) -> int:
     if af_lock:
         extra = ""
         if af_lock.get("current_target"):
-            extra = f" | {af_lock.get('target_kind', 'patch')}:{af_lock.get('current_target')} via {af_lock.get('backend', '?')}/{af_lock.get('model', '?')} ({af_lock.get('phase', '?')})"
-        _safe_print(f"  Active lock: PID {af_lock.get('pid')} ({af_lock.get('mode')}, since {af_lock.get('started_at')}){extra}")
+            extra = (
+                f" | {_clean_diag_text(str(af_lock.get('target_kind', 'patch')))}:"
+                f"{_clean_diag_text(str(af_lock.get('current_target')))} via "
+                f"{_clean_diag_text(str(af_lock.get('backend', '?')))}/"
+                f"{_clean_diag_text(str(af_lock.get('model', '?')))} "
+                f"({_clean_diag_text(str(af_lock.get('phase', '?')))})"
+            )
+        _safe_print(
+            f"  Active lock: PID {_clean_diag_text(str(af_lock.get('pid')))} "
+            f"({_clean_diag_text(str(af_lock.get('mode')))}, since {_clean_diag_text(str(af_lock.get('started_at')))}){extra}"
+        )
     if overrides:
         _safe_print(f"  Active PR conflict overrides ({len(overrides)}):")
         for ov in overrides:
-            _safe_print(f"    - {ov.get('id')} (for PR head {str(ov.get('for_pr_head_oid') or '?')[:10]}, target {ov.get('target_version')})")
+            _safe_print(
+                f"    - {_clean_diag_text(str(ov.get('id')))} "
+                f"(for PR head {_clean_diag_text(str(ov.get('for_pr_head_oid') or '?'))[:10]}, "
+                f"target {_clean_diag_text(str(ov.get('target_version')))})"
+            )
     if backups:
-        _safe_print(f"  Latest backup: {backups[0]} ({len(backups)} shown)")
+        _safe_print(f"  Latest backup: {_clean_diag_text(str(backups[0]))} ({len(backups)} shown)")
     if backups_error:
-        _safe_print(f"  Backups error:  {backups_error}")
+        _safe_print(f"  Backups error:  {_clean_diag_text(str(backups_error))}")
     if payload["latest_report_summary"]:
         lr = payload["latest_report_summary"]
         _safe_print(
-            f"  Latest report: {lr['overall_status']} [{lr['target_kind']}] on {lr['target_version']} ({lr['finished_at']}) -> {lr['report_md']}"
+            f"  Latest report: {_clean_diag_text(str(lr['overall_status']))} "
+            f"[{_clean_diag_text(str(lr['target_kind']))}] on {_clean_diag_text(str(lr['target_version']))} "
+            f"({_clean_diag_text(str(lr['finished_at']))}) -> {_clean_diag_text(str(lr['report_md']))}"
         )
     return 0
 
@@ -11515,20 +11874,34 @@ def _check_infra_preflight(pkg_dir: Path, installed_asar: Path, wt: Path) -> tup
         return True, ""
     if rc in (124, 127):
         # Transient timeout or missing binary is inconclusive — never fabricate a bogus infra target or block patches.
-        return True, f"inconclusive (rc={rc}): {(err or out).strip()[-400:]}"
-    return False, (err or out).strip()[-1200:]
+        return True, f"inconclusive (rc={rc}): {scrub_secrets((err or out).strip())[-400:]}"
+    return False, scrub_secrets((err or out).strip())[-1200:]
 
 
 def _is_soft_deadline_message(
     *msgs: str,
     deadline_monotonic: float | None = None,
 ) -> bool:
-    if any("soft deadline exceeded" in (m or "").lower() for m in msgs):
-        return True
-    if deadline_monotonic is not None and remaining_budget(deadline_monotonic, 60.0, min_s=0.0) <= 1.0:
+    if deadline_monotonic is None:
+        return False
+    near_deadline = (deadline_monotonic - time.monotonic()) <= 120.0
+    if near_deadline:
+        for m in msgs:
+            if "soft deadline exceeded" in (m or "").lower():
+                return True
+    if remaining_budget(deadline_monotonic, 60.0, min_s=0.0) <= 1.0:
         if any(_TIMEOUT_MSG_RE.search(m or "") for m in msgs):
             return True
     return False
+
+
+def _has_preflight_transient_hops(hops: list[dict[str, Any]]) -> bool:
+    return any(
+        str(h.get("outcome") or "").strip().lower()
+        in ("preflight:deferred_offline", "preflight:quota_exhausted", "preflight:auth_failed")
+        for h in hops
+        if isinstance(h, dict)
+    )
 
 
 def _classify_non_healed_chain_outcome(
@@ -11541,9 +11914,10 @@ def _classify_non_healed_chain_outcome(
         "tamper_abort",
         "concurrent_modification",
         "deferred_deadline",
-        "deferred_unstarted",
         "deferred_infra_blocked",
     ):
+        return current_status
+    if current_status == "deferred_unstarted" and not _has_preflight_transient_hops(backends_tried):
         return current_status
 
     raw_outcomes = [str(h.get("outcome") or "").strip().lower() for h in backends_tried if isinstance(h, dict)]
@@ -11558,6 +11932,8 @@ def _classify_non_healed_chain_outcome(
         if all(o in transient_set for o in norm_outcomes):
             if any(o == "deferred_offline" for o in norm_outcomes) or all(o == "unavailable" for o in norm_outcomes):
                 return "deferred_offline"
+            if any(o == "auth_failed" for o in norm_outcomes) and not any(o == "quota_exhausted" for o in norm_outcomes):
+                return "auth_failed"
             return "quota_exhausted"
 
     if norm_outcomes and all(o in transient_set for o in norm_outcomes):
@@ -11565,6 +11941,8 @@ def _classify_non_healed_chain_outcome(
             o == "unavailable" for o in norm_outcomes
         ):
             return "deferred_offline"
+        if any(o == "auth_failed" for o in norm_outcomes) and not any(o == "quota_exhausted" for o in norm_outcomes):
+            return "auth_failed"
         return "quota_exhausted"
 
     return current_status
@@ -11635,7 +12013,7 @@ def run_autofix(args: argparse.Namespace) -> int:
 
     retrigger_sync = False
     run_start_monotonic = time.monotonic()
-    soft_deadline_s = int(config.get("soft_deadline_s", 22 * 60))
+    soft_deadline_s = int(config.get("soft_deadline_s", ledger_lib.DEFAULT_AUTOFIX_CONFIG["soft_deadline_s"]))
     soft_deadline = run_start_monotonic + soft_deadline_s
     run_started_at = now_iso()
     ledger = AutofixLedger(LEDGER_FILE, config, read_only=bool(args.dry_run))
@@ -11856,6 +12234,13 @@ def run_autofix(args: argparse.Namespace) -> int:
                     flush=True,
                 )
             elif not ebc_ok:
+                clean_ebc_err = _clean_diag_text(ebc_err)
+                first_err_line = clean_ebc_err[:240]
+                _safe_print(
+                    f"[t3-patches-autofix] Infra preflight failed (extract-build-config.mjs --check): "
+                    f"{first_err_line or 'non-zero exit'}; prepending infra:extract-build-config.mjs.",
+                    flush=True,
+                )
                 infra_hashes_now = compute_infra_hashes(pkg_dir)
                 ebc_rev = infra_hashes_now.get("extract-build-config.mjs") or infra_hashes_now.get("build-server.mjs") or "unknown"
                 req_infra_targets.append(
@@ -11867,7 +12252,7 @@ def run_autofix(args: argparse.Namespace) -> int:
                         "script_path": str(pkg_dir / "extract-build-config.mjs"),
                         "allowed_files": list(eff_cfg_infra_allowed),
                         "reproduced_on_clean_base": True,
-                        "error_tail": ebc_err,
+                        "error_tail": clean_ebc_err,
                     }
                 )
                 overall_target_kind = "mixed" if req_patch_map else "infra"
@@ -11896,7 +12281,9 @@ def run_autofix(args: argparse.Namespace) -> int:
                 eligible_infra_targets.append(it)
                 eligible_targets.append(it)
             else:
-                infra_reports.append({"id": iid, "status": "skipped", "summary": reason_e})
+                infra_reports.append(
+                    _build_skipped_report_item(ledger, target_commit, iid, live_irev, reason_e, target_kind="infra")
+                )
 
         eligible_patch_ids: list[str] = []
         for p in enabled_patches:
@@ -11922,7 +12309,11 @@ def run_autofix(args: argparse.Namespace) -> int:
                     {**req_patch_map[pid], "target_kind": "patch", "id": pid, "rev": patch_revs[pid]}
                 )
             else:
-                patch_reports.append({"id": pid, "status": "skipped", "summary": reason_e})
+                patch_reports.append(
+                    _build_skipped_report_item(
+                        ledger, target_commit, pid, patch_revs[pid], reason_e, target_kind="patch"
+                    )
+                )
 
         if not eligible_infra_targets and not eligible_patch_ids:
             _safe_print("[t3-patches-autofix] All targeted items already attempted or ineligible in ledger.", flush=True)
@@ -11961,7 +12352,7 @@ def run_autofix(args: argparse.Namespace) -> int:
         enabled_healer_chain = [e for e in config["healer_chain"] if e.get("enabled", True)]
         fallback_outcomes = {str(x).strip().lower() for x in (config.get("healer_fallback_on") or []) if str(x).strip()}
         max_backends_per_target = max(1, int(config.get("max_healer_backends_per_target", 3)))
-        max_tries_per_backend = 1 + max(0, int(config.get("max_healer_retries_per_backend", 1)))
+        max_tries_per_backend = 1 + max(0, int(config.get("max_healer_retries_per_backend", 0)))
 
         tamper_before = TamperSnapshot.capture(watch_dirs)
         manifest_live = copy.deepcopy(manifest)
@@ -12121,6 +12512,7 @@ def run_autofix(args: argparse.Namespace) -> int:
             retry_feedback = ""
             chain_used_count = 0
             infra_llm_attempts = 0
+            last_should_fallback = False
 
             try:
                 for chain_idx, h_entry in enumerate(enabled_healer_chain):
@@ -12128,16 +12520,38 @@ def run_autofix(args: argparse.Namespace) -> int:
                         break
                     if time.monotonic() >= soft_deadline - 90:
                         if infra_llm_attempts == 0:
-                            infra_final_status = "deferred_unstarted"
+                            if not _has_preflight_transient_hops(infra_backends_tried):
+                                infra_final_status = "deferred_unstarted"
+                                infra_termination_reason = "soft_deadline"
+                                infra_item = {"id": iid, "status": "deferred_unstarted", "summary": "soft deadline reached"}
+                        elif (
+                            last_should_fallback
+                            and chain_used_count < max_backends_per_target
+                            and infra_final_status not in ("quota_exhausted", "auth_failed", "deferred_offline")
+                        ):
+                            infra_final_status = "deferred_deadline"
                             infra_termination_reason = "soft_deadline"
-                            infra_item = {"id": iid, "status": "deferred_unstarted", "summary": "soft deadline reached"}
+                            prev_sum = str(infra_item.get("summary") or "").strip()
+                            dl_note = f"soft deadline reached before trying fallback backend {h_entry['backend']}/{h_entry['model']}"
+                            infra_item["status"] = "deferred_deadline"
+                            infra_item["summary"] = f"{dl_note} (last attempt: {prev_sum})"[:500] if prev_sum else dl_note
+                            _safe_print(
+                                f"[t3-patches-autofix] Soft deadline reached for {iid} before fallback "
+                                f"{h_entry['backend']}/{h_entry['model']}; deferring as deferred_deadline.",
+                                flush=True,
+                            )
                         break
 
                     hb = h_entry["backend"]
                     hm = h_entry["model"]
                     pf_st, pf_det = _get_preflight(h_entry)
                     if pf_st != "ok":
-                        hop = {"backend": hb, "model": hm, "outcome": f"preflight:{pf_st}"}
+                        hop = _make_hop_record(
+                            hb,
+                            hm,
+                            f"preflight:{pf_st}",
+                            summary=_summarize_preflight_detail(pf_det),
+                        )
                         infra_backends_tried.append(hop)
                         healer_chain_used.append(hop)
                         _safe_print(f"[t3-patches-autofix] Skipping {hb}/{hm} for {iid} (preflight: {pf_st})", flush=True)
@@ -12150,9 +12564,21 @@ def run_autofix(args: argparse.Namespace) -> int:
                     for attempt_idx in range(max_tries_per_backend):
                         if time.monotonic() >= soft_deadline - 90:
                             if infra_llm_attempts == 0:
-                                infra_final_status = "deferred_unstarted"
+                                if not _has_preflight_transient_hops(infra_backends_tried):
+                                    infra_final_status = "deferred_unstarted"
+                                    infra_termination_reason = "soft_deadline"
+                                    infra_item = {"id": iid, "status": "deferred_unstarted", "summary": "soft deadline reached"}
+                            elif infra_final_status not in ("quota_exhausted", "auth_failed", "deferred_offline"):
+                                infra_final_status = "deferred_deadline"
                                 infra_termination_reason = "soft_deadline"
-                                infra_item = {"id": iid, "status": "deferred_unstarted", "summary": "soft deadline reached"}
+                                prev_sum = str(infra_item.get("summary") or "").strip()
+                                dl_note = f"soft deadline reached before retry attempt {attempt_idx + 1}/{max_tries_per_backend} on {hb}/{hm}"
+                                infra_item["status"] = "deferred_deadline"
+                                infra_item["summary"] = f"{dl_note} (last attempt: {prev_sum})"[:500] if prev_sum else dl_note
+                                _safe_print(
+                                    f"[t3-patches-autofix] Soft deadline reached for {iid} before retry on {hb}/{hm}; deferring as deferred_deadline.",
+                                    flush=True,
+                                )
                             break
                         cap_ok, cap_reason = _check_live_llm_cap()
                         if not cap_ok:
@@ -12161,6 +12587,22 @@ def run_autofix(args: argparse.Namespace) -> int:
                                 infra_final_status = "deferred_unstarted"
                                 infra_termination_reason = "patch_cap_24h"
                                 infra_item = {"id": iid, "status": "deferred_unstarted", "summary": cap_reason}
+                            elif (last_should_fallback or attempt_idx > 0) and infra_final_status not in (
+                                "quota_exhausted",
+                                "auth_failed",
+                                "deferred_offline",
+                            ):
+                                infra_final_status = "deferred_deadline"
+                                infra_termination_reason = "patch_cap_24h"
+                                prev_sum = str(infra_item.get("summary") or "").strip()
+                                infra_item["status"] = "deferred_deadline"
+                                infra_item["summary"] = (
+                                    f"{cap_reason} (last attempt: {prev_sum})"[:500] if prev_sum else cap_reason
+                                )
+                                _safe_print(
+                                    f"[t3-patches-autofix] 24h cap reached for {iid} before {hb}/{hm}; deferring as deferred_deadline.",
+                                    flush=True,
+                                )
                             break
                         if attempt_idx > 0:
                             run_cmd(git_wt_cmd(staging_dir, "reset", "--hard", infra_base_sha), timeout=20)
@@ -12185,7 +12627,7 @@ def run_autofix(args: argparse.Namespace) -> int:
                             worktree_dir=str(WORKTREE_DIR),
                             installed_asar=str(installed_asar),
                             allowed_files=req_allowed,
-                            error_context=str(it.get("error_tail") or ""),
+                            error_context=_clean_diag_text(str(it.get("error_tail") or "")),
                             upstream_log=upstream_log,
                             retry_feedback=retry_feedback,
                         )
@@ -12208,6 +12650,7 @@ def run_autofix(args: argparse.Namespace) -> int:
                             infra_marked_in_progress = True
                         llm_attempts += 1
                         infra_llm_attempts += 1
+                        hop_meta: dict[str, Any] = {}
                         t_hop = time.monotonic()
                         run_st, healer_json, raw_tail = invoke_healer(
                             backend=hb,
@@ -12222,8 +12665,14 @@ def run_autofix(args: argparse.Namespace) -> int:
                             extra_rw_binds=[staging_dir],
                             worktree_ro=True,
                             hide_pkg_dir=True,
+                            meta_out=hop_meta,
                         )
                         hop_elapsed = round(time.monotonic() - t_hop, 2)
+                        hop_rc = (
+                            hop_meta.get("rc")
+                            if isinstance(hop_meta.get("rc"), int) and not isinstance(hop_meta.get("rc"), bool)
+                            else None
+                        )
                         raw_tail = scrub_secrets(raw_tail)
 
                         if run_st == "deferred_unstarted":
@@ -12237,13 +12686,43 @@ def run_autofix(args: argparse.Namespace) -> int:
                                     ledger.save()
                                     infra_marked_in_progress = False
                                     active_target = None
-                                infra_final_status = "deferred_unstarted"
+                                if _has_preflight_transient_hops(infra_backends_tried):
+                                    preserved = _classify_non_healed_chain_outcome(
+                                        infra_backends_tried, "failed", 0
+                                    )
+                                    infra_final_status = preserved
+                                    infra_termination_reason = None
+                                    infra_item = {
+                                        "id": iid,
+                                        "status": preserved,
+                                        "summary": (
+                                            f"{_summarize_chain_hops(infra_backends_tried, preserved)}; "
+                                            f"{raw_tail[:240] or 'soft deadline reached before invoking fallback healer'}"
+                                        )[:500],
+                                        "backends_tried": infra_backends_tried,
+                                    }
+                                else:
+                                    infra_final_status = "deferred_unstarted"
+                                    infra_termination_reason = "soft_deadline"
+                                    infra_item = {
+                                        "id": iid,
+                                        "status": "deferred_unstarted",
+                                        "summary": raw_tail[:300] or "soft deadline reached before invoking healer",
+                                    }
+                            elif infra_final_status not in ("quota_exhausted", "auth_failed", "deferred_offline"):
+                                infra_final_status = "deferred_deadline"
                                 infra_termination_reason = "soft_deadline"
-                                infra_item = {
-                                    "id": iid,
-                                    "status": "deferred_unstarted",
-                                    "summary": raw_tail[:300] or "soft deadline reached before invoking healer",
-                                }
+                                prev_sum = str(infra_item.get("summary") or "").strip()
+                                dl_note = f"soft deadline reached before invoking fallback {hb}/{hm}"
+                                infra_item["status"] = "deferred_deadline"
+                                infra_item["summary"] = (
+                                    f"{dl_note} (last attempt: {prev_sum})"[:500] if prev_sum else dl_note
+                                )
+                                _safe_print(
+                                    f"[t3-patches-autofix] Soft deadline reached for {iid} before invoking fallback "
+                                    f"{hb}/{hm}; deferring as deferred_deadline.",
+                                    flush=True,
+                                )
                             should_fallback = False
                             break
 
@@ -12294,9 +12773,17 @@ def run_autofix(args: argparse.Namespace) -> int:
                                 raw_tail = f"infra healer schema validation failed ({'; '.join(s_errs[:4])}): {raw_tail}"
 
                         if run_st != "ok" or not isinstance(healer_json, dict):
-                            hop = {"backend": hb, "model": hm, "outcome": run_st, "elapsed_s": hop_elapsed}
+                            hop = _make_hop_record(
+                                hb,
+                                hm,
+                                run_st,
+                                elapsed_s=hop_elapsed,
+                                rc=hop_rc,
+                                summary=raw_tail[:300],
+                            )
                             infra_backends_tried.append(hop)
                             healer_chain_used.append(hop)
+                            _log_hop_outcome(iid, hop)
                             infra_final_status = (
                                 run_st
                                 if run_st in ("timeout", "deferred_offline", "deferred_deadline", "quota_exhausted", "auth_failed")
@@ -12314,10 +12801,18 @@ def run_autofix(args: argparse.Namespace) -> int:
                             break
 
                         if healer_json.get("status") == "CANNOT_FIX":
-                            hop = {"backend": hb, "model": hm, "outcome": "cannot_fix", "elapsed_s": hop_elapsed}
+                            cannot_summary = scrub_secrets(str(healer_json.get("summary") or "healer returned CANNOT_FIX"))
+                            hop = _make_hop_record(
+                                hb,
+                                hm,
+                                "cannot_fix",
+                                elapsed_s=hop_elapsed,
+                                rc=hop_rc,
+                                summary=cannot_summary,
+                            )
                             infra_backends_tried.append(hop)
                             healer_chain_used.append(hop)
-                            cannot_summary = scrub_secrets(str(healer_json.get("summary") or "healer returned CANNOT_FIX"))
+                            _log_hop_outcome(iid, hop)
                             infra_final_status = "failed"
                             infra_item = {
                                 "id": iid,
@@ -12340,6 +12835,7 @@ def run_autofix(args: argparse.Namespace) -> int:
                             allowed_files=req_allowed,
                             max_changed_lines=int(infra_heal_cfg.get("max_changed_lines", 200)),
                             max_changed_files=int(infra_heal_cfg.get("max_changed_files", 2)),
+                            deadline_monotonic=soft_deadline,
                         )
                         i2_ok, i2_msg = (
                             gate_i2_local_pkg_tests(
@@ -12369,12 +12865,29 @@ def run_autofix(args: argparse.Namespace) -> int:
                             "gate_i2_local_pkg_tests": i2_ok,
                             "gate_i3_live_clean_smoke": i3_ok,
                         }
+                        hop_igates: dict[str, Any] = {
+                            "gate_i1_scope_security": i1_ok,
+                            "gate_i2_local_pkg_tests": i2_ok if i1_ok else "skipped",
+                            "gate_i3_live_clean_smoke": i3_ok if (i1_ok and i2_ok) else "skipped",
+                        }
                         all_iviols = list(i1_viols) + ([] if i2_ok else [i2_msg]) + ([] if i3_ok else [i3_msg])
                         if not (i1_ok and i2_ok and i3_ok):
-                            if _is_soft_deadline_message(i2_msg, i3_msg, deadline_monotonic=soft_deadline):
-                                hop = {"backend": hb, "model": hm, "outcome": "deferred_deadline", "elapsed_s": hop_elapsed}
+                            if bool(i1_sum.get("deadline_exceeded")) or _is_soft_deadline_message(
+                                i2_msg, i3_msg, deadline_monotonic=soft_deadline
+                            ):
+                                hop = _make_hop_record(
+                                    hb,
+                                    hm,
+                                    "deferred_deadline",
+                                    elapsed_s=hop_elapsed,
+                                    rc=hop_rc,
+                                    summary="soft deadline exceeded during infra verification gates",
+                                    gates=hop_igates,
+                                    violations=all_iviols,
+                                )
                                 infra_backends_tried.append(hop)
                                 healer_chain_used.append(hop)
+                                _log_hop_outcome(iid, hop)
                                 infra_final_status = "deferred_deadline"
                                 infra_termination_reason = "soft_deadline"
                                 infra_item = {
@@ -12388,16 +12901,27 @@ def run_autofix(args: argparse.Namespace) -> int:
                                 }
                                 should_fallback = False
                                 break
-                            hop = {"backend": hb, "model": hm, "outcome": "rejected_gate", "elapsed_s": hop_elapsed}
+                            rej_sum = healer_json.get("summary") or "failed infra mechanical gate"
+                            hop = _make_hop_record(
+                                hb,
+                                hm,
+                                "rejected_gate",
+                                elapsed_s=hop_elapsed,
+                                rc=hop_rc,
+                                summary=rej_sum,
+                                gates=hop_igates,
+                                violations=all_iviols,
+                            )
                             infra_backends_tried.append(hop)
                             healer_chain_used.append(hop)
+                            _log_hop_outcome(iid, hop)
                             infra_final_status = "rejected_gate"
                             infra_item = {
                                 "id": iid,
                                 "status": "rejected_gate",
                                 "backend": hb,
                                 "model": hm,
-                                "summary": healer_json.get("summary") or "failed infra mechanical gate",
+                                "summary": rej_sum,
                                 "gates": igates,
                                 "violations": all_iviols[:15],
                             }
@@ -12412,9 +12936,18 @@ def run_autofix(args: argparse.Namespace) -> int:
                         if not cap_ok_i4:
                             hit_patch_cap_24h = True
                             igates["gate_i4_reviewer"] = False
-                            hop = {"backend": hb, "model": hm, "outcome": "reviewer_cap_24h", "elapsed_s": hop_elapsed}
+                            hop = _make_hop_record(
+                                hb,
+                                hm,
+                                "reviewer_cap_24h",
+                                elapsed_s=hop_elapsed,
+                                rc=hop_rc,
+                                summary=cap_reason_i4,
+                                gates=igates,
+                            )
                             infra_backends_tried.append(hop)
                             healer_chain_used.append(hop)
+                            _log_hop_outcome(iid, hop)
                             infra_final_status = "deferred_deadline"
                             infra_termination_reason = "patch_cap_24h"
                             infra_item = {
@@ -12449,7 +12982,7 @@ def run_autofix(args: argparse.Namespace) -> int:
                             target_commit=target_commit,
                             healer_result=healer_json,
                             candidate_diff=cand_diff,
-                            error_context=str(it.get("error_tail") or ""),
+                            error_context=_clean_diag_text(str(it.get("error_tail") or "")),
                             upstream_log=upstream_log,
                             gate_summary={**igates, "scope": i1_sum},
                             config=config,
@@ -12470,9 +13003,19 @@ def run_autofix(args: argparse.Namespace) -> int:
                             rev_verdict = str(rev_payload.get("verdict") or "")
                             if rev_verdict == "CAP_REACHED" or rev_payload.get("cap_reached"):
                                 hit_patch_cap_24h = True
-                                hop = {"backend": hb, "model": hm, "outcome": "reviewer_cap_24h", "elapsed_s": hop_elapsed}
+                                rev_cap_msg = str(rev_payload.get("reason") or "24h patch attempt cap reached before Gate I4 reviewer")
+                                hop = _make_hop_record(
+                                    hb,
+                                    hm,
+                                    "reviewer_cap_24h",
+                                    elapsed_s=hop_elapsed,
+                                    rc=hop_rc,
+                                    summary=rev_cap_msg,
+                                    gates=igates,
+                                )
                                 infra_backends_tried.append(hop)
                                 healer_chain_used.append(hop)
+                                _log_hop_outcome(iid, hop)
                                 infra_final_status = "deferred_deadline"
                                 infra_termination_reason = "patch_cap_24h"
                                 infra_item = {
@@ -12480,19 +13023,32 @@ def run_autofix(args: argparse.Namespace) -> int:
                                     "status": "deferred_deadline",
                                     "backend": hb,
                                     "model": hm,
-                                    "summary": str(rev_payload.get("reason") or "24h patch attempt cap reached before Gate I4 reviewer"),
+                                    "summary": rev_cap_msg,
                                     "gates": igates,
                                     "reviewer": rev_payload,
                                 }
                                 should_fallback = False
                                 break
-                            if rev_verdict == "TIMEOUT" or _is_soft_deadline_message(
-                                str(rev_payload.get("reason") or ""),
-                                deadline_monotonic=soft_deadline,
+                            if rev_verdict == "TIMEOUT" or (
+                                rev_verdict != "REJECT"
+                                and _is_soft_deadline_message(
+                                    str(rev_payload.get("reason") or ""),
+                                    deadline_monotonic=soft_deadline,
+                                )
                             ):
-                                hop = {"backend": hb, "model": hm, "outcome": "reviewer_timeout", "elapsed_s": hop_elapsed}
+                                rev_to_msg = str(rev_payload.get("reason") or "Gate I4 reviewer timed out / hit soft deadline")
+                                hop = _make_hop_record(
+                                    hb,
+                                    hm,
+                                    "reviewer_timeout",
+                                    elapsed_s=hop_elapsed,
+                                    rc=hop_rc,
+                                    summary=rev_to_msg,
+                                    gates=igates,
+                                )
                                 infra_backends_tried.append(hop)
                                 healer_chain_used.append(hop)
+                                _log_hop_outcome(iid, hop)
                                 infra_final_status = "deferred_deadline"
                                 infra_termination_reason = "soft_deadline"
                                 infra_item = {
@@ -12500,29 +13056,50 @@ def run_autofix(args: argparse.Namespace) -> int:
                                     "status": "deferred_deadline",
                                     "backend": hb,
                                     "model": hm,
-                                    "summary": str(rev_payload.get("reason") or "Gate I4 reviewer timed out / hit soft deadline"),
+                                    "summary": rev_to_msg,
                                     "gates": igates,
                                     "reviewer": rev_payload,
                                 }
                                 break
                             if rev_verdict == "UNAVAILABLE":
-                                hop = {"backend": hb, "model": hm, "outcome": "reviewer_unavailable", "elapsed_s": hop_elapsed}
+                                rev_un_msg = str(rev_payload.get("reason") or "Gate I4 frontier reviewers unavailable")
+                                hop = _make_hop_record(
+                                    hb,
+                                    hm,
+                                    "reviewer_unavailable",
+                                    elapsed_s=hop_elapsed,
+                                    rc=hop_rc,
+                                    summary=rev_un_msg,
+                                    gates=igates,
+                                )
                                 infra_backends_tried.append(hop)
                                 healer_chain_used.append(hop)
+                                _log_hop_outcome(iid, hop)
                                 infra_final_status = "deferred_offline"
                                 infra_item = {
                                     "id": iid,
                                     "status": "deferred_offline",
                                     "backend": hb,
                                     "model": hm,
-                                    "summary": str(rev_payload.get("reason") or "Gate I4 frontier reviewers unavailable"),
+                                    "summary": rev_un_msg,
                                     "gates": igates,
                                     "reviewer": rev_payload,
                                 }
                                 break
-                            hop = {"backend": hb, "model": hm, "outcome": "rejected_review", "elapsed_s": hop_elapsed}
+                            rev_issues = rev_payload.get("issues") if isinstance(rev_payload.get("issues"), list) else None
+                            hop = _make_hop_record(
+                                hb,
+                                hm,
+                                "rejected_review",
+                                elapsed_s=hop_elapsed,
+                                rc=hop_rc,
+                                summary=str(rev_payload.get("reason") or "infra heal rejected by frontier cross-provider reviewer"),
+                                gates=igates,
+                                violations=rev_issues,
+                            )
                             infra_backends_tried.append(hop)
                             healer_chain_used.append(hop)
+                            _log_hop_outcome(iid, hop)
                             infra_final_status = "rejected_gate"
                             infra_item = {
                                 "id": iid,
@@ -12536,7 +13113,15 @@ def run_autofix(args: argparse.Namespace) -> int:
                             break
 
                         # Gate I5: Promote modified allowlisted .mjs files preserving original 0o755/0o644 modes!
-                        hop = {"backend": hb, "model": hm, "outcome": "healed", "elapsed_s": hop_elapsed}
+                        hop = _make_hop_record(
+                            hb,
+                            hm,
+                            "healed",
+                            elapsed_s=hop_elapsed,
+                            rc=hop_rc,
+                            summary=healer_json.get("summary") or "infra verified",
+                            gates=igates,
+                        )
                         infra_backends_tried.append(hop)
                         healer_chain_used.append(hop)
                         REPORTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -12555,6 +13140,7 @@ def run_autofix(args: argparse.Namespace) -> int:
                                 "status": "healed",
                                 "backend": hb,
                                 "model": hm,
+                                "backends_tried": infra_backends_tried,
                                 "summary": healer_json.get("summary") or "infra verified (dry-run)",
                                 "gates": igates,
                                 "reviewer": rev_payload,
@@ -12640,7 +13226,14 @@ def run_autofix(args: argparse.Namespace) -> int:
                         succeeded_infra = True
                         break
 
-                    if tamper_mutations or succeeded_infra or not should_fallback or hit_patch_cap_24h or infra_final_status == "deferred_unstarted":
+                    last_should_fallback = should_fallback
+                    if (
+                        tamper_mutations
+                        or succeeded_infra
+                        or not should_fallback
+                        or hit_patch_cap_24h
+                        or infra_final_status in ("deferred_unstarted", "deferred_deadline")
+                    ):
                         break
                     run_cmd(git_wt_cmd(staging_dir, "reset", "--hard", infra_base_sha), timeout=20)
                     run_cmd(git_wt_cmd(staging_dir, "clean", "-fd"), timeout=20)
@@ -13179,22 +13772,47 @@ def run_autofix(args: argparse.Namespace) -> int:
                 patch_backends_tried: list[dict[str, Any]] = []
                 chain_used_count = 0
                 patch_llm_attempts = 0
+                last_should_fallback = False
 
                 for chain_idx, h_entry in enumerate(enabled_healer_chain):
                     if chain_used_count >= max_backends_per_target or hit_patch_cap_24h:
                         break
                     if time.monotonic() >= soft_deadline - 90:
                         if patch_llm_attempts == 0:
-                            final_status = "deferred_unstarted"
+                            if not _has_preflight_transient_hops(patch_backends_tried):
+                                final_status = "deferred_unstarted"
+                                patch_termination_reason = "soft_deadline"
+                                final_report_item = {"id": pid, "status": "deferred_unstarted", "summary": "soft deadline reached"}
+                        elif (
+                            last_should_fallback
+                            and chain_used_count < max_backends_per_target
+                            and final_status not in ("quota_exhausted", "auth_failed", "deferred_offline")
+                        ):
+                            final_status = "deferred_deadline"
                             patch_termination_reason = "soft_deadline"
-                            final_report_item = {"id": pid, "status": "deferred_unstarted", "summary": "soft deadline reached"}
+                            prev_sum = str(final_report_item.get("summary") or "").strip()
+                            dl_note = f"soft deadline reached before trying fallback backend {h_entry['backend']}/{h_entry['model']}"
+                            final_report_item["status"] = "deferred_deadline"
+                            final_report_item["summary"] = (
+                                f"{dl_note} (last attempt: {prev_sum})"[:500] if prev_sum else dl_note
+                            )
+                            _safe_print(
+                                f"[t3-patches-autofix] Soft deadline reached for {pid} before fallback "
+                                f"{h_entry['backend']}/{h_entry['model']}; deferring as deferred_deadline.",
+                                flush=True,
+                            )
                         break
 
                     hb = h_entry["backend"]
                     hm = h_entry["model"]
-                    pf_st, _pf_det = _get_preflight(h_entry)
+                    pf_st, pf_det = _get_preflight(h_entry)
                     if pf_st != "ok":
-                        hop = {"backend": hb, "model": hm, "outcome": f"preflight:{pf_st}"}
+                        hop = _make_hop_record(
+                            hb,
+                            hm,
+                            f"preflight:{pf_st}",
+                            summary=_summarize_preflight_detail(pf_det),
+                        )
                         patch_backends_tried.append(hop)
                         healer_chain_used.append(hop)
                         _safe_print(f"[t3-patches-autofix] Skipping {hb}/{hm} for {pid} (preflight: {pf_st})", flush=True)
@@ -13207,9 +13825,23 @@ def run_autofix(args: argparse.Namespace) -> int:
                     for attempt_idx in range(max_tries_per_backend):
                         if time.monotonic() >= soft_deadline - 90:
                             if patch_llm_attempts == 0:
-                                final_status = "deferred_unstarted"
+                                if not _has_preflight_transient_hops(patch_backends_tried):
+                                    final_status = "deferred_unstarted"
+                                    patch_termination_reason = "soft_deadline"
+                                    final_report_item = {"id": pid, "status": "deferred_unstarted", "summary": "soft deadline reached"}
+                            elif final_status not in ("quota_exhausted", "auth_failed", "deferred_offline"):
+                                final_status = "deferred_deadline"
                                 patch_termination_reason = "soft_deadline"
-                                final_report_item = {"id": pid, "status": "deferred_unstarted", "summary": "soft deadline reached"}
+                                prev_sum = str(final_report_item.get("summary") or "").strip()
+                                dl_note = f"soft deadline reached before retry attempt {attempt_idx + 1}/{max_tries_per_backend} on {hb}/{hm}"
+                                final_report_item["status"] = "deferred_deadline"
+                                final_report_item["summary"] = (
+                                    f"{dl_note} (last attempt: {prev_sum})"[:500] if prev_sum else dl_note
+                                )
+                                _safe_print(
+                                    f"[t3-patches-autofix] Soft deadline reached for {pid} before retry on {hb}/{hm}; deferring as deferred_deadline.",
+                                    flush=True,
+                                )
                             break
                         cap_ok, cap_reason = _check_live_llm_cap()
                         if not cap_ok:
@@ -13218,6 +13850,22 @@ def run_autofix(args: argparse.Namespace) -> int:
                                 final_status = "deferred_unstarted"
                                 patch_termination_reason = "patch_cap_24h"
                                 final_report_item = {"id": pid, "status": "deferred_unstarted", "summary": cap_reason}
+                            elif (last_should_fallback or attempt_idx > 0) and final_status not in (
+                                "quota_exhausted",
+                                "auth_failed",
+                                "deferred_offline",
+                            ):
+                                final_status = "deferred_deadline"
+                                patch_termination_reason = "patch_cap_24h"
+                                prev_sum = str(final_report_item.get("summary") or "").strip()
+                                final_report_item["status"] = "deferred_deadline"
+                                final_report_item["summary"] = (
+                                    f"{cap_reason} (last attempt: {prev_sum})"[:500] if prev_sum else cap_reason
+                                )
+                                _safe_print(
+                                    f"[t3-patches-autofix] 24h cap reached for {pid} before {hb}/{hm}; deferring as deferred_deadline.",
+                                    flush=True,
+                                )
                             break
                         update_flock_metadata(
                             af_lock_fh,
@@ -13238,7 +13886,7 @@ def run_autofix(args: argparse.Namespace) -> int:
                             worktree_dir=str(WORKTREE_DIR),
                             orig_diff=orig_diff,
                             orig_diff_file=str(ref_diff_file),
-                            error_context=str(t_meta.get("error_tail") or ""),
+                            error_context=_clean_diag_text(str(t_meta.get("error_tail") or "")),
                             upstream_log=upstream_log,
                             retry_feedback=retry_feedback,
                         )
@@ -13277,6 +13925,7 @@ def run_autofix(args: argparse.Namespace) -> int:
                                 "violations": ign_pre_viols,
                             }
                             break
+                        hop_meta: dict[str, Any] = {}
                         t_hop = time.monotonic()
                         run_st, healer_json, raw_tail = invoke_healer(
                             backend=hb,
@@ -13288,8 +13937,14 @@ def run_autofix(args: argparse.Namespace) -> int:
                             agy_home=AGY_HOME_DIR,
                             base_repo=base_repo,
                             pkg_dir=pkg_dir,
+                            meta_out=hop_meta,
                         )
                         hop_elapsed = round(time.monotonic() - t_hop, 2)
+                        hop_rc = (
+                            hop_meta.get("rc")
+                            if isinstance(hop_meta.get("rc"), int) and not isinstance(hop_meta.get("rc"), bool)
+                            else None
+                        )
                         raw_tail = scrub_secrets(raw_tail)
 
                         if run_st == "deferred_unstarted":
@@ -13303,13 +13958,44 @@ def run_autofix(args: argparse.Namespace) -> int:
                                     ledger.save()
                                     patch_marked_in_progress = False
                                     active_target = None
-                                final_status = "deferred_unstarted"
+                                if _has_preflight_transient_hops(patch_backends_tried):
+                                    preserved = _classify_non_healed_chain_outcome(
+                                        patch_backends_tried, "failed", 0
+                                    )
+                                    final_status = preserved
+                                    patch_termination_reason = None
+                                    final_report_item = {
+                                        "id": pid,
+                                        "status": preserved,
+                                        "failure_kind": failure_kind,
+                                        "summary": (
+                                            f"{_summarize_chain_hops(patch_backends_tried, preserved)}; "
+                                            f"{raw_tail[:240] or 'soft deadline reached before invoking fallback healer'}"
+                                        )[:500],
+                                        "backends_tried": patch_backends_tried,
+                                    }
+                                else:
+                                    final_status = "deferred_unstarted"
+                                    patch_termination_reason = "soft_deadline"
+                                    final_report_item = {
+                                        "id": pid,
+                                        "status": "deferred_unstarted",
+                                        "summary": raw_tail[:300] or "soft deadline reached before invoking healer",
+                                    }
+                            elif final_status not in ("quota_exhausted", "auth_failed", "deferred_offline"):
+                                final_status = "deferred_deadline"
                                 patch_termination_reason = "soft_deadline"
-                                final_report_item = {
-                                    "id": pid,
-                                    "status": "deferred_unstarted",
-                                    "summary": raw_tail[:300] or "soft deadline reached before invoking healer",
-                                }
+                                prev_sum = str(final_report_item.get("summary") or "").strip()
+                                dl_note = f"soft deadline reached before invoking fallback {hb}/{hm}"
+                                final_report_item["status"] = "deferred_deadline"
+                                final_report_item["summary"] = (
+                                    f"{dl_note} (last attempt: {prev_sum})"[:500] if prev_sum else dl_note
+                                )
+                                _safe_print(
+                                    f"[t3-patches-autofix] Soft deadline reached for {pid} before invoking fallback "
+                                    f"{hb}/{hm}; deferring as deferred_deadline.",
+                                    flush=True,
+                                )
                             should_fallback = False
                             break
 
@@ -13401,9 +14087,17 @@ def run_autofix(args: argparse.Namespace) -> int:
                                 raw_tail = f"healer schema validation failed ({'; '.join(s_errs[:4])}): {raw_tail}"
 
                         if run_st != "ok" or not isinstance(healer_json, dict):
-                            hop = {"backend": hb, "model": hm, "outcome": run_st, "elapsed_s": hop_elapsed}
+                            hop = _make_hop_record(
+                                hb,
+                                hm,
+                                run_st,
+                                elapsed_s=hop_elapsed,
+                                rc=hop_rc,
+                                summary=raw_tail[:300],
+                            )
                             patch_backends_tried.append(hop)
                             healer_chain_used.append(hop)
+                            _log_hop_outcome(pid, hop)
                             final_status = (
                                 run_st
                                 if run_st in ("timeout", "deferred_offline", "deferred_deadline", "quota_exhausted", "auth_failed")
@@ -13422,10 +14116,18 @@ def run_autofix(args: argparse.Namespace) -> int:
 
                         healer_status = healer_json.get("status")
                         if healer_status == "CANNOT_FIX":
-                            hop = {"backend": hb, "model": hm, "outcome": "cannot_fix", "elapsed_s": hop_elapsed}
+                            cannot_summary = scrub_secrets(str(healer_json.get("summary") or "healer returned CANNOT_FIX"))
+                            hop = _make_hop_record(
+                                hb,
+                                hm,
+                                "cannot_fix",
+                                elapsed_s=hop_elapsed,
+                                rc=hop_rc,
+                                summary=cannot_summary,
+                            )
                             patch_backends_tried.append(hop)
                             healer_chain_used.append(hop)
-                            cannot_summary = scrub_secrets(str(healer_json.get("summary") or "healer returned CANNOT_FIX"))
+                            _log_hop_outcome(pid, hop)
                             final_status = "failed"
                             final_report_item = {
                                 "id": pid,
@@ -13495,9 +14197,18 @@ def run_autofix(args: argparse.Namespace) -> int:
                         proof_base_commit = stack_head
                         if is_retirement:
                             if not has_tests:
-                                hop = {"backend": hb, "model": hm, "outcome": "rejected_gate", "elapsed_s": hop_elapsed}
+                                hop = _make_hop_record(
+                                    hb,
+                                    hm,
+                                    "rejected_gate",
+                                    elapsed_s=hop_elapsed,
+                                    rc=hop_rc,
+                                    summary="Tier 3 retirement requires non-empty test_cmds",
+                                    violations=["patch has no test_cmds; refusing unprovable Tier 3 retirement"],
+                                )
                                 patch_backends_tried.append(hop)
                                 healer_chain_used.append(hop)
+                                _log_hop_outcome(pid, hop)
                                 final_status = "rejected_gate"
                                 final_report_item = {
                                     "id": pid,
@@ -13543,9 +14254,18 @@ def run_autofix(args: argparse.Namespace) -> int:
                                     cand_diff = cand_diff_bytes.decode("utf-8", errors="replace")
                             if not ok_p3:
                                 _prepare_wt_for_patch_attempt()
-                                hop = {"backend": hb, "model": hm, "outcome": "rejected_gate", "elapsed_s": hop_elapsed}
+                                hop = _make_hop_record(
+                                    hb,
+                                    hm,
+                                    "rejected_gate",
+                                    elapsed_s=hop_elapsed,
+                                    rc=hop_rc,
+                                    summary="Tier 3 regression proof diff did not apply cleanly to unmodified target_commit",
+                                    violations=[err_p3[:300]],
+                                )
                                 patch_backends_tried.append(hop)
                                 healer_chain_used.append(hop)
+                                _log_hop_outcome(pid, hop)
                                 final_status = "rejected_gate"
                                 final_report_item = {
                                     "id": pid,
@@ -13982,6 +14702,13 @@ def run_autofix(args: argparse.Namespace) -> int:
                             "gate4_lint_typecheck": g4_ok,
                             "gate5_vitest": g5_ok,
                         }
+                        hop_gates_map: dict[str, Any] = {
+                            "gate1_scope": g1_ok,
+                            "gate2_ast_test": g2_ok if (g1_ok and g3_ok) else "skipped",
+                            "gate3_format": g3_ok,
+                            "gate4_lint_typecheck": g4_ok if (g1_ok and g3_ok and g2_static_ok) else "skipped",
+                            "gate5_vitest": g5_ok if (g1_ok and g3_ok and g2_static_ok and g4_ok) else "skipped",
+                        }
                         all_viols = (
                             list(g1_viols)
                             + ([] if g3_ok else [g3_msg])
@@ -13997,9 +14724,19 @@ def run_autofix(args: argparse.Namespace) -> int:
                             if _is_soft_deadline_message(g3_msg, g4_msg, g5_msg, deadline_monotonic=soft_deadline):
                                 if not is_retirement:
                                     _prepare_wt_for_patch_attempt()
-                                hop = {"backend": hb, "model": hm, "outcome": "deferred_deadline", "elapsed_s": hop_elapsed}
+                                hop = _make_hop_record(
+                                    hb,
+                                    hm,
+                                    "deferred_deadline",
+                                    elapsed_s=hop_elapsed,
+                                    rc=hop_rc,
+                                    summary="soft deadline exceeded during mechanical verification gates",
+                                    gates=hop_gates_map,
+                                    violations=all_viols,
+                                )
                                 patch_backends_tried.append(hop)
                                 healer_chain_used.append(hop)
+                                _log_hop_outcome(pid, hop)
                                 final_status = "deferred_deadline"
                                 patch_termination_reason = "soft_deadline"
                                 final_report_item = {
@@ -14016,9 +14753,20 @@ def run_autofix(args: argparse.Namespace) -> int:
                                 }
                                 should_fallback = False
                                 break
-                            hop = {"backend": hb, "model": hm, "outcome": "rejected_gate", "elapsed_s": hop_elapsed}
+                            rej_p_sum = healer_json.get("summary") or "failed mechanical verification gate"
+                            hop = _make_hop_record(
+                                hb,
+                                hm,
+                                "rejected_gate",
+                                elapsed_s=hop_elapsed,
+                                rc=hop_rc,
+                                summary=rej_p_sum,
+                                gates=hop_gates_map,
+                                violations=all_viols,
+                            )
                             patch_backends_tried.append(hop)
                             healer_chain_used.append(hop)
+                            _log_hop_outcome(pid, hop)
                             final_status = "rejected_gate"
                             final_report_item = {
                                 "id": pid,
@@ -14026,7 +14774,7 @@ def run_autofix(args: argparse.Namespace) -> int:
                                 "failure_kind": failure_kind,
                                 "backend": hb,
                                 "model": hm,
-                                "summary": healer_json.get("summary") or "failed mechanical verification gate",
+                                "summary": rej_p_sum,
                                 "gates": gates_map,
                                 **({"allowed_baseline_failures": allowed_baseline} if allowed_baseline else {}),
                                 **({"allowed_baseline_tsc": allowed_baseline_tsc} if allowed_baseline_tsc else {}),
@@ -14073,9 +14821,20 @@ def run_autofix(args: argparse.Namespace) -> int:
                             if not man_upd_ok:
                                 _prepare_wt_for_patch_attempt()
                                 gates_map["gate6_asar"] = False
-                                hop = {"backend": hb, "model": hm, "outcome": "rejected_gate", "elapsed_s": hop_elapsed}
+                                man_sum = f"Candidate manifest_updates rejected: {'; '.join(man_upd_viols)[:250]}"
+                                hop = _make_hop_record(
+                                    hb,
+                                    hm,
+                                    "rejected_gate",
+                                    elapsed_s=hop_elapsed,
+                                    rc=hop_rc,
+                                    summary=man_sum,
+                                    gates=gates_map,
+                                    violations=man_upd_viols,
+                                )
                                 patch_backends_tried.append(hop)
                                 healer_chain_used.append(hop)
+                                _log_hop_outcome(pid, hop)
                                 final_status = "rejected_gate"
                                 final_report_item = {
                                     "id": pid,
@@ -14083,7 +14842,7 @@ def run_autofix(args: argparse.Namespace) -> int:
                                     "failure_kind": failure_kind,
                                     "backend": hb,
                                     "model": hm,
-                                    "summary": f"Candidate manifest_updates rejected: {'; '.join(man_upd_viols)[:250]}",
+                                    "summary": man_sum,
                                     "gates": gates_map,
                                     **({"allowed_baseline_failures": allowed_baseline} if allowed_baseline else {}),
                                     **({"allowed_baseline_tsc": allowed_baseline_tsc} if allowed_baseline_tsc else {}),
@@ -14180,9 +14939,20 @@ def run_autofix(args: argparse.Namespace) -> int:
                                 # Preserve orig_diff across Gate 6 retry attempts on test/build/asar failures!
                                 _prepare_wt_for_patch_attempt()
                                 if _is_soft_deadline_message(g6_msg, deadline_monotonic=soft_deadline):
-                                    hop = {"backend": hb, "model": hm, "outcome": "deferred_deadline", "elapsed_s": hop_elapsed}
+                                    g6_dl_sum = f"Gate 6 deferred (soft deadline): {g6_msg[:250]}"
+                                    hop = _make_hop_record(
+                                        hb,
+                                        hm,
+                                        "deferred_deadline",
+                                        elapsed_s=hop_elapsed,
+                                        rc=hop_rc,
+                                        summary=g6_dl_sum,
+                                        gates=gates_map,
+                                        violations=[g6_msg],
+                                    )
                                     patch_backends_tried.append(hop)
                                     healer_chain_used.append(hop)
+                                    _log_hop_outcome(pid, hop)
                                     final_status = "deferred_deadline"
                                     patch_termination_reason = "soft_deadline"
                                     final_report_item = {
@@ -14191,7 +14961,7 @@ def run_autofix(args: argparse.Namespace) -> int:
                                         "failure_kind": failure_kind,
                                         "backend": hb,
                                         "model": hm,
-                                        "summary": f"Gate 6 deferred (soft deadline): {g6_msg[:250]}",
+                                        "summary": g6_dl_sum,
                                         "gates": gates_map,
                                         **({"allowed_baseline_failures": allowed_baseline} if allowed_baseline else {}),
                                         **({"allowed_baseline_tsc": allowed_baseline_tsc} if allowed_baseline_tsc else {}),
@@ -14199,9 +14969,20 @@ def run_autofix(args: argparse.Namespace) -> int:
                                     }
                                     should_fallback = False
                                     break
-                                hop = {"backend": hb, "model": hm, "outcome": "rejected_gate6", "elapsed_s": hop_elapsed}
+                                g6_fail_sum = f"Gate 6 failed: {g6_msg[:250]}"
+                                hop = _make_hop_record(
+                                    hb,
+                                    hm,
+                                    "rejected_gate6",
+                                    elapsed_s=hop_elapsed,
+                                    rc=hop_rc,
+                                    summary=g6_fail_sum,
+                                    gates=gates_map,
+                                    violations=[g6_msg],
+                                )
                                 patch_backends_tried.append(hop)
                                 healer_chain_used.append(hop)
+                                _log_hop_outcome(pid, hop)
                                 final_status = "rejected_gate"
                                 final_report_item = {
                                     "id": pid,
@@ -14209,7 +14990,7 @@ def run_autofix(args: argparse.Namespace) -> int:
                                     "failure_kind": failure_kind,
                                     "backend": hb,
                                     "model": hm,
-                                    "summary": f"Gate 6 failed: {g6_msg[:250]}",
+                                    "summary": g6_fail_sum,
                                     "gates": gates_map,
                                     **({"allowed_baseline_failures": allowed_baseline} if allowed_baseline else {}),
                                     **({"allowed_baseline_tsc": allowed_baseline_tsc} if allowed_baseline_tsc else {}),
@@ -14237,9 +15018,18 @@ def run_autofix(args: argparse.Namespace) -> int:
                                 _prepare_wt_for_patch_attempt()
                                 hit_patch_cap_24h = True
                                 gates_map["gate7_reviewer"] = False
-                                hop = {"backend": hb, "model": hm, "outcome": "reviewer_cap_24h", "elapsed_s": hop_elapsed}
+                                hop = _make_hop_record(
+                                    hb,
+                                    hm,
+                                    "reviewer_cap_24h",
+                                    elapsed_s=hop_elapsed,
+                                    rc=hop_rc,
+                                    summary=cap_reason_g7,
+                                    gates=gates_map,
+                                )
                                 patch_backends_tried.append(hop)
                                 healer_chain_used.append(hop)
+                                _log_hop_outcome(pid, hop)
                                 final_status = "deferred_deadline"
                                 patch_termination_reason = "patch_cap_24h"
                                 final_report_item = {
@@ -14310,9 +15100,19 @@ def run_autofix(args: argparse.Namespace) -> int:
                                 rev_verdict = str(rev_payload.get("verdict") or "")
                                 if rev_verdict == "CAP_REACHED" or rev_payload.get("cap_reached"):
                                     hit_patch_cap_24h = True
-                                    hop = {"backend": hb, "model": hm, "outcome": "reviewer_cap_24h", "elapsed_s": hop_elapsed}
+                                    rev_cap_msg = str(rev_payload.get("reason") or "24h patch attempt cap reached before Gate 7 reviewer")
+                                    hop = _make_hop_record(
+                                        hb,
+                                        hm,
+                                        "reviewer_cap_24h",
+                                        elapsed_s=hop_elapsed,
+                                        rc=hop_rc,
+                                        summary=rev_cap_msg,
+                                        gates=gates_map,
+                                    )
                                     patch_backends_tried.append(hop)
                                     healer_chain_used.append(hop)
+                                    _log_hop_outcome(pid, hop)
                                     final_status = "deferred_deadline"
                                     patch_termination_reason = "patch_cap_24h"
                                     final_report_item = {
@@ -14321,7 +15121,7 @@ def run_autofix(args: argparse.Namespace) -> int:
                                         "failure_kind": failure_kind,
                                         "backend": hb,
                                         "model": hm,
-                                        "summary": str(rev_payload.get("reason") or "24h patch attempt cap reached before Gate 7 reviewer"),
+                                        "summary": rev_cap_msg,
                                         "gates": gates_map,
                                         **({"allowed_baseline_failures": allowed_baseline} if allowed_baseline else {}),
                                         **({"allowed_baseline_tsc": allowed_baseline_tsc} if allowed_baseline_tsc else {}),
@@ -14329,13 +15129,26 @@ def run_autofix(args: argparse.Namespace) -> int:
                                     }
                                     should_fallback = False
                                     break
-                                if rev_verdict == "TIMEOUT" or _is_soft_deadline_message(
-                                    str(rev_payload.get("reason") or ""),
-                                    deadline_monotonic=soft_deadline,
+                                if rev_verdict == "TIMEOUT" or (
+                                    rev_verdict != "REJECT"
+                                    and _is_soft_deadline_message(
+                                        str(rev_payload.get("reason") or ""),
+                                        deadline_monotonic=soft_deadline,
+                                    )
                                 ):
-                                    hop = {"backend": hb, "model": hm, "outcome": "reviewer_timeout", "elapsed_s": hop_elapsed}
+                                    rev_to_msg = str(rev_payload.get("reason") or "Gate 7 reviewer timed out / hit soft deadline")
+                                    hop = _make_hop_record(
+                                        hb,
+                                        hm,
+                                        "reviewer_timeout",
+                                        elapsed_s=hop_elapsed,
+                                        rc=hop_rc,
+                                        summary=rev_to_msg,
+                                        gates=gates_map,
+                                    )
                                     patch_backends_tried.append(hop)
                                     healer_chain_used.append(hop)
+                                    _log_hop_outcome(pid, hop)
                                     final_status = "deferred_deadline"
                                     patch_termination_reason = "soft_deadline"
                                     final_report_item = {
@@ -14344,7 +15157,7 @@ def run_autofix(args: argparse.Namespace) -> int:
                                         "failure_kind": failure_kind,
                                         "backend": hb,
                                         "model": hm,
-                                        "summary": str(rev_payload.get("reason") or "Gate 7 reviewer timed out / hit soft deadline"),
+                                        "summary": rev_to_msg,
                                         "gates": gates_map,
                                         **({"allowed_baseline_failures": allowed_baseline} if allowed_baseline else {}),
                                         **({"allowed_baseline_tsc": allowed_baseline_tsc} if allowed_baseline_tsc else {}),
@@ -14352,9 +15165,19 @@ def run_autofix(args: argparse.Namespace) -> int:
                                     }
                                     break
                                 if rev_verdict == "UNAVAILABLE":
-                                    hop = {"backend": hb, "model": hm, "outcome": "reviewer_unavailable", "elapsed_s": hop_elapsed}
+                                    rev_un_msg = str(rev_payload.get("reason") or "Gate 7 cross-provider reviewers unavailable")
+                                    hop = _make_hop_record(
+                                        hb,
+                                        hm,
+                                        "reviewer_unavailable",
+                                        elapsed_s=hop_elapsed,
+                                        rc=hop_rc,
+                                        summary=rev_un_msg,
+                                        gates=gates_map,
+                                    )
                                     patch_backends_tried.append(hop)
                                     healer_chain_used.append(hop)
+                                    _log_hop_outcome(pid, hop)
                                     final_status = "deferred_offline"
                                     final_report_item = {
                                         "id": pid,
@@ -14362,16 +15185,27 @@ def run_autofix(args: argparse.Namespace) -> int:
                                         "failure_kind": failure_kind,
                                         "backend": hb,
                                         "model": hm,
-                                        "summary": str(rev_payload.get("reason") or "Gate 7 cross-provider reviewers unavailable"),
+                                        "summary": rev_un_msg,
                                         "gates": gates_map,
                                         **({"allowed_baseline_failures": allowed_baseline} if allowed_baseline else {}),
                                         **({"allowed_baseline_tsc": allowed_baseline_tsc} if allowed_baseline_tsc else {}),
                                         "reviewer": rev_payload,
                                     }
                                     break
-                                hop = {"backend": hb, "model": hm, "outcome": "rejected_review", "elapsed_s": hop_elapsed}
+                                rev_issues = rev_payload.get("issues") if isinstance(rev_payload.get("issues"), list) else None
+                                hop = _make_hop_record(
+                                    hb,
+                                    hm,
+                                    "rejected_review",
+                                    elapsed_s=hop_elapsed,
+                                    rc=hop_rc,
+                                    summary=str(rev_payload.get("reason") or "rejected by independent cross-provider reviewer"),
+                                    gates=gates_map,
+                                    violations=rev_issues,
+                                )
                                 patch_backends_tried.append(hop)
                                 healer_chain_used.append(hop)
+                                _log_hop_outcome(pid, hop)
                                 final_status = "rejected_gate"
                                 final_report_item = {
                                     "id": pid,
@@ -14388,7 +15222,15 @@ def run_autofix(args: argparse.Namespace) -> int:
                                 break
 
                         # ALL 7 GATES PASSED! Save diff and promote atomically!
-                        hop = {"backend": hb, "model": hm, "outcome": "healed", "elapsed_s": hop_elapsed}
+                        hop = _make_hop_record(
+                            hb,
+                            hm,
+                            "healed",
+                            elapsed_s=hop_elapsed,
+                            rc=hop_rc,
+                            summary=healer_json.get("summary") or "healed",
+                            gates=gates_map,
+                        )
                         patch_backends_tried.append(hop)
                         healer_chain_used.append(hop)
                         REPORTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -14493,6 +15335,7 @@ def run_autofix(args: argparse.Namespace) -> int:
                             if cand_applied_meta_entry:
                                 applied_meta_in_wt.append(cand_applied_meta_entry)
                             staged_writes_so_far.extend(patch_writes)
+                        LAST_ERROR_FILE.unlink(missing_ok=True)
                         tamper_before = TamperSnapshot.capture(watch_dirs)
                         promoted_backup_ids.append(bid)
                         promoted_patch_ids.append(pid)
@@ -14528,7 +15371,14 @@ def run_autofix(args: argparse.Namespace) -> int:
                         promoted_this_patch = True
                         break
 
-                    if tamper_mutations or promoted_this_patch or not should_fallback or hit_patch_cap_24h or final_status == "deferred_unstarted":
+                    last_should_fallback = should_fallback
+                    if (
+                        tamper_mutations
+                        or promoted_this_patch
+                        or not should_fallback
+                        or hit_patch_cap_24h
+                        or final_status in ("deferred_unstarted", "deferred_deadline")
+                    ):
                         break
                     _prepare_wt_for_patch_attempt()
 
@@ -14587,6 +15437,8 @@ def run_autofix(args: argparse.Namespace) -> int:
             overall_status = "deferred_unstarted"
         elif active_items and all(i.get("status") == "deferred_infra_blocked" for i in active_items):
             overall_status = "deferred_infra_blocked"
+        elif active_items and all(i.get("status") == "auth_failed" for i in active_items):
+            overall_status = "auth_failed"
         elif active_items and all(i.get("status") in ("quota_exhausted", "auth_failed") for i in active_items):
             overall_status = "quota_exhausted"
         elif active_items and all(
@@ -14598,8 +15450,10 @@ def run_autofix(args: argparse.Namespace) -> int:
                 overall_status = "deferred_offline"
             elif any(i.get("status") == "deferred_deadline" for i in active_items):
                 overall_status = "deferred_deadline"
-            elif any(i.get("status") in ("quota_exhausted", "auth_failed") for i in active_items):
+            elif any(i.get("status") == "quota_exhausted" for i in active_items):
                 overall_status = "quota_exhausted"
+            elif any(i.get("status") == "auth_failed" for i in active_items):
+                overall_status = "auth_failed"
             elif any(i.get("status") == "deferred_unstarted" for i in active_items):
                 overall_status = "deferred_unstarted"
             else:
@@ -14639,6 +15493,8 @@ def run_autofix(args: argparse.Namespace) -> int:
             "reviewer": last_reviewer_summary,
             "dry_run": bool(args.dry_run),
             "overall_status": overall_status,
+            "llm_patch_attempts": llm_attempts,
+            "boot_id": get_boot_id(),
             "backup_id": promoted_backup_ids[-1] if promoted_backup_ids else None,
             "backup_ids": promoted_backup_ids,
             "tamper_mutations": tamper_mutations,
@@ -14680,7 +15536,7 @@ def run_autofix(args: argparse.Namespace) -> int:
                 urgency="normal",
                 sig=f"healed:{target_commit}:{','.join(sorted(all_promoted))}",
             )
-        elif overall_status in ("partial_heal", "failed", "infra_failed", "quota_exhausted") and not args.dry_run:
+        elif overall_status in ("partial_heal", "failed", "infra_failed", "quota_exhausted", "auth_failed") and not args.dry_run:
             notify_deduped(
                 f"T3 Code {target_version}: patch autofix {overall_status}",
                 f"See audit report: {md_path}",
@@ -14700,7 +15556,7 @@ def run_autofix(args: argparse.Namespace) -> int:
         return 0 if overall_status in ("healed", "infra_healed", "dry_run_passed", "partial_heal") else 1
 
     except (AutofixTerminated, KeyboardInterrupt, Exception) as exc:
-        err_str = scrub_secrets(f"{type(exc).__name__}: {exc}")
+        err_str = scrub_secrets(ledger_lib.strip_terminal_controls(f"{type(exc).__name__}: {exc}"))
         elapsed_s = time.monotonic() - run_start_monotonic
         termination_reason: str | None = None
         if isinstance(exc, KeyboardInterrupt) or (isinstance(exc, AutofixTerminated) and "SIGINT" in str(exc)):
@@ -14765,6 +15621,8 @@ def run_autofix(args: argparse.Namespace) -> int:
                 "dry_run": bool(args.dry_run),
                 "overall_status": status_label,
                 "termination_reason": termination_reason,
+                "llm_patch_attempts": llm_attempts,
+                "boot_id": get_boot_id(),
                 "error": err_str[:600],
                 **(
                     {"rollback_errors": list(exc.rollback_errors)}

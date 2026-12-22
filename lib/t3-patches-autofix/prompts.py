@@ -6,6 +6,8 @@ import json
 import re
 from typing import Any
 
+import ledger_lib
+
 HEALER_OUTPUT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
@@ -236,7 +238,7 @@ def build_healer_prompt(
 
 ## Failure Context
 ```
-{_truncate(error_context or "(none)", 6000)}
+{_truncate(ledger_lib.scrub_secret_patterns(error_context) if error_context else "(none)", 6000)}
 ```
 
 ## Recent Upstream Commits Touching Affected Paths
@@ -363,7 +365,7 @@ def build_infra_healer_prompt(
 
 ## Failure Context
 ```
-{_truncate(error_context or "(none)", 6000)}
+{_truncate(ledger_lib.scrub_secret_patterns(error_context) if error_context else "(none)", 6000)}
 ```
 
 ## Recent Upstream Commits Touching Server/Desktop Config & Packaging
@@ -406,7 +408,7 @@ Return `"verdict": "APPROVE"`, `"security_ok": true`, `"test_integrity_ok": true
 
 ## Original Failure Context
 ```
-{_truncate(error_context or "(none)", 4000)}
+{_truncate(ledger_lib.scrub_secret_patterns(error_context) if error_context else "(none)", 4000)}
 ```
 
 ## Upstream Commits
@@ -566,6 +568,22 @@ def format_agy_file_prompt(prompt_file: str) -> str:
     )
 
 
+def _sanitize_schema_diag_val(val: Any) -> Any:
+    """Recursively strip terminal controls and redact secrets before repr() in schema validation errors."""
+    if isinstance(val, str):
+        return ledger_lib.scrub_secret_patterns(val)
+    if isinstance(val, list):
+        return [_sanitize_schema_diag_val(v) for v in val]
+    if isinstance(val, tuple):
+        return tuple(_sanitize_schema_diag_val(v) for v in val)
+    if isinstance(val, dict):
+        return {
+            (_sanitize_schema_diag_val(k) if isinstance(k, str) else k): _sanitize_schema_diag_val(v)
+            for k, v in val.items()
+        }
+    return val
+
+
 def validate_json_schema(
     value: Any,
     schema: dict[str, Any],
@@ -616,7 +634,8 @@ def validate_json_schema(
     if "enum" in schema:
         allowed_vals = schema["enum"]
         if not any(type(value) is type(a) and value == a for a in allowed_vals):
-            return False, [f"{path}: value {value!r} not in enum {allowed_vals!r}"]
+            safe_val = _sanitize_schema_diag_val(value)
+            return False, [f"{path}: value {safe_val!r} not in enum {allowed_vals!r}"]
 
     errors: list[str] = []
     if expected_type == "array" and isinstance(value, list):
@@ -636,7 +655,8 @@ def validate_json_schema(
         if schema.get("additionalProperties") is False:
             extra_keys = sorted(k for k in value.keys() if k not in props)
             if extra_keys:
-                errors.append(f"{path}: unexpected additional properties {extra_keys!r}")
+                safe_extra = [_sanitize_schema_diag_val(k) for k in extra_keys]
+                errors.append(f"{path}: unexpected additional properties {safe_extra!r}")
         for k, sub_schema in props.items():
             if k in value and isinstance(sub_schema, dict):
                 ok_k, errs_k = validate_json_schema(value[k], sub_schema, path=f"{path}.{k}")

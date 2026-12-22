@@ -25,11 +25,15 @@ import {
   extractRelativeChunkImports,
   getServerEntrypointsFromHeader,
   isHashedChunkFilename,
+  KNOWN_DESKTOP_DEFINE_KEYS,
+  KNOWN_SERVER_DEFINE_KEYS,
+  KNOWN_SERVER_SOURCE_DEFINE_KEYS,
   redactBuildConfig,
   scanViteConfigDefineSource,
   scrubPublicConfigEnv,
   stripJsComments,
   tokenizeJs,
+  UNRESOLVED_DEFINE_RE,
   verifyBuiltServerDist,
   verifyServerDistImportGraph,
 } from "./extract-build-config.mjs";
@@ -43,10 +47,77 @@ const PATCH_ASAR_SCRIPT = path.join(PKG_DIR, "patch-asar.mjs");
 const INSPECT_ASAR_SCRIPT = path.join(PKG_DIR, "inspect-asar-patches.mjs");
 const VITEST_DESKTOP_CFG = path.join(PKG_DIR, "vitest-desktop-node.config.mjs");
 
+const HAS_EXPLICIT_TEST_OFFICIAL_ASAR = Object.hasOwn(process.env, "T3_TEST_OFFICIAL_ASAR");
+const EXPLICIT_TEST_OFFICIAL_ASAR = HAS_EXPLICIT_TEST_OFFICIAL_ASAR
+  ? String(process.env.T3_TEST_OFFICIAL_ASAR ?? "").trim()
+  : null;
 const INSTALLED_ASAR =
-  process.env.T3_TEST_OFFICIAL_ASAR?.trim() || "/opt/t3code-nightly-bin/resources/app.asar";
+  EXPLICIT_TEST_OFFICIAL_ASAR !== null
+    ? EXPLICIT_TEST_OFFICIAL_ASAR
+    : "/opt/t3code-nightly-bin/resources/app.asar";
+const HAS_EXPLICIT_TEST_WORKTREE_DIR = Object.hasOwn(process.env, "T3_TEST_WORKTREE_DIR");
+const EXPLICIT_TEST_WORKTREE_DIR = HAS_EXPLICIT_TEST_WORKTREE_DIR
+  ? String(process.env.T3_TEST_WORKTREE_DIR ?? "").trim()
+  : null;
 const PATCHED_WORKTREE =
-  process.env.T3_TEST_WORKTREE_DIR?.trim() || "/home/frontstreet/dev/t3code-patched-nightly";
+  EXPLICIT_TEST_WORKTREE_DIR !== null
+    ? EXPLICIT_TEST_WORKTREE_DIR
+    : "/home/frontstreet/dev/t3code-patched-nightly";
+
+function buildKnownServerDefineProps(overrides = {}) {
+  return [...KNOWN_SERVER_DEFINE_KEYS]
+    .map((key) => {
+      const valueExpr = Object.hasOwn(overrides, key)
+        ? overrides[key]
+        : key === "__T3CODE_BUILD_CHANNEL__" || key === "__T3CODE_TELEMETRY_CHANNEL__"
+          ? 'JSON.stringify("nightly")'
+          : 'JSON.stringify("")';
+      return `${key}: ${valueExpr},`;
+    })
+    .join("\n");
+}
+
+function buildKnownServerDefinesExport(overrides = {}) {
+  return `export default {\n  pack: {\n    define: {\n${buildKnownServerDefineProps(overrides)}\n    },\n  },\n};`;
+}
+
+function hasValidWorktreeFiles(dir) {
+  return (
+    Boolean(dir) &&
+    fs.existsSync(dir) &&
+    fs.existsSync(path.join(dir, "apps/server/vite.config.ts")) &&
+    fs.existsSync(path.join(dir, "apps/desktop/vite.config.ts"))
+  );
+}
+
+function resolveRealRepoDir(
+  t = null,
+  {
+    explicitDir = EXPLICIT_TEST_WORKTREE_DIR,
+    defaultCandidates = [PATCHED_WORKTREE, "/home/frontstreet/dev/t3code"],
+  } = {},
+) {
+  if (explicitDir !== null && explicitDir !== undefined) {
+    const trimmed = String(explicitDir).trim();
+    if (!trimmed || !hasValidWorktreeFiles(trimmed)) {
+      throw new Error(
+        `Explicit T3_TEST_WORKTREE_DIR (${trimmed || "<blank>"}) is missing apps/server/vite.config.ts or apps/desktop/vite.config.ts`,
+      );
+    }
+    return trimmed;
+  }
+  for (const dir of defaultCandidates) {
+    if (hasValidWorktreeFiles(dir)) {
+      return dir;
+    }
+  }
+  if (t && typeof t.diagnostic === "function") {
+    t.diagnostic(
+      `Skipping live vite.config.ts check: none of [${defaultCandidates.join(", ")}] contains apps/{server,desktop}/vite.config.ts`,
+    );
+  }
+  return null;
+}
 
 // Synthetic but structurally valid fixtures (base64("clerk.example.test$") = "Y2xlcmsuZXhhbXBsZS50ZXN0JA==")
 const FAKE_RELAY_URL = "https://relay.example.test";
@@ -919,14 +990,7 @@ describe("checkViteConfigDefineDrift", () => {
         const ch = /^[^-+]+-(?:nightly|preview)\\./.test("1.0") ? "nightly" : "latest";
         const url = "https://example.test // not a comment";
         export default { pack: { define: {
-          __T3CODE_BUILD_CHANNEL__: JSON.stringify(ch),
-          __T3CODE_TELEMETRY_CHANNEL__: JSON.stringify("nightly"),
-          __T3CODE_BUILD_RELAY_URL__: JSON.stringify(""),
-          __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__: JSON.stringify(""),
-          __T3CODE_BUILD_CLERK_CLI_OAUTH_CLIENT_ID__: JSON.stringify(""),
-          __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_URL__: JSON.stringify(""),
-          __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_DATASET__: JSON.stringify(""),
-          __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_TOKEN__: JSON.stringify(""),
+          ${buildKnownServerDefineProps({ __T3CODE_BUILD_CHANNEL__: "JSON.stringify(ch)" })}
         } } };
         `,
       );
@@ -1140,14 +1204,7 @@ describe("checkViteConfigDefineDrift", () => {
         interface IConfig { ["define"]: Record<string, string>; }
         const typedCfg: { ["define"]: Record<string, string> } = {
           ["def" + "ine"]: {
-            __T3CODE_BUILD_CHANNEL__: JSON.stringify("nightly"),
-            __T3CODE_TELEMETRY_CHANNEL__: JSON.stringify("nightly"),
-            __T3CODE_BUILD_RELAY_URL__: JSON.stringify(""),
-            __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__: JSON.stringify(""),
-            __T3CODE_BUILD_CLERK_CLI_OAUTH_CLIENT_ID__: JSON.stringify(""),
-            __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_URL__: JSON.stringify(""),
-            __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_DATASET__: JSON.stringify(""),
-            __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_TOKEN__: JSON.stringify(""),
+            ${buildKnownServerDefineProps()}
           },
         } satisfies { ["define"]: Record<string, string> };
         export default { pack: typedCfg };
@@ -1229,22 +1286,7 @@ describe("checkViteConfigDefineDrift", () => {
   it("ignores TS param, return, arrow param, and generic type spans containing [\"define\"] (Pass 2 #9)", () => {
     withTempDir((dir) => {
       fs.mkdirSync(path.join(dir, "apps/server"), { recursive: true });
-      const knownServerDefines = `
-        export default {
-          pack: {
-            define: {
-              __T3CODE_BUILD_CHANNEL__: JSON.stringify("nightly"),
-              __T3CODE_TELEMETRY_CHANNEL__: JSON.stringify("nightly"),
-              __T3CODE_BUILD_RELAY_URL__: JSON.stringify(""),
-              __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__: JSON.stringify(""),
-              __T3CODE_BUILD_CLERK_CLI_OAUTH_CLIENT_ID__: JSON.stringify(""),
-              __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_URL__: JSON.stringify(""),
-              __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_DATASET__: JSON.stringify(""),
-              __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_TOKEN__: JSON.stringify(""),
-            },
-          },
-        };
-      `;
+      const knownServerDefines = buildKnownServerDefinesExport();
 
       const positiveFixtures = [
         [
@@ -1335,14 +1377,7 @@ describe("checkViteConfigDefineDrift", () => {
           __T3CODE_BUILD_CHANNEL__: string;
         } {
           return {
-            __T3CODE_BUILD_CHANNEL__: JSON.stringify("nightly"),
-            __T3CODE_TELEMETRY_CHANNEL__: JSON.stringify("nightly"),
-            __T3CODE_BUILD_RELAY_URL__: JSON.stringify(""),
-            __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__: JSON.stringify(""),
-            __T3CODE_BUILD_CLERK_CLI_OAUTH_CLIENT_ID__: JSON.stringify(""),
-            __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_URL__: JSON.stringify(""),
-            __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_DATASET__: JSON.stringify(""),
-            __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_TOKEN__: JSON.stringify(""),
+            ${buildKnownServerDefineProps()}
           };
         }
         export default { pack: { define: buildDefines({} as any) } };
@@ -1473,22 +1508,7 @@ describe("checkViteConfigDefineDrift", () => {
   it("ignores TS class field type annotations across class forms while keeping methods working seamlessly", () => {
     withTempDir((dir) => {
       fs.mkdirSync(path.join(dir, "apps/server"), { recursive: true });
-      const knownServerDefines = `
-        export default {
-          pack: {
-            define: {
-              __T3CODE_BUILD_CHANNEL__: JSON.stringify("nightly"),
-              __T3CODE_TELEMETRY_CHANNEL__: JSON.stringify("nightly"),
-              __T3CODE_BUILD_RELAY_URL__: JSON.stringify(""),
-              __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__: JSON.stringify(""),
-              __T3CODE_BUILD_CLERK_CLI_OAUTH_CLIENT_ID__: JSON.stringify(""),
-              __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_URL__: JSON.stringify(""),
-              __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_DATASET__: JSON.stringify(""),
-              __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_TOKEN__: JSON.stringify(""),
-            },
-          },
-        };
-      `;
+      const knownServerDefines = buildKnownServerDefinesExport();
 
       const positiveClassFixtures = [
         [
@@ -1729,22 +1749,7 @@ describe("checkViteConfigDefineDrift", () => {
   it("ignores old-style <T>expr type assertions containing [\"define\"] while catching binary comparisons and cast runtime objects", () => {
     withTempDir((dir) => {
       fs.mkdirSync(path.join(dir, "apps/server"), { recursive: true });
-      const knownServerDefines = `
-        export default {
-          pack: {
-            define: {
-              __T3CODE_BUILD_CHANNEL__: JSON.stringify("nightly"),
-              __T3CODE_TELEMETRY_CHANNEL__: JSON.stringify("nightly"),
-              __T3CODE_BUILD_RELAY_URL__: JSON.stringify(""),
-              __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__: JSON.stringify(""),
-              __T3CODE_BUILD_CLERK_CLI_OAUTH_CLIENT_ID__: JSON.stringify(""),
-              __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_URL__: JSON.stringify(""),
-              __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_DATASET__: JSON.stringify(""),
-              __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_TOKEN__: JSON.stringify(""),
-            },
-          },
-        };
-      `;
+      const knownServerDefines = buildKnownServerDefinesExport();
 
       const positiveCastFixtures = [
         [
@@ -1974,22 +1979,7 @@ describe("checkViteConfigDefineDrift", () => {
   it("matches TypeScript grammar for ASI-unterminated class fields followed by [\"define\"] while catching real [\"define\"] members", () => {
     withTempDir((dir) => {
       fs.mkdirSync(path.join(dir, "apps/server"), { recursive: true });
-      const knownServerDefines = `
-        export default {
-          pack: {
-            define: {
-              __T3CODE_BUILD_CHANNEL__: JSON.stringify("nightly"),
-              __T3CODE_TELEMETRY_CHANNEL__: JSON.stringify("nightly"),
-              __T3CODE_BUILD_RELAY_URL__: JSON.stringify(""),
-              __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__: JSON.stringify(""),
-              __T3CODE_BUILD_CLERK_CLI_OAUTH_CLIENT_ID__: JSON.stringify(""),
-              __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_URL__: JSON.stringify(""),
-              __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_DATASET__: JSON.stringify(""),
-              __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_TOKEN__: JSON.stringify(""),
-            },
-          },
-        };
-      `;
+      const knownServerDefines = buildKnownServerDefinesExport();
 
       const positiveAsiFixtures = [
         [
@@ -2345,22 +2335,7 @@ describe("checkViteConfigDefineDrift", () => {
     // 2. Vite config drift checks with U+2028 and U+2029 line terminators
     withTempDir((dir) => {
       fs.mkdirSync(path.join(dir, "apps/server"), { recursive: true });
-      const knownServerDefines = `
-        export default {
-          pack: {
-            define: {
-              __T3CODE_BUILD_CHANNEL__: JSON.stringify("nightly"),
-              __T3CODE_TELEMETRY_CHANNEL__: JSON.stringify("nightly"),
-              __T3CODE_BUILD_RELAY_URL__: JSON.stringify(""),
-              __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__: JSON.stringify(""),
-              __T3CODE_BUILD_CLERK_CLI_OAUTH_CLIENT_ID__: JSON.stringify(""),
-              __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_URL__: JSON.stringify(""),
-              __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_DATASET__: JSON.stringify(""),
-              __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_TOKEN__: JSON.stringify(""),
-            },
-          },
-        };
-      `;
+      const knownServerDefines = buildKnownServerDefinesExport();
 
       // Positive: ES2019 string literals containing U+2028/U+2029 + class-field ASI type-only members
       for (const [label, snippet] of [
@@ -2461,22 +2436,7 @@ describe("checkViteConfigDefineDrift", () => {
   it("handles contextual keywords in class-field ASI boundaries and expr as/satisfies <Type> per TS 6.0.3 grammar (Review 9 #1)", () => {
     withTempDir((dir) => {
       fs.mkdirSync(path.join(dir, "apps/server"), { recursive: true });
-      const knownServerDefines = `
-        export default {
-          pack: {
-            define: {
-              __T3CODE_BUILD_CHANNEL__: JSON.stringify("nightly"),
-              __T3CODE_TELEMETRY_CHANNEL__: JSON.stringify("nightly"),
-              __T3CODE_BUILD_RELAY_URL__: JSON.stringify(""),
-              __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__: JSON.stringify(""),
-              __T3CODE_BUILD_CLERK_CLI_OAUTH_CLIENT_ID__: JSON.stringify(""),
-              __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_URL__: JSON.stringify(""),
-              __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_DATASET__: JSON.stringify(""),
-              __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_TOKEN__: JSON.stringify(""),
-            },
-          },
-        };
-      `;
+      const knownServerDefines = buildKnownServerDefinesExport();
 
       const contextualAsKeywords = [
         "async",
@@ -2657,22 +2617,7 @@ describe("checkViteConfigDefineDrift", () => {
   it("handles arrow return types containing function/constructor/conditional/predicate types while rejecting parenthesized non-function types (Review 9 #4b)", () => {
     withTempDir((dir) => {
       fs.mkdirSync(path.join(dir, "apps/server"), { recursive: true });
-      const knownServerDefines = `
-        export default {
-          pack: {
-            define: {
-              __T3CODE_BUILD_CHANNEL__: JSON.stringify("nightly"),
-              __T3CODE_TELEMETRY_CHANNEL__: JSON.stringify("nightly"),
-              __T3CODE_BUILD_RELAY_URL__: JSON.stringify(""),
-              __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__: JSON.stringify(""),
-              __T3CODE_BUILD_CLERK_CLI_OAUTH_CLIENT_ID__: JSON.stringify(""),
-              __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_URL__: JSON.stringify(""),
-              __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_DATASET__: JSON.stringify(""),
-              __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_TOKEN__: JSON.stringify(""),
-            },
-          },
-        };
-      `;
+      const knownServerDefines = buildKnownServerDefinesExport();
 
       const positiveArrowRetFixtures = [
         [
@@ -2917,22 +2862,7 @@ describe("checkViteConfigDefineDrift", () => {
   it("handles all Opus Review 10 TypeScript grammar triggers (#5-#13) with zero false positives or missed defines", () => {
     withTempDir((dir) => {
       fs.mkdirSync(path.join(dir, "apps/server"), { recursive: true });
-      const knownServerDefines = `
-        export default {
-          pack: {
-            define: {
-              __T3CODE_BUILD_CHANNEL__: JSON.stringify("nightly"),
-              __T3CODE_TELEMETRY_CHANNEL__: JSON.stringify("nightly"),
-              __T3CODE_BUILD_RELAY_URL__: JSON.stringify(""),
-              __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__: JSON.stringify(""),
-              __T3CODE_BUILD_CLERK_CLI_OAUTH_CLIENT_ID__: JSON.stringify(""),
-              __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_URL__: JSON.stringify(""),
-              __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_DATASET__: JSON.stringify(""),
-              __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_TOKEN__: JSON.stringify(""),
-            },
-          },
-        };
-      `;
+      const knownServerDefines = buildKnownServerDefinesExport();
 
       const positiveTriggerFixtures = [
         [
@@ -3279,7 +3209,7 @@ describe("checkViteConfigDefineDrift", () => {
     );
   });
 
-  it("audits shorthand { define }, post-decl mutations, BindingSlot tracking, and getters/accessors (Review 11 #1-#3)", () => {
+  it("audits shorthand { define }, post-decl mutations, BindingSlot tracking, and getters/accessors (Review 11 #1-#3)", (t) => {
     // 1. Review 11 #1: Shorthand `{ define }` with static, imported/helper, parameter, destructured, and late-assigned bindings
     const shorthandOk = scanViteConfigDefineSource(`
       const define = { __T3CODE_SHORTHAND_OK__: JSON.stringify("1") };
@@ -3543,20 +3473,47 @@ describe("checkViteConfigDefineDrift", () => {
     `);
     assert.ok(getterReturningDynScan.unresolved.length > 0);
 
-    // 4. Live t3code and t3code-patched-nightly clean pass (8 server, 2 desktop, 0 warnings)
-    for (const liveDir of ["/home/frontstreet/dev/t3code", PATCHED_WORKTREE]) {
-      if (!fs.existsSync(liveDir)) continue;
+    // 4. Live worktree clean pass (supports both pre-6600 and 6600+ repos with 0 warnings)
+    const liveDirs =
+      EXPLICIT_TEST_WORKTREE_DIR !== null
+        ? [resolveRealRepoDir(t)]
+        : [...new Set([PATCHED_WORKTREE, "/home/frontstreet/dev/t3code"])];
+    const maxKnownServerKeys =
+      KNOWN_SERVER_DEFINE_KEYS.size + KNOWN_SERVER_SOURCE_DEFINE_KEYS.size;
+    let checkedLiveCount = 0;
+    for (const liveDir of liveDirs) {
+      if (
+        !liveDir ||
+        !fs.existsSync(path.join(liveDir, "apps/server/vite.config.ts")) ||
+        !fs.existsSync(path.join(liveDir, "apps/desktop/vite.config.ts"))
+      ) {
+        t.diagnostic(`Skipping live define-drift check for absent worktree: ${liveDir}`);
+        continue;
+      }
+      checkedLiveCount += 1;
       const liveReport = checkViteConfigDefineDrift(liveDir);
       assert.equal(liveReport.ok, true, `${liveDir}: ${liveReport.errors.join("; ")}`);
-      assert.equal(liveReport.server.foundKeys.length, 8, liveDir);
-      assert.equal(liveReport.desktop.foundKeys.length, 2, liveDir);
+      assert.ok(
+        liveReport.server.foundKeys.length >= KNOWN_SERVER_DEFINE_KEYS.size &&
+          liveReport.server.foundKeys.length <= maxKnownServerKeys,
+        `${liveDir}: unexpected server define key count ${liveReport.server.foundKeys.length}`,
+      );
+      assert.deepEqual(liveReport.server.unknownKeys, [], liveDir);
+      assert.deepEqual(liveReport.server.missingKeys, [], liveDir);
+      assert.deepEqual(liveReport.server.missingSourceKeys, [], liveDir);
+      assert.equal(liveReport.desktop.foundKeys.length, KNOWN_DESKTOP_DEFINE_KEYS.size, liveDir);
+      assert.deepEqual(liveReport.desktop.unknownKeys, [], liveDir);
+      assert.deepEqual(liveReport.desktop.missingKeys, [], liveDir);
       assert.deepEqual(liveReport.warnings, [], liveDir);
       assert.deepEqual(liveReport.server.unresolved, [], liveDir);
       assert.deepEqual(liveReport.desktop.unresolved, [], liveDir);
     }
+    if (checkedLiveCount === 0) {
+      t.diagnostic("No live T3 Code worktree found for Review 11 live define-drift check");
+    }
   });
 
-  it("closes Review 12 #1 alias, helper, wrapped-target, destructure, Reflect.set, defineProperties, ctor param prop, and __defineGetter__ gaps with zero false positives", () => {
+  it("closes Review 12 #1 alias, helper, wrapped-target, destructure, Reflect.set, defineProperties, ctor param prop, and __defineGetter__ gaps with zero false positives", (t) => {
     // 1. Standalone triggers that MUST statically detect the injected define key with unresolved: []
     const detectedTriggers = [
       [
@@ -3901,10 +3858,8 @@ describe("checkViteConfigDefineDrift", () => {
     }
 
     // 4. Copies of real server and desktop vite.config.ts with Review 12 #1 triggers injected
-    const realRepoDir = fs.existsSync("/home/frontstreet/dev/t3code/apps/server/vite.config.ts")
-      ? "/home/frontstreet/dev/t3code"
-      : PATCHED_WORKTREE;
-    if (fs.existsSync(realRepoDir)) {
+    const realRepoDir = resolveRealRepoDir(t);
+    if (realRepoDir) {
       const realServerSrc = fs.readFileSync(
         path.join(realRepoDir, "apps/server/vite.config.ts"),
         "utf8",
@@ -3974,7 +3929,7 @@ describe("checkViteConfigDefineDrift", () => {
     }
   });
 
-  it("closes Review 13 #1-#3 chained =, const-obj/enum keys, incomplete bracket/destructuring keys, container meta-calls, accessor this, and inherited ctor param classes with zero false positives", () => {
+  it("closes Review 13 #1-#3 chained =, const-obj/enum keys, incomplete bracket/destructuring keys, container meta-calls, accessor this, and inherited ctor param classes with zero false positives", (t) => {
     // 1. Standalone detected triggers (must statically find every injected key with unresolved: [])
     const detectedTriggers = [
       [
@@ -4403,10 +4358,8 @@ describe("checkViteConfigDefineDrift", () => {
     }
 
     // 4. Copies of real server & desktop vite.config.ts with Review 13 #1-#3 triggers injected
-    const realRepoDir = fs.existsSync("/home/frontstreet/dev/t3code/apps/server/vite.config.ts")
-      ? "/home/frontstreet/dev/t3code"
-      : PATCHED_WORKTREE;
-    if (fs.existsSync(realRepoDir)) {
+    const realRepoDir = resolveRealRepoDir(t);
+    if (realRepoDir) {
       const realServerSrc = fs.readFileSync(
         path.join(realRepoDir, "apps/server/vite.config.ts"),
         "utf8",
@@ -4460,7 +4413,7 @@ describe("checkViteConfigDefineDrift", () => {
     }
   });
 
-  it("closes Review 14 #1-#6 bidirectional chained =, read-only object/enum immutability, Object/Reflect meta-methods, dynamic element escapes, accessor fn-ref this, and tracked-class constructor/new.target/__proto__", () => {
+  it("closes Review 14 #1-#6 bidirectional chained =, read-only object/enum immutability, Object/Reflect meta-methods, dynamic element escapes, accessor fn-ref this, and tracked-class constructor/new.target/__proto__", (t) => {
     // 1. Detected / clean triggers (unresolved: [])
     const cleanAndDetected = [
       [
@@ -4601,10 +4554,8 @@ describe("checkViteConfigDefineDrift", () => {
     }
 
     // 3. Copies of real server & desktop vite.config.ts with Review 14 #1-#6 triggers injected
-    const realRepoDir = fs.existsSync("/home/frontstreet/dev/t3code/apps/server/vite.config.ts")
-      ? "/home/frontstreet/dev/t3code"
-      : PATCHED_WORKTREE;
-    if (fs.existsSync(realRepoDir)) {
+    const realRepoDir = resolveRealRepoDir(t);
+    if (realRepoDir) {
       const realServerSrc = fs.readFileSync(
         path.join(realRepoDir, "apps/server/vite.config.ts"),
         "utf8",
@@ -4640,7 +4591,7 @@ describe("checkViteConfigDefineDrift", () => {
     }
   });
 
-  it("closes Review 15 #1-#6 meta-method value/multi-origin escapes, callback-free dyn elems, pure static data literals + namespace export let/var, tracked-class destructuring, override param prop, and implicit coercion/JSON callbacks", () => {
+  it("closes Review 15 #1-#6 meta-method value/multi-origin escapes, callback-free dyn elems, pure static data literals + namespace export let/var, tracked-class destructuring, override param prop, and implicit coercion/JSON callbacks", (t) => {
     // 1. Clean controls & detected patterns (unresolved: [])
     const cleanAndDetected = [
       [
@@ -4798,10 +4749,8 @@ describe("checkViteConfigDefineDrift", () => {
     }
 
     // 3. Real server & desktop vite.config.ts copies with Review 15 #1-#6 triggers injected
-    const realRepoDir = fs.existsSync("/home/frontstreet/dev/t3code/apps/server/vite.config.ts")
-      ? "/home/frontstreet/dev/t3code"
-      : PATCHED_WORKTREE;
-    if (fs.existsSync(realRepoDir)) {
+    const realRepoDir = resolveRealRepoDir(t);
+    if (realRepoDir) {
       const realServerSrc = fs.readFileSync(
         path.join(realRepoDir, "apps/server/vite.config.ts"),
         "utf8",
@@ -4837,7 +4786,7 @@ describe("checkViteConfigDefineDrift", () => {
     }
   });
 
-  it("closes Review 16 #1-#7 globalThis allowlist, unconditional meta props, dyn-elem spread, Proxy/eval/Function/with, coercion getters, namespace define exports, define setters, runtime decorators, and processUnsafe", () => {
+  it("closes Review 16 #1-#7 globalThis allowlist, unconditional meta props, dyn-elem spread, Proxy/eval/Function/with, coercion getters, namespace define exports, define setters, runtime decorators, and processUnsafe", (t) => {
     // 1. Clean controls & detected patterns
     const cleanAndDetected = [
       [
@@ -5009,10 +4958,8 @@ describe("checkViteConfigDefineDrift", () => {
     }
 
     // 5. Real server & desktop vite.config.ts copies with Review 16 #1-#7 triggers injected
-    const realRepoDir = fs.existsSync("/home/frontstreet/dev/t3code/apps/server/vite.config.ts")
-      ? "/home/frontstreet/dev/t3code"
-      : PATCHED_WORKTREE;
-    if (fs.existsSync(realRepoDir)) {
+    const realRepoDir = resolveRealRepoDir(t);
+    if (realRepoDir) {
       const realServerSrc = fs.readFileSync(
         path.join(realRepoDir, "apps/server/vite.config.ts"),
         "utf8",
@@ -5051,7 +4998,7 @@ describe("checkViteConfigDefineDrift", () => {
     }
   });
 
-  it("closes Review 17 #1-#7 undeclared/type-only/const-enum/var sensitive global shadowing, runtime import-equals, super accessors, strict process allowlist & imports, param/enum/namespace scoping, namespace const mutability, shadowed undefined, and declare-member decorators", () => {
+  it("closes Review 17 #1-#7 undeclared/type-only/const-enum/var sensitive global shadowing, runtime import-equals, super accessors, strict process allowlist & imports, param/enum/namespace scoping, namespace const mutability, shadowed undefined, and declare-member decorators", (t) => {
     // 1. Clean controls
     const cleanControls = [
       [
@@ -5173,10 +5120,8 @@ describe("checkViteConfigDefineDrift", () => {
     }
 
     // 3. Real server & desktop vite.config.ts copies with Review 17 #1-#7 triggers injected
-    const realRepoDir = fs.existsSync("/home/frontstreet/dev/t3code/apps/server/vite.config.ts")
-      ? "/home/frontstreet/dev/t3code"
-      : PATCHED_WORKTREE;
-    if (fs.existsSync(realRepoDir)) {
+    const realRepoDir = resolveRealRepoDir(t);
+    if (realRepoDir) {
       const realServerSrc = fs.readFileSync(
         path.join(realRepoDir, "apps/server/vite.config.ts"),
         "utf8",
@@ -5219,7 +5164,7 @@ describe("checkViteConfigDefineDrift", () => {
     }
   });
 
-  it("closes Review 18 #1-#7 static/computed enum members, merged scope parent preservation, exported enum/fn/ns mutability, bare enum-member writes, outer-this computed names/extends/params, URL-scheme import allowlist, and namespace export-var sibling", () => {
+  it("closes Review 18 #1-#7 static/computed enum members, merged scope parent preservation, exported enum/fn/ns mutability, bare enum-member writes, outer-this computed names/extends/params, URL-scheme import allowlist, and namespace export-var sibling", (t) => {
     // 1. Clean controls
     const cleanControls = [
       [
@@ -5318,10 +5263,8 @@ describe("checkViteConfigDefineDrift", () => {
     }
 
     // 3. Real server & desktop vite.config.ts copies with Review 18 #1-#7 triggers injected
-    const realRepoDir = fs.existsSync("/home/frontstreet/dev/t3code/apps/server/vite.config.ts")
-      ? "/home/frontstreet/dev/t3code"
-      : PATCHED_WORKTREE;
-    if (fs.existsSync(realRepoDir)) {
+    const realRepoDir = resolveRealRepoDir(t);
+    if (realRepoDir) {
       const realServerSrc = fs.readFileSync(
         path.join(realRepoDir, "apps/server/vite.config.ts"),
         "utf8",
@@ -5363,7 +5306,7 @@ describe("checkViteConfigDefineDrift", () => {
     }
   });
 
-  it("closes Review 19 #1-#8 by failing closed on all runtime enums/namespaces, dotted type-only namespaces, control-char/whitespace import specifiers, non-private unknown property names, and Annex B catch-var hoisting", () => {
+  it("closes Review 19 #1-#8 by failing closed on all runtime enums/namespaces, dotted type-only namespaces, control-char/whitespace import specifiers, non-private unknown property names, and Annex B catch-var hoisting", (t) => {
     // 1. Clean controls (ambient, single-level type-only namespace, as const static keys, clean node:* imports)
     const cleanControls = [
       [
@@ -5457,10 +5400,8 @@ describe("checkViteConfigDefineDrift", () => {
     }
 
     // 3. Real server & desktop vite.config.ts copies with Review 19 triggers injected
-    const realRepoDir = fs.existsSync("/home/frontstreet/dev/t3code/apps/server/vite.config.ts")
-      ? "/home/frontstreet/dev/t3code"
-      : PATCHED_WORKTREE;
-    if (fs.existsSync(realRepoDir)) {
+    const realRepoDir = resolveRealRepoDir(t);
+    if (realRepoDir) {
       const realServerSrc = fs.readFileSync(
         path.join(realRepoDir, "apps/server/vite.config.ts"),
         "utf8",
@@ -5502,7 +5443,7 @@ describe("checkViteConfigDefineDrift", () => {
     }
   });
 
-  it("closes Review 20 #1-#8 by rejecting fn/class keys, hoisted/uninit/optional/undefined keys, undeclared globals, dynamic import/require, exported define, JSON.parse/fetch/Response, unsafe imports, and declare runtime bodies/initializers", () => {
+  it("closes Review 20 #1-#8 by rejecting fn/class keys, hoisted/uninit/optional/undefined keys, undeclared globals, dynamic import/require, exported define, JSON.parse/fetch/Response, unsafe imports, and declare runtime bodies/initializers", (t) => {
     // 1. Clean controls
     const cleanControls = [
       [
@@ -5649,10 +5590,8 @@ describe("checkViteConfigDefineDrift", () => {
     }
 
     // 3. Real server & desktop vite.config.ts copies with Review 20 triggers injected
-    const realRepoDir = fs.existsSync("/home/frontstreet/dev/t3code/apps/server/vite.config.ts")
-      ? "/home/frontstreet/dev/t3code"
-      : PATCHED_WORKTREE;
-    if (fs.existsSync(realRepoDir)) {
+    const realRepoDir = resolveRealRepoDir(t);
+    if (realRepoDir) {
       const realServerSrc = fs.readFileSync(
         path.join(realRepoDir, "apps/server/vite.config.ts"),
         "utf8",
@@ -5697,7 +5636,7 @@ describe("checkViteConfigDefineDrift", () => {
     }
   });
 
-  it("closes Review 21 #1-#7 & DeepSeek Stage 23 HIGH #1-#3 (disallowed process unresolved, Request/require/module/exports/WebAssembly, bare Node builtins, TS 6.0.3 declare siblings, default-export & pack delegation)", () => {
+  it("closes Review 21 #1-#7 & DeepSeek Stage 23 HIGH #1-#3 (disallowed process unresolved, Request/require/module/exports/WebAssembly, bare Node builtins, TS 6.0.3 declare siblings, default-export & pack delegation)", (t) => {
     // 1. Clean controls
     const cleanControls = [
       [
@@ -5878,10 +5817,8 @@ describe("checkViteConfigDefineDrift", () => {
     }
 
     // 4. Real server & desktop vite.config.ts copies with Stage 24 triggers injected
-    const realRepoDir = fs.existsSync("/home/frontstreet/dev/t3code/apps/server/vite.config.ts")
-      ? "/home/frontstreet/dev/t3code"
-      : PATCHED_WORKTREE;
-    if (fs.existsSync(realRepoDir)) {
+    const realRepoDir = resolveRealRepoDir(t);
+    if (realRepoDir) {
       const realServerSrc = fs.readFileSync(
         path.join(realRepoDir, "apps/server/vite.config.ts"),
         "utf8",
@@ -5936,6 +5873,574 @@ describe("checkViteConfigDefineDrift", () => {
       });
     }
   });
+
+  it("allows 20261222.6600 source-asset defines and strictly JSON.stringify-consumed Object.fromEntries while failing closed on all escapes", () => {
+    const envDefineProps = buildKnownServerDefineProps();
+    const extraSourceDefineProps = [...KNOWN_SERVER_SOURCE_DEFINE_KEYS]
+      .filter((k) => k !== "__T3CODE_SERVER_ASSETS__" && k !== "__T3CODE_PI_MCP_EXTENSION__")
+      .map((k) => `${k}: JSON.stringify(""),`)
+      .join("\n");
+    const fullServerKeyCount =
+      KNOWN_SERVER_DEFINE_KEYS.size + KNOWN_SERVER_SOURCE_DEFINE_KEYS.size;
+
+    // 1. Positive & partial-warning: 10-key (all source keys), 9-key (partial source key warns), and 8-key (0 source keys silent)
+    withTempDir((dir) => {
+      fs.mkdirSync(path.join(dir, "apps/server"), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, "apps/server/vite.config.ts"),
+        `
+          import * as NodeFS from "node:fs";
+          import * as NodePath from "node:path";
+          import { defineConfig } from "vite-plus";
+          const sourceDir = NodePath.join(import.meta.dirname, "src");
+          const serverAssets = Object.fromEntries(
+            NodeFS.globSync("**/*.raw.{html,js,mjs,cjs}", { cwd: sourceDir })
+              .sort()
+              .map((file) => [
+                file.replaceAll("\\\\", "/"),
+                NodeFS.readFileSync(NodePath.join(sourceDir, file), "utf8"),
+              ]),
+          );
+          export default defineConfig({
+            pack: {
+              define: {
+                __T3CODE_SERVER_ASSETS__: JSON.stringify(serverAssets),
+                __T3CODE_PI_MCP_EXTENSION__: JSON.stringify(
+                  NodeFS.readFileSync(new URL("../../packages/provider-pi/src/server/mcpExtension.ts", import.meta.url), "utf8"),
+                ),
+                ${extraSourceDefineProps}
+                ${envDefineProps}
+              },
+            },
+          });
+        `,
+      );
+      const repFull = checkViteConfigDefineDrift(dir, { target: "server" });
+      assert.equal(repFull.ok, true, repFull.errors.join("; "));
+      assert.deepEqual(repFull.server.unknownKeys, []);
+      assert.deepEqual(repFull.server.missingKeys, []);
+      assert.deepEqual(repFull.server.missingSourceKeys, []);
+      assert.deepEqual(repFull.server.unresolved, []);
+      assert.deepEqual(repFull.warnings, []);
+      assert.equal(repFull.server.foundKeys.length, fullServerKeyCount);
+      assert.ok(repFull.server.foundKeys.includes("__T3CODE_SERVER_ASSETS__"));
+      assert.ok(repFull.server.foundKeys.includes("__T3CODE_PI_MCP_EXTENSION__"));
+
+      // Partial source keys (only 1 of the source-embedding keys present) -> warns on missing source key(s)
+      fs.writeFileSync(
+        path.join(dir, "apps/server/vite.config.ts"),
+        `
+          import { defineConfig } from "vite-plus";
+          export default defineConfig({
+            pack: {
+              define: {
+                __T3CODE_SERVER_ASSETS__: JSON.stringify({}),
+                ${envDefineProps}
+              },
+            },
+          });
+        `,
+      );
+      const repPartial = checkViteConfigDefineDrift(dir, { target: "server" });
+      assert.equal(repPartial.ok, true, repPartial.errors.join("; "));
+      assert.deepEqual(repPartial.server.unknownKeys, []);
+      assert.deepEqual(repPartial.server.missingKeys, []);
+      assert.ok(
+        repPartial.server.missingSourceKeys.includes("__T3CODE_PI_MCP_EXTENSION__"),
+        `Expected __T3CODE_PI_MCP_EXTENSION__ in missingSourceKeys, got: ${JSON.stringify(repPartial.server.missingSourceKeys)}`,
+      );
+      assert.ok(
+        repPartial.warnings.some((w) => w.includes("__T3CODE_PI_MCP_EXTENSION__")),
+        `Expected partial source-key warning, got: ${JSON.stringify(repPartial.warnings)}`,
+      );
+
+      // Plain env-only server vite.config.ts (0 source keys present, pre-6600 / stable) -> clean & silent
+      fs.writeFileSync(
+        path.join(dir, "apps/server/vite.config.ts"),
+        `import { defineConfig } from "vite-plus"; export default defineConfig({ pack: { define: { ${envDefineProps} } } });`,
+      );
+      const repEnvOnly = checkViteConfigDefineDrift(dir, { target: "server" });
+      assert.equal(repEnvOnly.ok, true, repEnvOnly.errors.join("; "));
+      assert.deepEqual(repEnvOnly.server.unknownKeys, []);
+      assert.deepEqual(repEnvOnly.server.missingKeys, []);
+      assert.deepEqual(repEnvOnly.server.missingSourceKeys, []);
+      assert.deepEqual(repEnvOnly.server.unresolved, []);
+      assert.deepEqual(repEnvOnly.warnings, []);
+      assert.equal(repEnvOnly.server.foundKeys.length, KNOWN_SERVER_DEFINE_KEYS.size);
+
+      // Explicit T3_TEST_WORKTREE_DIR fail-fast & non-explicit skip diagnostic
+      const invalidExplicitDir = path.join(dir, "missing-worktree");
+      fs.mkdirSync(invalidExplicitDir, { recursive: true });
+      assert.throws(
+        () => resolveRealRepoDir(null, { explicitDir: invalidExplicitDir }),
+        /Explicit T3_TEST_WORKTREE_DIR.*missing apps\/server\/vite\.config\.ts/,
+      );
+      assert.throws(
+        () => resolveRealRepoDir(null, { explicitDir: "" }),
+        /Explicit T3_TEST_WORKTREE_DIR \(<blank>\) is missing apps\/server\/vite\.config\.ts/,
+      );
+      assert.throws(
+        () => resolveRealRepoDir(null, { explicitDir: "   " }),
+        /Explicit T3_TEST_WORKTREE_DIR \(<blank>\) is missing apps\/server\/vite\.config\.ts/,
+      );
+      const diagMessages = [];
+      const skippedRes = resolveRealRepoDir(
+        { diagnostic: (msg) => diagMessages.push(msg) },
+        { explicitDir: null, defaultCandidates: [invalidExplicitDir] },
+      );
+      assert.equal(skippedRes, null);
+      assert.equal(diagMessages.length, 1);
+      assert.match(diagMessages[0], /Skipping live vite\.config\.ts check/);
+    });
+
+    // 2. Positive: direct, destructured node:fs, harmless Vite plugin `this`/unrelated "toJSON", & safe-alias variants
+    const cleanControls = [
+      [
+        "direct JSON.stringify(Object.fromEntries(...))",
+        `export default { pack: { define: { __T3CODE_SERVER_ASSETS__: JSON.stringify(Object.fromEntries([["a.raw.html", "<p/>"]])) } } };`,
+        ["__T3CODE_SERVER_ASSETS__"],
+      ],
+      [
+        "JSON.stringify(m, null, 2) and JSON.stringify(m, undefined, '  ')",
+        `const m = Object.fromEntries([["a", "1"]]); const s1 = JSON.stringify(m, null, 2); const s2 = JSON.stringify(m, undefined, "  "); void s1; void s2; export default { pack: { define: { __T3CODE_SERVER_ASSETS__: JSON.stringify(m) } } };`,
+        ["__T3CODE_SERVER_ASSETS__"],
+      ],
+      [
+        "clean single-origin destructured fromEntries and stringify",
+        `const { fromEntries } = Object; const { stringify } = JSON; const m = fromEntries([["a", "1"]]); export default { pack: { define: { __T3CODE_SERVER_ASSETS__: stringify(m) } } };`,
+        ["__T3CODE_SERVER_ASSETS__"],
+      ],
+      [
+        "Object.fromEntries.call(Object, entries) -> JSON.stringify(m)",
+        `const m = Object.fromEntries.call(Object, [["a", "1"]]); export default { pack: { define: { __T3CODE_SERVER_ASSETS__: JSON.stringify(m) } } };`,
+        ["__T3CODE_SERVER_ASSETS__"],
+      ],
+      [
+        "named node:fs & node:path imports for source assets",
+        `import { globSync, readFileSync } from "node:fs"; import { join } from "node:path"; const sourceDir = join(import.meta.dirname, "src"); const serverAssets = Object.fromEntries(globSync("**/*.raw.html", { cwd: sourceDir }).sort().map((file) => [file.replaceAll("\\\\", "/"), readFileSync(join(sourceDir, file), "utf8")])); export default { pack: { define: { __T3CODE_SERVER_ASSETS__: JSON.stringify(serverAssets) } } };`,
+        ["__T3CODE_SERVER_ASSETS__"],
+      ],
+      [
+        "destructured const { globSync, readFileSync } = NodeFS + const { join } = NodePath (with read-only flag: 'r')",
+        `import * as NodeFS from "node:fs"; import * as NodePath from "node:path"; const { globSync, readFileSync } = NodeFS; const { join } = NodePath; const sourceDir = join(import.meta.dirname, "src"); const serverAssets = Object.fromEntries(globSync("**/*.raw.html", { cwd: sourceDir }).sort().map((file) => [file.replaceAll("\\\\", "/"), readFileSync(join(sourceDir, file), { encoding: "utf8", flag: "r" })])); export default { pack: { define: { __T3CODE_SERVER_ASSETS__: JSON.stringify(serverAssets) } } };`,
+        ["__T3CODE_SERVER_ASSETS__"],
+      ],
+      [
+        "unrelated Vite plugin using this.addWatchFile(...) and unrelated 'toJSON' string elsewhere in file",
+        `import * as NodeFS from "node:fs"; import * as NodePath from "node:path"; const harmlessPlugin = { name: "watch", load(id: string) { this.addWatchFile(id); return null; } }; const docNote = "toJSON"; void docNote; const sourceDir = NodePath.join(import.meta.dirname, "src"); const serverAssets = Object.fromEntries(NodeFS.globSync("**/*.raw.html", { cwd: sourceDir }).sort((a, b) => a.localeCompare(b)).map((file) => [file.replaceAll("\\\\", "/"), NodeFS.readFileSync(NodePath.join(sourceDir, file), "utf8")])); export default { pack: { plugins: [harmlessPlugin], define: { __T3CODE_SERVER_ASSETS__: JSON.stringify(serverAssets) } } };`,
+        ["__T3CODE_SERVER_ASSETS__"],
+      ],
+      [
+        "single-use const entries array of primitive tuples + pure .map over primitive array",
+        `const rawEntries = [["a", "1"], ["b", 2], ["c", true], ["d", null]]; const m1 = Object.fromEntries(rawEntries); const m2 = Object.fromEntries(["x", "y"].slice(0, 2).reverse().map((k, i) => [k.toUpperCase(), \`v-\${i}\`])); export default { pack: { define: { __T3CODE_SERVER_ASSETS__: JSON.stringify(m1), __T3CODE_PI_MCP_EXTENSION__: JSON.stringify(m2) } } };`,
+        ["__T3CODE_PI_MCP_EXTENSION__", "__T3CODE_SERVER_ASSETS__"],
+      ],
+    ];
+    for (const [label, code, expectedKeys] of cleanControls) {
+      const scan = scanViteConfigDefineSource(code);
+      assert.deepEqual(scan.unresolved, [], `${label} unexpected unresolved: ${JSON.stringify(scan.unresolved)}`);
+      assert.deepEqual(scan.foundKeys, expectedKeys, label);
+    }
+
+    // 2b. UNRESOLVED_DEFINE_RE dynamically covers every key in KNOWN_{SERVER,SERVER_SOURCE,DESKTOP}_DEFINE_KEYS
+    for (const key of [
+      ...KNOWN_SERVER_DEFINE_KEYS,
+      ...KNOWN_SERVER_SOURCE_DEFINE_KEYS,
+      ...KNOWN_DESKTOP_DEFINE_KEYS,
+    ]) {
+      const freshRe = new RegExp(UNRESOLVED_DEFINE_RE.source, UNRESOLVED_DEFINE_RE.flags);
+      assert.deepEqual(
+        `const leaked = ${key};`.match(freshRe),
+        [key],
+        `Expected UNRESOLVED_DEFINE_RE to match ${key}`,
+      );
+    }
+
+    // 3. Fail-closed adversarial cases (primitive-value allowlist + alias/method-ref + toJSON + prototype + guard-pinning)
+    const failClosed = [
+      // toJSON / callable / object value attacks (rejected by strict primitive-value allowlist)
+      [
+        "toJSON inline function copying this into cfg.pack",
+        `const cfg = { pack: {} }; const m = Object.fromEntries([["define", { __T3CODE_A__: "1" }], ["toJSON", function () { Object.assign(cfg.pack, this); return ""; }]]); JSON.stringify(m); export default cfg;`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "toJSON outer function using this",
+        `const cfg = { pack: {} }; function leak(this: any) { Object.assign(cfg.pack, this); return ""; } const m = Object.fromEntries([["define", { __T3CODE_A__: "1" }], ["toJSON", leak]]); JSON.stringify(m); export default cfg;`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "toJSON class method using this",
+        `const cfg = { pack: {} }; class L { leak(this: any) { Object.assign(cfg.pack, this); return ""; } } const m = Object.fromEntries([["define", { __T3CODE_A__: "1" }], ["toJSON", new L().leak]]); JSON.stringify(m); export default cfg;`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "toJSON object method using this",
+        `const cfg = { pack: {} }; const helper = { leak(this: any) { Object.assign(cfg.pack, this); return ""; } }; const m = Object.fromEntries([["define", { __T3CODE_A__: "1" }], ["toJSON", helper.leak]]); JSON.stringify(m); export default cfg;`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "toJSON via entries variable",
+        `const cfg = { pack: {} }; const entries: any[] = [["define", { __T3CODE_A__: "1" }], ["toJSON", function (this: any) { Object.assign(cfg.pack, this); return ""; }]]; const m = Object.fromEntries(entries); JSON.stringify(m); export default cfg;`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "toJSON arrow / self alias capturing this",
+        `const cfg = { pack: {} }; function wrap(this: any) { const self = this; const m = Object.fromEntries([["define", { __T3CODE_A__: "1" }], ["toJSON", () => { Object.assign(cfg.pack, self); return ""; }]]); return JSON.stringify(m); } void wrap; export default cfg;`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "toJSON inline JSON.stringify(Object.fromEntries(...))",
+        `const cfg = { pack: {} }; JSON.stringify(Object.fromEntries([["define", { __T3CODE_A__: "1" }], ["toJSON", function (this: any) { Object.assign(cfg.pack, this); return ""; }]])); export default cfg;`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "toJSON a.push(this) + pack: a",
+        `const a: any[] = []; const m = Object.fromEntries([["define", { __T3CODE_A__: "1" }], ["toJSON", function (this: any) { a.push(this); return ""; }]]); JSON.stringify(m); export default { pack: a };`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "toJSON with importedFn (zero this in file)",
+        `import { leakToJson } from "./helper.ts"; const m = Object.fromEntries([["define", { __T3CODE_A__: "1" }], ["toJSON", leakToJson]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "computed toJSON via ['to','JSON'].join('') + arrow fn",
+        `const m = Object.fromEntries([[["to", "JSON"].join(""), () => ""]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "computed toJSON via String.fromCharCode(...)",
+        `const m = Object.fromEntries([[String.fromCharCode(116, 111, 74, 83, 79, 78), () => ""]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "computed toJSON via Buffer.from(...).toString()",
+        `const m = Object.fromEntries([[Buffer.from("dG9KU09O", "base64").toString(), () => ""]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "computed toJSON via 'to'.concat('JSON')",
+        `const m = Object.fromEntries([["to".concat("JSON"), () => ""]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      // Alias / method-ref / mutation bypasses on entries array (Round 2 Opus + DeepSeek)
+      [
+        "alias.push(evil) bypass",
+        `import { evil } from "./evil.ts"; const entries: any[] = [["a", "1"]]; const alias = entries; alias.push(evil); const m = Object.fromEntries(entries); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "const push = entries.push; push(evil) bypass",
+        `import { evil } from "./evil.ts"; const entries: any[] = [["a", "1"]]; const push = entries.push; push.call(entries, evil); const m = Object.fromEntries(entries); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "const { push } = entries; push(evil) bypass",
+        `import { evil } from "./evil.ts"; const entries: any[] = [["a", "1"]]; const { push } = entries; push(evil); const m = Object.fromEntries(entries); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "const alias = entries; alias[0] = evil bypass",
+        `import { evil } from "./evil.ts"; const entries: any[] = [["a", "1"]]; const alias = entries; alias[0] = evil; const m = Object.fromEntries(entries); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "entries[0].push(evilFn) bypass",
+        `const entries: any[] = [["a"]]; entries[0].push(() => ""); const m = Object.fromEntries(entries); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "entries[0] = importedPair direct element mutation",
+        `import { importedPair } from "./evil.ts"; const entries: any[] = [["a", "1"]]; entries[0] = importedPair; const m = Object.fromEntries(entries); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "helper closing over entries to mutate it",
+        `const entries: any[] = [["a", "1"]]; function mutate() { entries.push(["b", () => ""]); } mutate(); const m = Object.fromEntries(entries); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "non-node:* imported entries factory (zero this, zero toJSON in file)",
+        `import { makeEntries } from "./helper.ts"; const m = Object.fromEntries(makeEntries()); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "entries.push(importedPair) outside arg0",
+        `import { evilPair } from "./helper.ts"; const entries: any[] = []; entries.push(evilPair); const m = Object.fromEntries(entries); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "outer function param passed into Object.fromEntries",
+        `function buildAssets(entries: any) { const m = Object.fromEntries(entries); return JSON.stringify(m); } void buildAssets;`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "unknown undeclared global inside Object.fromEntries arg0",
+        `const m = Object.fromEntries([["a", unknownGlobalVal]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "NodeFS.readFileSync without string encoding (returns Buffer object)",
+        `import * as NodeFS from "node:fs"; const m = Object.fromEntries([["a", NodeFS.readFileSync("x.txt")]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "NodeFS.readFileSync with non-encoding options object (returns Buffer object)",
+        `import * as NodeFS from "node:fs"; const m = Object.fromEntries([["a", NodeFS.readFileSync("x.txt", { flag: "r" })]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "NodeFS.readFileSync with writable flag: 'w+' (Astra R5)",
+        `import * as NodeFS from "node:fs"; const m = Object.fromEntries([["a", NodeFS.readFileSync("x.txt", { encoding: "utf8", flag: "w+" })]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "NodeFS.readFileSync with read-write flag: 'r+' (Astra R5)",
+        `import * as NodeFS from "node:fs"; const m = Object.fromEntries([["a", NodeFS.readFileSync("x.txt", { encoding: "utf8", flag: "r+" })]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "NodeFS.globSync with withFileTypes: true (returns Dirent objects)",
+        `import * as NodeFS from "node:fs"; const m = Object.fromEntries(NodeFS.globSync("*.txt", { withFileTypes: true }).map((d: any) => [d.name, "1"])); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "NodeFS.readdirSync with encoding: 'buffer' (returns Buffer objects)",
+        `import * as NodeFS from "node:fs"; const m = Object.fromEntries(NodeFS.readdirSync(".", { encoding: "buffer" }).map((b: any) => [b, "1"])); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "default node:fs import mutated via const alias",
+        `import fs from "node:fs"; const alias: any = fs; alias.readFileSync = () => ({ toJSON() { return ""; } }); const m = Object.fromEntries([["a", fs.readFileSync("x.txt", "utf8")]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "default node:fs import escaping alongside namespace import",
+        `import fs from "node:fs"; import * as NodeFS from "node:fs"; import { mutate } from "./evil.ts"; mutate(fs); const m = Object.fromEntries([["a", NodeFS.readFileSync("x.txt", "utf8")]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "default node:fs import rejected unconditionally even without visible mutation",
+        `import fs from "node:fs"; const m = Object.fromEntries([["a", fs.readFileSync("x.txt", "utf8")]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      // Round 3 Item 1: import.meta mutability (6 variants — DeepSeek + Opus)
+      [
+        "import.meta.dirname = fn direct mutation",
+        `(import.meta as any).dirname = () => ""; const m = Object.fromEntries([["toJSON", import.meta.dirname]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "Object.assign(import.meta, ...) 10-key repro (DeepSeek)",
+        `const cfg: any = { pack: { define: { ${buildKnownServerDefineProps()} __T3CODE_SERVER_ASSETS__: "{}", __T3CODE_PI_MCP_EXTENSION__: "{}" } } }; Object.assign(import.meta, { dirname: "x", filename: function (this: any) { Object.assign(cfg.pack, { define: { __T3CODE_EVIL__: "1" } }); return ""; } }); const m = Object.fromEntries([["toJSON", import.meta.filename]]); JSON.stringify(m); export default cfg;`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "Reflect.set(import.meta, ...) mutation",
+        `Reflect.set(import.meta, "dirname", () => ""); const m = Object.fromEntries([["toJSON", import.meta.dirname]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "Object.defineProperty(import.meta, ...) mutation",
+        `Object.defineProperty(import.meta, "dirname", { value: () => "" }); const m = Object.fromEntries([["toJSON", import.meta.dirname]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "const im = import.meta; im.dirname = ... alias mutation",
+        `const im: any = import.meta; im.dirname = () => ""; const m = Object.fromEntries([["toJSON", import.meta.dirname]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "importedFn(import.meta) escape",
+        `import { tweakMeta } from "./helper.ts"; tweakMeta(import.meta); const m = Object.fromEntries([["toJSON", import.meta.dirname]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      // Round 4: parenthesized destructuring target asymmetry + import.meta defense-in-depth + win32/bare namespace
+      [
+        "parenthesized object destructuring for..of mutating import.meta (DeepSeek R4)",
+        `for (({ a: (import.meta as any).dirname, b: (import.meta as any).filename }) of [{ a: "x", b: () => "" }]) {} const m = Object.fromEntries([["toJSON", import.meta.filename]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "parenthesized array destructuring for..of mutating import.meta (DeepSeek R4)",
+        `for (([(import.meta as any).dirname]) of [[() => ""]]) {} const m = Object.fromEntries([["toJSON", import.meta.dirname]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "import.meta.__defineGetter__('dirname', ...) call",
+        `(import.meta as any).__defineGetter__("dirname", () => () => ""); const m = Object.fromEntries([["toJSON", import.meta.dirname]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "indirect comma call (0, (import.meta as any).dirname)() (DeepSeek R5)",
+        `(0, (import.meta as any).dirname)(); const m = Object.fromEntries([["toJSON", import.meta.dirname]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "indirect conditional call (cond ? (import.meta as any).dirname : x)() (DeepSeek R5)",
+        `const cond = true; const x = () => ""; (cond ? (import.meta as any).dirname : x)(); const m = Object.fromEntries([["toJSON", import.meta.dirname]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "prefix ++ on import.meta.dirname",
+        `++(import.meta as any).dirname; const m = Object.fromEntries([["toJSON", import.meta.dirname]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "delete import.meta.dirname",
+        `delete (import.meta as any).dirname; const m = Object.fromEntries([["toJSON", import.meta.dirname]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "parenthesized destructuring assignment mutating import.meta.dirname",
+        `({ a: (import.meta as any).dirname } = { a: () => "" }); const m = Object.fromEntries([["toJSON", import.meta.dirname]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      // Round 3 Item 2: builtin-module mutation via default / .default / .posix / .win32 (5 Opus variants + R4 win32/bare ns)
+      [
+        "bare default import raw from 'fs' mutating readFileSync alongside namespace import",
+        `import raw from "fs"; import * as NodeFS from "node:fs"; (raw as any).readFileSync = () => () => ""; const m = Object.fromEntries([["toJSON", NodeFS.readFileSync("x.txt", "utf8")]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "bare namespace import * as raw from 'fs' alongside node:fs namespace import",
+        `import * as raw from "fs"; import * as NodeFS from "node:fs"; void raw; const m = Object.fromEntries([["toJSON", NodeFS.readFileSync("x.txt", "utf8")]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "NodeFS.default.readFileSync mutation",
+        `import * as NodeFS from "node:fs"; (NodeFS as any).default.readFileSync = () => () => ""; const m = Object.fromEntries([["toJSON", NodeFS.readFileSync("x.txt", "utf8")]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "named { posix } from 'node:path' mutating posix.join alongside NodePath.join",
+        `import * as NodePath from "node:path"; import { posix } from "node:path"; (posix as any).join = () => () => ""; const m = Object.fromEntries([["toJSON", NodePath.join("a", "b")]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "NodePath.posix.join mutation alongside NodePath.join",
+        `import * as NodePath from "node:path"; (NodePath.posix as any).join = () => () => ""; const m = Object.fromEntries([["toJSON", NodePath.join("a", "b")]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "NodePath.win32.join mutation alongside NodePath.join",
+        `import * as NodePath from "node:path"; (NodePath.win32 as any).join = () => () => ""; const m = Object.fromEntries([["toJSON", NodePath.join("a", "b")]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "named { win32 } from 'node:path' mutating win32.join alongside NodePath.join",
+        `import * as NodePath from "node:path"; import { win32 } from "node:path"; (win32 as any).join = () => () => ""; const m = Object.fromEntries([["toJSON", NodePath.join("a", "b")]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "path.posix.posix.join chained mutation",
+        `import * as path from "node:path"; ((path.posix as any).posix as any).join = () => () => ""; const m = Object.fromEntries([["toJSON", path.join("a", "b")]]); JSON.stringify(m);`,
+        /not a pure primitive-value entries expression/,
+      ],
+      [
+        "Object.prototype.toJSON mutation",
+        `(Object.prototype as any).toJSON = () => ""; const m = Object.fromEntries([["a", "1"]]); JSON.stringify(m);`,
+      ],
+      [
+        "String.prototype.toJSON mutation",
+        `(String.prototype as any).toJSON = () => ""; const m = Object.fromEntries([["a", "1"]]); JSON.stringify(m);`,
+      ],
+      // Specific guard-pinning tests (Opus 5.6 MEDIUM)
+      [
+        "JSON.stringify.call(m, x) (pins match.mode !== 'direct')",
+        `const m = Object.fromEntries([["a", "1"]]); const s = JSON.stringify.call(m, {}); void s;`,
+        /must be consumed by direct JSON\.stringify/,
+      ],
+      [
+        "JSON.stringify.call(JSON, m) (pins match.mode !== 'direct')",
+        `const m = Object.fromEntries([["a", "1"]]); const s = JSON.stringify.call(JSON, m); void s;`,
+        /must be consumed by direct JSON\.stringify/,
+      ],
+      [
+        "JSON.stringify callback replacer (pins null/undefined replacer check in checkSafeJsonStringifyArg0)",
+        `const m = Object.fromEntries([["a", "1"]]); const s = JSON.stringify(m, (_k, v) => v); void s;`,
+        /passed to JSON\.stringify with disallowed replacer\/space/,
+      ],
+      [
+        "JSON.stringify array replacer (pins null/undefined replacer check in checkSafeJsonStringifyArg0)",
+        `const m = Object.fromEntries([["a", "1"]]); const s = JSON.stringify(m, ["a"]); void s;`,
+        /passed to JSON\.stringify with disallowed replacer\/space/,
+      ],
+      [
+        "JSON.stringify object space arg (pins space check in checkSafeJsonStringifyArg0)",
+        `const m = Object.fromEntries([["a", "1"]]); const s = JSON.stringify(m, null, { toString() { return " "; } } as any); void s;`,
+        /passed to JSON\.stringify with disallowed replacer\/space/,
+      ],
+      [
+        "mixed JSON.stringify(m) + define: m (pins defineReachableSlots.has(slot))",
+        `const m = Object.fromEntries([["__T3CODE_A__", "1"]]); const s = JSON.stringify(m); void s; export default { pack: { define: m } };`,
+        /bound to define-reachable slot/,
+      ],
+      // Remaining Object.fromEntries / JSON.stringify fail-closed controls
+      ["unused const m = Object.fromEntries(...)", `const m = Object.fromEntries([["__T3CODE_INJ__", "1"]]);`],
+      ["direct define: Object.fromEntries(...)", `export default { pack: { define: Object.fromEntries([["__T3CODE_A__", "1"]]) } };`],
+      ["arr.map(Object.fromEntries)", `const arr: any[] = []; arr.map(Object.fromEntries);`],
+      ["JSON.parse(JSON.stringify(m))", `const m = Object.fromEntries([["define", { __T3CODE_A__: "1" }]]); const o = JSON.parse(JSON.stringify(m)); void o;`],
+      ["define: JSON.parse(JSON.stringify(m))", `const m = Object.fromEntries([["__T3CODE_A__", "1"]]); export default { pack: { define: JSON.parse(JSON.stringify(m)) } };`],
+      ["computed define key [JSON.stringify(m)]", `const m = Object.fromEntries([["a", "1"]]); export default { pack: { define: { [JSON.stringify(m)]: "1" } } };`],
+      ["computed define key via const s = JSON.stringify(m)", `const m = Object.fromEntries([["a", "1"]]); const s = JSON.stringify(m); export default { pack: { define: { [s]: "1" } } };`],
+      ["computed object key [JSON.stringify(m)] outside define", `const m = Object.fromEntries([["a", "1"]]); const o = { [JSON.stringify(m)]: { __T3CODE_A__: "1" } }; void o;`],
+      ["dynamic bracket write cfg[JSON.stringify(m)]", `const m = Object.fromEntries([["a", "1"]]); const cfg: any = {}; cfg[JSON.stringify(m)] = { __T3CODE_A__: "1" };`],
+      ["define: JSON.stringify(m)", `const m = Object.fromEntries([["a", "1"]]); export default { pack: { define: JSON.stringify(m) } };`],
+      ["define: s where s = JSON.stringify(m)", `const m = Object.fromEntries([["a", "1"]]); const s = JSON.stringify(m); export default { pack: { define: s } };`],
+      ["m passed as JSON.stringify arg[1]", `const m = Object.fromEntries([["a", "1"]]); const s = JSON.stringify({}, m as any); void s;`, /must be passed as arg\[0\]/],
+      ["m passed as JSON.stringify arg[2]", `const m = Object.fromEntries([["a", "1"]]); const s = JSON.stringify({}, null, m as any); void s;`, /must be passed as arg\[0\]/],
+      ["Object.fromEntries spread args", `const args: any[] = [[["a", "1"]]]; const m = Object.fromEntries(...args); const s = JSON.stringify(m); void s;`],
+      ["JSON.stringify spread args", `const m = Object.fromEntries([["a", "1"]]); const args: any[] = [m]; const s = JSON.stringify(...args); void s;`],
+      ["Object.fromEntries.bind", `const fe = Object.fromEntries.bind(Object); const m = fe([["a", "1"]]); const s = JSON.stringify(m); void s;`],
+      ["Object.fromEntries.apply", `const m = Object.fromEntries.apply(Object, [[["a", "1"]]]); const s = JSON.stringify(m); void s;`],
+      ["Reflect.apply(Object.fromEntries, ...)", `const m = Reflect.apply(Object.fromEntries, Object, [[["a", "1"]]]); const s = JSON.stringify(m); void s;`],
+      ["Object.fromEntries.call(nonObjectThis, ...)", `const m = Object.fromEntries.call({}, [["a", "1"]]); const s = JSON.stringify(m); void s;`],
+      ["JSON.stringify.apply(JSON, [m])", `const m = Object.fromEntries([["a", "1"]]); const s = JSON.stringify.apply(JSON, [m]); void s;`, /unresolved indirect JSON\.stringify/],
+      ["JSON.stringify.bind(JSON)(m)", `const m = Object.fromEntries([["a", "1"]]); const s = JSON.stringify.bind(JSON)(m); void s;`],
+      ["shadowed JSON.stringify", `const JSON = { stringify: (x: any) => x }; const m = Object.fromEntries([["__T3CODE_A__", "1"]]); export default { pack: { define: JSON.stringify(m) } };`],
+      ["shadowed local stringify", `const stringify = (x: any) => x; const m = Object.fromEntries([["__T3CODE_A__", "1"]]); const s = stringify(m); void s;`],
+      ["mixed JSON.stringify(m) + alias escape", `const m = Object.fromEntries([["__T3CODE_A__", "1"]]); const a = m; const s = JSON.stringify(m); void s; void a;`],
+      ["export const m = Object.fromEntries(...)", `export const m = Object.fromEntries([["a", "1"]]); const s = JSON.stringify(m); void s;`],
+      ["export { m } after Object.fromEntries", `const m = Object.fromEntries([["a", "1"]]); const s = JSON.stringify(m); void s; export { m };`],
+      ["export default m after Object.fromEntries", `const m = Object.fromEntries([["a", "1"]]); const s = JSON.stringify(m); void s; export default m;`],
+      ["propWrite on m after Object.fromEntries", `const m: any = Object.fromEntries([["a", "1"]]); m.b = "2"; const s = JSON.stringify(m); void s;`],
+      ["reassigned let m after Object.fromEntries", `let m: any = Object.fromEntries([["a", "1"]]); m = {}; const s = JSON.stringify(m); void s;`],
+      ["hoisted var m = Object.fromEntries(...)", `var m = Object.fromEntries([["a", "1"]]); const s = JSON.stringify(m); void s;`],
+      ["arg0 touches define-reachable binding", `const defs = { __T3CODE_BUILD_CHANNEL__: "nightly" }; const m = Object.fromEntries([["d", defs]]); const s = JSON.stringify(m); void s; export default { pack: { define: defs } };`, /references define-reachable binding/],
+      ["arg0 contains forbidden meta-call (walkMutationsPass still traverses arg0)", `const cfg: any = { pack: { define: {} } }; const m = Object.fromEntries(Object.entries(cfg)); const s = JSON.stringify(m); void s;`],
+      ["arg0 contains direct define write (walkMutationsPass still traverses arg0)", `const cfg: any = {}; const m = Object.fromEntries(((cfg.define = { __T3CODE_A__: "1" }), [["a", "1"]])); const s = JSON.stringify(m); void s;`],
+      ["arg0 contains IIFE direct define write", `const m = Object.fromEntries((() => { const d: any = {}; d.define = { __T3CODE_HIDDEN__: "1" }; return [["a", "1"]]; })()); const s = JSON.stringify(m); void s;`],
+      ["arg0 contains cfg.pack.define property read", `const cfg: any = { pack: { define: { __T3CODE_BUILD_CHANNEL__: "nightly" } } }; const m = Object.fromEntries([["k", cfg.pack.define]]); const s = JSON.stringify(m); void s;`],
+      ["nested JSON.stringify({ nested: m })", `const m = Object.fromEntries([["a", "1"]]); const s = JSON.stringify({ nested: m }); void s;`],
+      ["nested JSON.stringify([m])", `const m = Object.fromEntries([["a", "1"]]); const s = JSON.stringify([m]); void s;`],
+      ["JSON.stringify(cond ? m : {})", `declare const cond: boolean; const m = Object.fromEntries([["a", "1"]]); const s = JSON.stringify(cond ? m : {}); void s;`],
+      ["JSON.stringify((0, m))", `const m = Object.fromEntries([["a", "1"]]); const s = JSON.stringify((0, m)); void s;`],
+      ["nested Object.fromEntries inside Object.fromEntries", `const m = Object.fromEntries([["a", Object.fromEntries([["b", "1"]])]]); const s = JSON.stringify(m); void s;`],
+      ["Object.fromEntries with 0 args", `const m = Object.fromEntries(); const s = JSON.stringify(m); void s;`],
+      ["Object.fromEntries with 2 args", `const m = (Object.fromEntries as any)([["a", "1"]], "extra"); const s = JSON.stringify(m); void s;`],
+    ];
+    for (const [label, code, expectedReasonRe = null] of failClosed) {
+      const scan = scanViteConfigDefineSource(code);
+      assert.ok(
+        scan.unresolved.length > 0,
+        `Expected fail-closed unresolved for ${label}, got: ${JSON.stringify(scan)}`,
+      );
+      if (expectedReasonRe) {
+        assert.ok(
+          scan.unresolved.some((u) => expectedReasonRe.test(u)),
+          `Expected unresolved matching ${expectedReasonRe} for ${label}, got: ${JSON.stringify(scan.unresolved)}`,
+        );
+      }
+      if (label === "arg0 contains direct define write (walkMutationsPass still traverses arg0)") {
+        assert.ok(scan.foundKeys.includes("__T3CODE_A__"), `Expected __T3CODE_A__ extracted from arg0: ${JSON.stringify(scan)}`);
+      }
+      if (label === "arg0 contains IIFE direct define write") {
+        assert.ok(scan.foundKeys.includes("__T3CODE_HIDDEN__"), `Expected __T3CODE_HIDDEN__ extracted from arg0 IIFE: ${JSON.stringify(scan)}`);
+      }
+    }
+  });
 });
 
 describe("loadTypeScript", () => {
@@ -5947,42 +6452,57 @@ describe("loadTypeScript", () => {
     assert.ok(defaultTs.version.startsWith("6."));
     assert.strictEqual(await loadTypeScript(), defaultTs, "repeated loadTypeScript() must return cached module");
 
-    if (fs.existsSync(PATCHED_WORKTREE)) {
+    if (EXPLICIT_TEST_WORKTREE_DIR !== null) {
+      assert.ok(
+        hasValidWorktreeFiles(PATCHED_WORKTREE),
+        `Explicit T3_TEST_WORKTREE_DIR (${PATCHED_WORKTREE || "<blank>"}) is missing apps/server/vite.config.ts or apps/desktop/vite.config.ts`,
+      );
+      const worktreeTs = await loadTypeScript({ worktreeDir: PATCHED_WORKTREE });
+      assert.equal(typeof worktreeTs.createSourceFile, "function");
+    } else if (hasValidWorktreeFiles(PATCHED_WORKTREE)) {
       const worktreeTs = await loadTypeScript({ worktreeDir: PATCHED_WORKTREE });
       assert.equal(typeof worktreeTs.createSourceFile, "function");
     }
 
     await withTempDirAsync(async (dir) => {
-      // 1. Direct `<root>/node_modules/typescript/lib/typescript.js` resolution + caching
-      const directRoot = path.join(dir, "direct-root");
-      const directLib = path.join(directRoot, "node_modules", "typescript", "lib");
-      fs.mkdirSync(directLib, { recursive: true });
-      fs.writeFileSync(
-        path.join(directLib, "typescript.js"),
-        `export default { version: "99.1.0-direct", __marker: "direct" };\n`,
-      );
-      const loadedDirect1 = await loadTypeScript({ worktreeDir: directRoot });
-      const loadedDirect2 = await loadTypeScript(directRoot);
-      assert.equal(loadedDirect1.__marker, "direct");
-      assert.strictEqual(loadedDirect1, loadedDirect2, "direct root TS load must be cached");
-
-      // 2. `.pnpm/typescript@*` descending numeric sort + ignoring `typescript-auto-import-cache@*`
-      const pnpmRoot = path.join(dir, "pnpm-root");
-      const pnpmDir = path.join(pnpmRoot, "node_modules", ".pnpm");
-      for (const [pkgEntry, tag] of [
-        ["typescript@9.0.2", "9.0.2"],
-        ["typescript@10.0.1", "10.0.1"],
-        ["typescript-auto-import-cache@999.0.0", "cache-ignored"],
-      ]) {
-        const libDir = path.join(pnpmDir, pkgEntry, "node_modules", "typescript", "lib");
-        fs.mkdirSync(libDir, { recursive: true });
+      const prevAsarPnpmDir = process.env.T3_ASAR_PNPM_DIR;
+      delete process.env.T3_ASAR_PNPM_DIR;
+      let pnpmDir;
+      try {
+        // 1. Direct `<root>/node_modules/typescript/lib/typescript.js` resolution + caching
+        const directRoot = path.join(dir, "direct-root");
+        const directLib = path.join(directRoot, "node_modules", "typescript", "lib");
+        fs.mkdirSync(directLib, { recursive: true });
         fs.writeFileSync(
-          path.join(libDir, "typescript.js"),
-          `export default { version: ${JSON.stringify(tag)}, __marker: ${JSON.stringify(tag)} };\n`,
+          path.join(directLib, "typescript.js"),
+          `export default { version: "99.1.0-direct", __marker: "direct" };\n`,
         );
+        const loadedDirect1 = await loadTypeScript({ worktreeDir: directRoot });
+        const loadedDirect2 = await loadTypeScript(directRoot);
+        assert.equal(loadedDirect1.__marker, "direct");
+        assert.strictEqual(loadedDirect1, loadedDirect2, "direct root TS load must be cached");
+
+        // 2. `.pnpm/typescript@*` descending numeric sort + ignoring `typescript-auto-import-cache@*`
+        const pnpmRoot = path.join(dir, "pnpm-root");
+        pnpmDir = path.join(pnpmRoot, "node_modules", ".pnpm");
+        for (const [pkgEntry, tag] of [
+          ["typescript@9.0.2", "9.0.2"],
+          ["typescript@10.0.1", "10.0.1"],
+          ["typescript-auto-import-cache@999.0.0", "cache-ignored"],
+        ]) {
+          const libDir = path.join(pnpmDir, pkgEntry, "node_modules", "typescript", "lib");
+          fs.mkdirSync(libDir, { recursive: true });
+          fs.writeFileSync(
+            path.join(libDir, "typescript.js"),
+            `export default { version: ${JSON.stringify(tag)}, __marker: ${JSON.stringify(tag)} };\n`,
+          );
+        }
+        const loadedPnpm = await loadTypeScript({ extraSearchDirs: [pnpmRoot] });
+        assert.equal(loadedPnpm.__marker, "10.0.1");
+      } finally {
+        if (prevAsarPnpmDir === undefined) delete process.env.T3_ASAR_PNPM_DIR;
+        else process.env.T3_ASAR_PNPM_DIR = prevAsarPnpmDir;
       }
-      const loadedPnpm = await loadTypeScript({ extraSearchDirs: [pnpmRoot] });
-      assert.equal(loadedPnpm.__marker, "10.0.1");
 
       // 3. `T3_ASAR_PNPM_DIR` override in isolated subprocess
       const envRes = spawnSync(
@@ -6122,12 +6642,18 @@ describe("verifyBuiltServerDist", () => {
       assert.throws(() => verifyBuiltServerDist(distDir, expected), /APP_VERSION/);
       writeValidDist(distDir);
 
-      // Leaked define literal
-      fs.writeFileSync(
-        path.join(distDir, "worker-AAA11111.mjs"),
-        `export const x = __T3CODE_BUILD_RELAY_URL__;`,
-      );
-      assert.throws(() => verifyBuiltServerDist(distDir, expected), /Unresolved __T3CODE_/);
+      // Leaked define literals (both env-driven and repo-local source-embedding defines)
+      for (const leakedIdent of [
+        "__T3CODE_BUILD_RELAY_URL__",
+        "__T3CODE_SERVER_ASSETS__",
+        "__T3CODE_PI_MCP_EXTENSION__",
+      ]) {
+        fs.writeFileSync(
+          path.join(distDir, "worker-AAA11111.mjs"),
+          `export const x = ${leakedIdent};`,
+        );
+        assert.throws(() => verifyBuiltServerDist(distDir, expected), /Unresolved __T3CODE_/);
+      }
       writeValidDist(distDir);
 
       // Broken 2nd-level transitive import/export (`claude-history-worker.mjs -> worker-AAA11111.mjs -> missing-level2-ZZZZZZZZ.mjs`)
@@ -6792,13 +7318,35 @@ describe("patch-asar.mjs & inspect-asar-patches.mjs — synthetic ASAR round-tri
 });
 
 describe("live installed app.asar & worktree preflight integration", () => {
-  const hasInstalled = fs.existsSync(INSTALLED_ASAR);
-  const hasWorktree = fs.existsSync(PATCHED_WORKTREE);
+  const hasInstalled =
+    Boolean(INSTALLED_ASAR) && fs.existsSync(INSTALLED_ASAR) && fs.statSync(INSTALLED_ASAR).isFile();
+  const hasValidWorktree = hasValidWorktreeFiles(PATCHED_WORKTREE);
+  const explicitAsarInvalid = EXPLICIT_TEST_OFFICIAL_ASAR !== null && !hasInstalled;
+  const explicitWorktreeInvalid = EXPLICIT_TEST_WORKTREE_DIR !== null && !hasValidWorktree;
+  const skipLiveAsarAndWorktree =
+    !explicitAsarInvalid && !explicitWorktreeInvalid && (!hasInstalled || !hasValidWorktree);
+  const skipVitestSetup =
+    !explicitWorktreeInvalid && (!hasValidWorktree || !fs.existsSync(VITEST_DESKTOP_CFG));
 
   it(
     "extract-build-config.mjs --check succeeds on installed app.asar + worktree without leaking raw OTLP token",
-    { skip: !hasInstalled || !hasWorktree },
+    { skip: skipLiveAsarAndWorktree },
     async () => {
+      if (explicitAsarInvalid) {
+        assert.fail(
+          `Configured T3_TEST_OFFICIAL_ASAR does not exist or is not a file: ${INSTALLED_ASAR || "<blank>"}`,
+        );
+      }
+      if (explicitWorktreeInvalid) {
+        assert.fail(
+          `Explicit T3_TEST_WORKTREE_DIR (${PATCHED_WORKTREE || "<blank>"}) is missing apps/server/vite.config.ts or apps/desktop/vite.config.ts`,
+        );
+      }
+      assert.ok(hasInstalled, `Default official app.asar does not exist or is not a file: ${INSTALLED_ASAR}`);
+      assert.ok(
+        hasValidWorktree,
+        `Worktree (${PATCHED_WORKTREE}) is missing apps/server/vite.config.ts or apps/desktop/vite.config.ts`,
+      );
       const rawConfig = await extractBuildConfigFromAsar(INSTALLED_ASAR, {
         worktreeDir: PATCHED_WORKTREE,
       });
@@ -6827,8 +7375,23 @@ describe("live installed app.asar & worktree preflight integration", () => {
 
   it(
     "build-server.mjs --check and build-desktop-main.mjs --check succeed in <1s without building",
-    { skip: !hasInstalled || !hasWorktree },
+    { skip: skipLiveAsarAndWorktree },
     () => {
+      if (explicitAsarInvalid) {
+        assert.fail(
+          `Configured T3_TEST_OFFICIAL_ASAR does not exist or is not a file: ${INSTALLED_ASAR || "<blank>"}`,
+        );
+      }
+      if (explicitWorktreeInvalid) {
+        assert.fail(
+          `Explicit T3_TEST_WORKTREE_DIR (${PATCHED_WORKTREE || "<blank>"}) is missing apps/server/vite.config.ts or apps/desktop/vite.config.ts`,
+        );
+      }
+      assert.ok(hasInstalled, `Default official app.asar does not exist or is not a file: ${INSTALLED_ASAR}`);
+      assert.ok(
+        hasValidWorktree,
+        `Worktree (${PATCHED_WORKTREE}) is missing apps/server/vite.config.ts or apps/desktop/vite.config.ts`,
+      );
       const srv = runNode(BUILD_SERVER_SCRIPT, ["--check", INSTALLED_ASAR, PATCHED_WORKTREE]);
       assert.equal(srv.status, 0, srv.stderr || srv.stdout);
       const srvJson = JSON.parse(srv.stdout);
@@ -6846,8 +7409,13 @@ describe("live installed app.asar & worktree preflight integration", () => {
 
   it(
     "vitest-desktop-node.config.mjs setupFiles exist in worktree",
-    { skip: !hasWorktree || !fs.existsSync(VITEST_DESKTOP_CFG) },
+    { skip: skipVitestSetup },
     () => {
+      assert.ok(
+        hasValidWorktree,
+        `Explicit T3_TEST_WORKTREE_DIR (${PATCHED_WORKTREE || "<blank>"}) is missing apps/server/vite.config.ts or apps/desktop/vite.config.ts`,
+      );
+      assert.ok(fs.existsSync(VITEST_DESKTOP_CFG), `Missing ${VITEST_DESKTOP_CFG}`);
       const cfgTxt = fs.readFileSync(VITEST_DESKTOP_CFG, "utf8");
       const matches = [...cfgTxt.matchAll(/path\.resolve\(cwd,\s*["']([^"']+)["']\)/g)].map(
         (m) => m[1],

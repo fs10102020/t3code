@@ -5,7 +5,7 @@ with `--tmpfs $HOME`, `--unshare-pid`, `--unshare-ipc`, `--die-with-parent`,
 per-backend `0700` isolated homes, and `0600` credential files (NEVER logged):
   1. `hermes` (`opencode-go` / `deepseek-v4.1-flash`, `--reasoning max`)
   2. `agy` (`gemini-4-neon-xhigh`, `--effort xhigh`)
-  3. `claude` (`claude-opus-5-5`, `--effort xhigh`)
+  3. `claude` (`claude-opus-5-6`, `--effort xhigh`)
   4. `codex` (`gpt-6.3-astra`, `model_reasoning_effort="high"`, `approval_policy="never"`)
 """
 
@@ -179,14 +179,14 @@ def scrub_secrets(
     hermes_env_path: Path | None = None,
     opencode_auth_path: Path | None = None,
 ) -> str:
-    """Scrub API keys, tokens, auth headers, and live host env secrets from logs/reports/ledger."""
+    """Strip terminal controls BEFORE scrubbing live host env secrets and well-known secret patterns."""
     if not text:
         return text
-    out = ledger_lib.scrub_secret_patterns(text)
+    out = ledger_lib.strip_terminal_controls(text)
     for secret_val in _load_live_host_secret_values(hermes_env_path, opencode_auth_path):
         if secret_val in out:
             out = out.replace(secret_val, "[REDACTED]")
-    return out
+    return ledger_lib.scrub_secret_patterns(out)
 
 
 def sanitize_path(raw_path: str | None) -> str:

@@ -1084,7 +1084,13 @@ def emit_autofix_request(
     source: str = "sync",
     defer_half_patched_build: bool = False,
 ) -> Path:
-    combined: list[dict[str, Any]] = list(targets or [])
+    combined: list[dict[str, Any]] = []
+    for t in targets or []:
+        if isinstance(t, dict):
+            item = dict(t)
+            if isinstance(item.get("error_tail"), str):
+                item["error_tail"] = ledger_lib.scrub_secret_patterns(item["error_tail"]).strip()[-2500:]
+            combined.append(item)
     if target_patches:
         seen_ids = {t.get("id") for t in combined if isinstance(t, dict)}
         for tp in target_patches:
@@ -1093,6 +1099,8 @@ def emit_autofix_request(
                 item.setdefault("target_kind", "patch")
                 if "rev" not in item and item.get("patch_rev"):
                     item["rev"] = item["patch_rev"]
+                if isinstance(item.get("error_tail"), str):
+                    item["error_tail"] = ledger_lib.scrub_secret_patterns(item["error_tail"]).strip()[-2500:]
                 combined.append(item)
     payload = ledger_lib.build_autofix_request(
         target_version=target_version,
@@ -1115,6 +1123,105 @@ def launch_autofix_service() -> tuple[bool, str]:
     if rc == 0:
         return True, ""
     return False, (err or out).strip()
+
+
+def _scrub_json_obj(val: Any) -> Any:
+    """Recursively strip terminal controls and redact secrets across parsed JSON structures."""
+    if isinstance(val, str):
+        return ledger_lib.scrub_secret_patterns(val)
+    if isinstance(val, list):
+        return [_scrub_json_obj(v) for v in val]
+    if isinstance(val, tuple):
+        return tuple(_scrub_json_obj(v) for v in val)
+    if isinstance(val, dict):
+        return {(_scrub_json_obj(k) if isinstance(k, str) else k): _scrub_json_obj(v) for k, v in val.items()}
+    return val
+
+
+def _clean_status_field(val: Any) -> str:
+    """Collapse newlines/whitespace and scrub controls+secrets for single-line status output."""
+    return re.sub(r"\s+", " ", ledger_lib.scrub_secret_patterns(str(val or ""))).strip()
+
+
+def _sanitize_error_tail_line(raw_tail: Any, default: str = "infra drift") -> str:
+    """Strip terminal escapes BEFORE scrubbing secrets so split/SGR-colored secrets are redacted completely."""
+    if not raw_tail:
+        return default
+    cleaned = ledger_lib.scrub_secret_patterns(ledger_lib.strip_terminal_controls(str(raw_tail)))
+    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    last_line = lines[-1] if lines else ""
+    collapsed = re.sub(r"\s+", " ", last_line).strip()[:240]
+    return collapsed or default
+
+
+def _is_within_backoff_window(ts_str: Any, window_s: float = 6 * 3600) -> bool:
+    """Return True if ISO timestamp is within `window_s` (fail-closed on future clock skew beyond MAX_FUTURE_CLOCK_SKEW)."""
+    if not isinstance(ts_str, str) or not ts_str.strip():
+        return False
+    dt = ledger_lib.parse_iso(ts_str)
+    if dt is None:
+        return False
+    age_s = (datetime.now(timezone.utc) - dt).total_seconds()
+    if age_s < -ledger_lib.MAX_FUTURE_CLOCK_SKEW.total_seconds():
+        return True
+    return age_s < window_s
+
+
+def _is_autofix_setup_blocked(chk_commit: str | None) -> bool:
+    """Return True when latest.json shows a recent 0-attempt setup/breaker/tamper failure for `chk_commit`."""
+    latest_af = _read_json_dict_nofollow(AUTOFIX_REPORT_LATEST)
+    if not latest_af:
+        return False
+    af_status = str(latest_af.get("overall_status") or "")
+    if af_status not in (
+        "infra_error",
+        "circuit_breaker_tripped",
+        "terminated_sigterm",
+        "interrupted",
+        "tamper_abort",
+    ):
+        return False
+    if not _is_within_backoff_window(latest_af.get("finished_at"), 6 * 3600):
+        return False
+    af_commit = str(latest_af.get("target_commit") or "")
+    if af_commit and chk_commit and not commit_matches(af_commit, chk_commit):
+        return False
+    if af_status == "circuit_breaker_tripped":
+        return True
+    raw_att = latest_af.get("llm_patch_attempts")
+    zero_attempts = isinstance(raw_att, int) and not isinstance(raw_att, bool) and raw_att == 0
+    if af_status == "infra_error":
+        return not (isinstance(raw_att, int) and not isinstance(raw_att, bool) and raw_att > 0)
+    if af_status == "tamper_abort":
+        return zero_attempts or (not latest_af.get("infra_results") and not latest_af.get("patches"))
+    if not zero_attempts:
+        return False
+    if af_status == "terminated_sigterm":
+        af_boot = str(latest_af.get("boot_id") or "")
+        term_reason = str(latest_af.get("termination_reason") or "")
+        if term_reason != "sigterm_unit_timeout" and af_boot and af_boot != _get_boot_id():
+            return False
+        return True
+    return True
+
+
+def _effective_autofix_target_kind(
+    latest_af: dict[str, Any] | None,
+    req_kind: str,
+    req_id: str = "",
+) -> str:
+    """Prefer latest autofix report's `target_kind` only when both `request_id`s are non-empty and equal (fail-closed)."""
+    if not isinstance(latest_af, dict):
+        return req_kind
+    rep_kind = str(latest_af.get("target_kind") or "").strip()
+    if rep_kind not in ("patch", "infra", "mixed"):
+        return req_kind
+    rep_req_id = str(latest_af.get("request_id") or "").strip()
+    if not req_id or not rep_req_id or rep_req_id != req_id:
+        return req_kind
+    if req_kind in ("infra", "mixed") and rep_kind == "patch":
+        return req_kind
+    return rep_kind
 
 
 def _latest_autofix_report_hint() -> str:
@@ -1849,40 +1956,13 @@ read_json_dict_if_exists = ledger_lib.read_json_dict_if_exists
 
 
 def _read_regular_file_nofollow(path: Path, max_bytes: int = 4 * 1024 * 1024) -> bytes | None:
-    """Read a regular file without following symlinks (O_NOFOLLOW + fstat S_ISREG)."""
-    fd = -1
-    try:
-        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        fd = os.open(str(path), open_flags)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return None
-        if st.st_size > max_bytes:
-            return None
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = os.read(fd, min(65536, max_bytes - total + 1))
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                return None
-            chunks.append(chunk)
-        return b"".join(chunks)
-    except (OSError, ValueError):
-        return None
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+    """Read a regular file without following symlinks on parent directory or leaf (O_NOFOLLOW + fstat S_ISREG)."""
+    return ledger_lib._read_regular_file_nofollow(path, max_bytes=max_bytes)
 
 
 def _read_json_nofollow(path: Path, max_bytes: int = 4 * 1024 * 1024) -> Any:
-    """Read and parse a regular JSON file without following symlinks (O_NOFOLLOW + S_ISREG)."""
-    raw = _read_regular_file_nofollow(path, max_bytes=max_bytes)
+    """Read and parse a regular JSON file without following symlinks on parent directory or leaf (O_NOFOLLOW + S_ISREG)."""
+    raw = ledger_lib._read_regular_file_nofollow(path, max_bytes=max_bytes)
     if raw is None:
         return None
     try:
@@ -2175,7 +2255,7 @@ def inspect_installed_asar(
     cmd = ["node", str(inspector), *(["--fast"] if fast else []), str(asar_path), str(MANIFEST_PATH)]
     rc, out, err = run_cmd(cmd, env=_sanitized_host_env(), timeout=120)
     if rc != 0:
-        detail = (err or out).strip()[:200] or f"{inspector.name} exited with rc={rc}"
+        detail = ledger_lib.scrub_secret_patterns(err or out).strip()[:200] or f"{inspector.name} exited with rc={rc}"
         return {
             "error": detail,
             "rc": rc,
@@ -2185,7 +2265,7 @@ def inspect_installed_asar(
     try:
         parsed = json.loads(out)
     except (json.JSONDecodeError, ValueError, RecursionError) as exc:
-        preview = (out or "").strip()[:200]
+        preview = ledger_lib.scrub_secret_patterns(out or "").strip()[:200]
         raise SyncError(
             f"invalid JSON output from {inspector.name} for {asar_path}: {exc}"
             + (f" (output={preview!r})" if preview else ""),
@@ -3934,7 +4014,7 @@ def read_valid_parked_meta(patch_id: str) -> dict[str, Any] | None:
 def list_valid_parked_entries() -> list[dict[str, Any]]:
     """Return sorted valid parked metadata entries, ignoring orphaned `.patch` or `.json` files."""
     try:
-        if not PARKED_DIR.is_dir():
+        if PARKED_DIR.is_symlink() or not PARKED_DIR.is_dir():
             return []
         entries: list[dict[str, Any]] = []
         for jf in sorted(PARKED_DIR.glob("*.json")):
@@ -4007,13 +4087,14 @@ def park_patch(
     meta_file = PARKED_DIR / f"{pid}.json"
     prev_patch_bytes = _read_existing_parked_file(patch_file, max_bytes=32 * 1024 * 1024, label="patch")
     prev_meta_bytes = _read_existing_parked_file(meta_file, max_bytes=4 * 1024 * 1024, label="meta")
+    clean_err_text = ledger_lib.scrub_secret_patterns(err_text or "")
     conflicts = sorted(
         set(
-            re.findall(r"error: patch failed:\s+([^\s:]+)", err_text)
-            + re.findall(r"error: ([^:\s]+): patch does not apply", err_text)
-            + re.findall(r"error: ([^:\s]+): already exists in working directory", err_text)
-            + re.findall(r"error: ([^:\s]+): No such file or directory", err_text)
-            + [m.strip() for m in re.findall(r"^U\s+(.+)$", err_text, re.MULTILINE)]
+            re.findall(r"error: patch failed:\s+([^\s:]+)", clean_err_text)
+            + re.findall(r"error: ([^:\s]+): patch does not apply", clean_err_text)
+            + re.findall(r"error: ([^:\s]+): already exists in working directory", clean_err_text)
+            + re.findall(r"error: ([^:\s]+): No such file or directory", clean_err_text)
+            + [m.strip() for m in re.findall(r"^U\s+(.+)$", clean_err_text, re.MULTILINE)]
         )
     )
     meta: dict[str, Any] = {
@@ -4024,7 +4105,7 @@ def park_patch(
         "target_commit": commit,
         "parked_at": datetime.now(timezone.utc).isoformat(),
         "conflicts": conflicts,
-        "error_tail": err_text.strip().splitlines()[-8:],
+        "error_tail": clean_err_text.strip().splitlines()[-8:],
         "patch_file": str(patch_file),
         "parked_patch_sha256": hashlib.sha256(diff_text.encode("utf-8")).hexdigest(),
     }
@@ -4257,7 +4338,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     if not isinstance(asar_info, dict):
         asar_info = {"error": "invalid asar inspection output", "checks": {}}
     staged = read_json_dict_if_exists(STAGED_FILE)
-    parked = list_valid_parked_entries()
+    parked = _scrub_json_obj(list_valid_parked_entries())
 
     asar_checks = asar_info.get("checks")
     if not isinstance(asar_checks, dict):
@@ -4314,8 +4395,8 @@ def cmd_status(args: argparse.Namespace) -> int:
 
     active_lock = read_active_lock()
     active_autofix_lock = read_active_autofix_lock()
-    latest_autofix = read_json_dict_if_exists(AUTOFIX_REPORTS_DIR / "latest.json")
-    last_err = read_json_dict_if_exists(LAST_ERROR_FILE)
+    latest_autofix = _scrub_json_obj(_read_json_dict_nofollow(AUTOFIX_REPORTS_DIR / "latest.json"))
+    last_err = _scrub_json_obj(_read_json_dict_nofollow(LAST_ERROR_FILE))
     af_cfg = load_autofix_config_safe()
     af_ledger = ledger_lib.AutofixLedger(AUTOFIX_LEDGER_FILE, af_cfg, read_only=True)
     cb_ok, cb_reason, cb_counts = af_ledger.check_circuit_breaker()
@@ -4446,9 +4527,10 @@ def cmd_status(args: argparse.Namespace) -> int:
         for pk in parked:
             if not isinstance(pk, dict):
                 continue
-            pk_id = str(pk.get("id") or "?")
-            cfiles = _format_str_list(pk.get("conflicts"), fallback="see diff")
-            _safe_print(f"  - {pk_id} ({age_str(pk.get('parked_at'))} ago on {pk.get('target_version')}): {cfiles}")
+            pk_id = _clean_status_field(pk.get("id") or "?")
+            cfiles = _clean_status_field(_format_str_list(pk.get("conflicts"), fallback="see diff"))
+            pk_ver = _clean_status_field(pk.get("target_version"))
+            _safe_print(f"  - {pk_id} ({age_str(pk.get('parked_at'))} ago on {pk_ver}): {cfiles}")
         _safe_print("  Inspect: t3-patches apply <id>  |  t3-patches diff <id>  |  t3-patches heal")
 
     if isinstance(active_autofix_lock, dict):
@@ -4467,14 +4549,15 @@ def cmd_status(args: argparse.Namespace) -> int:
 
     if isinstance(latest_autofix_summary, dict):
         via = (
-            f" via {latest_autofix_summary['backend']}/{latest_autofix_summary['model']}"
+            f" via {_clean_status_field(latest_autofix_summary['backend'])}/{_clean_status_field(latest_autofix_summary['model'])}"
             if latest_autofix_summary.get("backend") and latest_autofix_summary.get("model")
             else ""
         )
         _safe_print(
             f"\nAutofix: {'enabled' if autofix_enabled() else 'disabled'} | "
-            f"last run {latest_autofix_summary.get('overall_status')} [{latest_autofix_summary.get('target_kind')}] "
-            f"on {latest_autofix_summary.get('target_version')}{via} "
+            f"last run {_clean_status_field(latest_autofix_summary.get('overall_status'))} "
+            f"[{_clean_status_field(latest_autofix_summary.get('target_kind'))}] "
+            f"on {_clean_status_field(latest_autofix_summary.get('target_version'))}{via} "
             f"({age_str(latest_autofix_summary.get('finished_at'))} ago)"
         )
         _safe_print(f"  Report: {AUTOFIX_REPORTS_DIR / 'latest.md'}  |  Status: t3-patches autofix-status")
@@ -4494,11 +4577,14 @@ def cmd_status(args: argparse.Namespace) -> int:
         err_tk = last_err.get("target_kind")
         err_script = last_err.get("script")
         err_scope = (
-            f"infra: {err_script}"
+            f"infra: {_clean_status_field(err_script)}"
             if err_tk in ("infra", "mixed") and isinstance(err_script, str) and err_script
             else ("infra" if err_tk in ("infra", "mixed") else "sync")
         )
-        _safe_print(f"\nLast background {err_scope} error ({age_str(last_err.get('at'))} ago): {last_err.get('error')}")
+        _safe_print(
+            f"\nLast background {err_scope} error ({age_str(last_err.get('at'))} ago): "
+            f"{_clean_status_field(last_err.get('error'))}"
+        )
 
     missing = [r for r in rows if r["enabled"] and not r["applied"]]
     if missing and not staged_ready:
@@ -4659,11 +4745,13 @@ def print_parked_banner(parked_entries: list[dict[str, Any]], *, context: str = 
     for item in parked_entries:
         if not isinstance(item, dict):
             continue
-        pid = str(item.get("id") or "?")
-        conflicts = _format_str_list(item.get("conflicts"), fallback="see diff")
-        ver = item.get("target_version") or "?"
-        oid = item.get("pr_head_oid")
-        oid_note = f" @ {oid[:10]}" if isinstance(oid, str) and oid else ""
+        clean_item = _scrub_json_obj(item)
+        pid = _clean_status_field(clean_item.get("id") or "?")
+        conflicts = _clean_status_field(_format_str_list(clean_item.get("conflicts"), fallback="see diff"))
+        ver = _clean_status_field(clean_item.get("target_version") or "?")
+        oid = clean_item.get("pr_head_oid")
+        oid_clean = _clean_status_field(oid) if isinstance(oid, str) and oid else ""
+        oid_note = f" @ {oid_clean[:10]}" if oid_clean else ""
         lines.append(f"  * {pid}{oid_note} (vs {ver}): {conflicts}")
     lines.extend(
         [
@@ -4710,7 +4798,7 @@ def _make_infra_target(
         "allowed_files": allowed,
         "reproduced_on_clean_base": bool(reproduced_on_clean_base),
         "exit_code": int(exit_code),
-        "error_tail": (error_tail or "").strip()[-2500:],
+        "error_tail": ledger_lib.scrub_secret_patterns(error_tail or "").strip()[-2500:],
     }
 
 
@@ -4740,7 +4828,7 @@ def run_infra_preflight_checks(
             )
             return failures
         if rc != 0:
-            tail = "\n".join(s for s in (out.strip(), err.strip()) if s)[-2500:]
+            tail = ledger_lib.scrub_secret_patterns("\n".join(s for s in (out.strip(), err.strip()) if s))[-2500:]
             failures.append(
                 _make_infra_target(
                     pkg_dir,
@@ -4770,7 +4858,7 @@ def run_infra_preflight_checks(
                 )
                 return failures
             if rc_s != 0:
-                tail_s = "\n".join(s for s in (out_s.strip(), err_s.strip()) if s)[-2500:]
+                tail_s = ledger_lib.scrub_secret_patterns("\n".join(s for s in (out_s.strip(), err_s.strip()) if s))[-2500:]
                 script_hit = _detect_pkg_script_in_error(pkg_dir, tail_s) or "build-server.mjs"
                 failures.append(
                     _make_infra_target(
@@ -4801,7 +4889,7 @@ def run_infra_preflight_checks(
                 )
                 return failures
             if rc_d != 0:
-                tail_d = "\n".join(s for s in (out_d.strip(), err_d.strip()) if s)[-2500:]
+                tail_d = ledger_lib.scrub_secret_patterns("\n".join(s for s in (out_d.strip(), err_d.strip()) if s))[-2500:]
                 script_hit = _detect_pkg_script_in_error(pkg_dir, tail_d) or "build-desktop-main.mjs"
                 failures.append(
                     _make_infra_target(
@@ -4875,7 +4963,7 @@ def _probe_clean_base_build(
         return None, ""
     try:
         rc_clean, out_c, err_c = run_cmd(build_cmd, env=_sanitized_host_env(), timeout=timeout)
-        tail = "\n".join(s for s in (out_c.strip(), err_c.strip()) if s)[-2500:]
+        tail = ledger_lib.scrub_secret_patterns("\n".join(s for s in (out_c.strip(), err_c.strip()) if s))[-2500:]
         if rc_clean in _TRANSIENT_EXEC_RCS:
             _safe_print(
                 f"[t3-patches] WARNING: clean-base build probe was transient/inconclusive (rc={rc_clean}); not classifying as infra or patch failure.",
@@ -5042,7 +5130,7 @@ def _run_sync_locked(args: argparse.Namespace) -> int:
 
     asar_info = inspect_installed_asar(manifest, installed_asar, fast=True)
     if asar_info.get("error") or bool(asar_info.get("transient")):
-        err_detail = str(asar_info.get("error") or "inspect-asar-patches failed")
+        err_detail = ledger_lib.scrub_secret_patterns(str(asar_info.get("error") or "inspect-asar-patches failed"))
         if bool(asar_info.get("transient")):
             rc = asar_info.get("rc")
             rc_note = (
@@ -5061,6 +5149,13 @@ def _run_sync_locked(args: argparse.Namespace) -> int:
             except SyncError:
                 tag_c = None
             if tag_c:
+                if args.on_update and not args.force and _is_autofix_setup_blocked(tag_c):
+                    _safe_print(
+                        f"[t3-patches] Skipping autofix ASAR-inspect handoff on {raw_ver}: "
+                        "recent autofix setup/breaker failure is within 6h backoff.",
+                        flush=True,
+                    )
+                    return 0
                 raw_rc = asar_info.get("rc")
                 infra_exit_code = raw_rc if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) else 1
                 infra_t = _make_infra_target(
@@ -5146,6 +5241,7 @@ def _run_sync_locked(args: argparse.Namespace) -> int:
                     _safe_print(f"[t3-patches] Unparking {p['id']} ({reason}); will retry.", flush=True)
                 actionable_missing.append(p)
         if not actionable_missing:
+            setup_blocked_reconcile = False
             if not getattr(args, "no_heal", False) and autofix_enabled():
                 reconcile_commit = installed_commit
                 if not reconcile_commit or len(reconcile_commit) < 40:
@@ -5153,18 +5249,27 @@ def _run_sync_locked(args: argparse.Namespace) -> int:
                         reconcile_commit = ensure_tag_fetched(base_repo, upstream_ver)
                     except SyncError:
                         reconcile_commit = installed_commit
-                reconcile_pr_heads: dict[str, str] = {}
-                for p in missing_patches:
-                    if p.get("kind") == "pr":
-                        pr_num = _safe_int(p.get("pr"), 0)
-                        info = get_pr_info_cached(repo, pr_num, pr_cache) if pr_num > 0 else None
-                        if info and info.get("headRefOid"):
-                            reconcile_pr_heads[p["id"]] = str(info["headRefOid"])
-                        else:
-                            pk_m = read_valid_parked_meta(p["id"]) or {}
-                            if pk_m.get("pr_head_oid"):
-                                reconcile_pr_heads[p["id"]] = str(pk_m["pr_head_oid"])
-                eligible_reconcile = get_autofix_eligible_patches(reconcile_commit, missing_patches, reconcile_pr_heads)
+                if reconcile_commit and _is_autofix_setup_blocked(reconcile_commit):
+                    setup_blocked_reconcile = True
+                    _safe_print(
+                        f"[t3-patches] Skipping autofix reconcile_catchup on {raw_ver}: "
+                        "recent autofix setup/breaker failure is within 6h backoff.",
+                        flush=True,
+                    )
+                    eligible_reconcile = []
+                else:
+                    reconcile_pr_heads: dict[str, str] = {}
+                    for p in missing_patches:
+                        if p.get("kind") == "pr":
+                            pr_num = _safe_int(p.get("pr"), 0)
+                            info = get_pr_info_cached(repo, pr_num, pr_cache) if pr_num > 0 else None
+                            if info and info.get("headRefOid"):
+                                reconcile_pr_heads[p["id"]] = str(info["headRefOid"])
+                            else:
+                                pk_m = read_valid_parked_meta(p["id"]) or {}
+                                if pk_m.get("pr_head_oid"):
+                                    reconcile_pr_heads[p["id"]] = str(pk_m["pr_head_oid"])
+                    eligible_reconcile = get_autofix_eligible_patches(reconcile_commit, missing_patches, reconcile_pr_heads)
                 if eligible_reconcile and reconcile_commit:
                     target_items = []
                     for ep in eligible_reconcile:
@@ -5201,7 +5306,8 @@ def _run_sync_locked(args: argparse.Namespace) -> int:
                 flush=True,
             )
             print_parked_banner(parked_entries, context="sync --on-update")
-            LAST_ERROR_FILE.unlink(missing_ok=True)
+            if not setup_blocked_reconcile:
+                LAST_ERROR_FILE.unlink(missing_ok=True)
             return 0
 
     if not missing_patches and not applied_pr_changed and not args.force:
@@ -5215,74 +5321,85 @@ def _run_sync_locked(args: argparse.Namespace) -> int:
     # same package + enabled patches + local/override/infra hashes + PR heads so we don't thrash the HDD every 30m.
     # Any edit/autofix to ~/dev/t3code-local-pkg/*.mjs immediately changes `infra_hashes` and bypasses backoff!
     if args.on_update and not args.force:
-        last_err = read_json_dict_if_exists(LAST_ERROR_FILE)
+        last_err = _read_json_dict_nofollow(LAST_ERROR_FILE)
         enabled_ids_sorted = sorted(p["id"] for p in enabled_patches)
+        is_handoff_err = last_err.get("source") == "autofix_handoff"
+        # Pass #2 (`--no-heal`) and disabled-autofix runs must NEVER be blocked by an autofix handoff marker
+        # (they exist to build the healthy patch subset without waiting for autofix).
         if (
             last_err
+            and not (is_handoff_err and (getattr(args, "no_heal", False) or not autofix_enabled()))
             and last_err.get("base_pkg") == raw_ver
             and last_err.get("enabled_ids") == enabled_ids_sorted
             and last_err.get("local_patch_hashes") == cur_local_hashes
             and (last_err.get("override_hashes") or {}) == cur_override_hashes
             and last_err.get("infra_hashes") == cur_infra_hashes
-            and isinstance(last_err.get("at"), str)
+            and _is_within_backoff_window(last_err.get("at"), 6 * 3600)
         ):
-            try:
-                err_dt = datetime.fromisoformat(last_err["at"].replace("Z", "+00:00"))
-                if err_dt.tzinfo is None or err_dt.utcoffset() is None:
-                    err_dt = err_dt.replace(tzinfo=timezone.utc)
-                err_age_s = (datetime.now(timezone.utc) - err_dt).total_seconds()
-            except Exception:
-                err_age_s = 1e9
-            if 0 <= err_age_s < 6 * 3600:
-                err_pr_heads = last_err.get("pr_heads")
-                pr_heads_same = True
-                if isinstance(err_pr_heads, dict):
-                    for p in enabled_patches:
-                        if p.get("kind") == "pr":
-                            pr_num = _safe_int(p.get("pr"), 0)
-                            info = get_pr_info_cached(repo, pr_num, pr_cache) if pr_num > 0 else None
-                            if info and info.get("headRefOid") and err_pr_heads.get(p["id"]) != info.get("headRefOid"):
-                                pr_heads_same = False
-                                break
-                if pr_heads_same:
-                    # Do not back off if an autofix target from last_err or pending request is now eligible
-                    # (e.g., after reboot clearing a SIGTERM/crash entry or after deferred_unstarted/deferred_deadline).
-                    bypass_for_autofix = False
-                    if not getattr(args, "no_heal", False) and autofix_enabled():
-                        chk_commit = installed_commit
-                        if not chk_commit or len(chk_commit) < 40:
-                            try:
-                                chk_commit = ensure_tag_fetched(base_repo, upstream_ver)
-                            except SyncError:
-                                chk_commit = installed_commit
-                        if chk_commit:
-                            err_tk = last_err.get("target_kind")
-                            err_script = last_err.get("script")
-                            if err_tk in ("infra", "mixed") and isinstance(err_script, str) and err_script in INFRA_ALLOWLIST_FILES:
-                                probe_it = _make_infra_target(
-                                    pkg_dir,
-                                    err_script,
-                                    str(last_err.get("failure_kind") or "infra_build_failure"),
-                                    infra_hashes=cur_infra_hashes,
-                                )
-                                if get_autofix_eligible_targets(chk_commit, [probe_it]):
-                                    bypass_for_autofix = True
-                            if not bypass_for_autofix:
-                                pending_req = _read_json_dict_nofollow(AUTOFIX_REQUEST_FILE)
-                                if (
-                                    isinstance(pending_req.get("target_commit"), str)
-                                    and pending_req.get("target_commit") == chk_commit
+            err_pr_heads = last_err.get("pr_heads")
+            pr_heads_same = True
+            if isinstance(err_pr_heads, dict):
+                for p in enabled_patches:
+                    if p.get("kind") == "pr":
+                        pr_num = _safe_int(p.get("pr"), 0)
+                        info = get_pr_info_cached(repo, pr_num, pr_cache) if pr_num > 0 else None
+                        if info and info.get("headRefOid") and err_pr_heads.get(p["id"]) != info.get("headRefOid"):
+                            pr_heads_same = False
+                            break
+            if pr_heads_same:
+                # Do not back off if an autofix target from last_err or pending request is now eligible
+                # (or if a Hook A defer_half_patched_build patch handoff finished normally so the healthy subset can build),
+                # EXCEPT when latest.json shows a recent 0-attempt setup/breaker/tamper failure (prevents 30m thrash).
+                bypass_for_autofix = False
+                if not getattr(args, "no_heal", False) and autofix_enabled():
+                    chk_commit = installed_commit
+                    if not chk_commit or len(chk_commit) < 40:
+                        try:
+                            chk_commit = ensure_tag_fetched(base_repo, upstream_ver)
+                        except SyncError:
+                            chk_commit = installed_commit
+                    setup_blocked = _is_autofix_setup_blocked(chk_commit)
+                    if chk_commit and not setup_blocked:
+                        err_tk = last_err.get("target_kind")
+                        err_script = last_err.get("script")
+                        if is_handoff_err and bool(last_err.get("defer_half_patched_build")) and err_tk == "patch":
+                            bypass_for_autofix = True
+                        if not bypass_for_autofix and err_tk in ("infra", "mixed") and isinstance(err_script, str) and err_script in INFRA_ALLOWLIST_FILES:
+                            probe_it = _make_infra_target(
+                                pkg_dir,
+                                err_script,
+                                str(last_err.get("failure_kind") or "infra_build_failure"),
+                                infra_hashes=cur_infra_hashes,
+                            )
+                            if get_autofix_eligible_targets(chk_commit, [probe_it]):
+                                bypass_for_autofix = True
+                        if not bypass_for_autofix and err_tk == "patch":
+                            err_pids = last_err.get("patch_ids")
+                            if isinstance(err_pids, list) and err_pids:
+                                err_pid_set = {str(x) for x in err_pids if isinstance(x, str) and x}
+                                err_patch_objs = [p for p in enabled_patches if p["id"] in err_pid_set]
+                                if err_patch_objs and get_autofix_eligible_patches(
+                                    chk_commit,
+                                    err_patch_objs,
+                                    err_pr_heads if isinstance(err_pr_heads, dict) else {},
                                 ):
-                                    req_norm = ledger_lib.normalize_autofix_request(pending_req)
-                                    if get_autofix_eligible_targets(chk_commit, req_norm.get("targets") or []):
-                                        bypass_for_autofix = True
-                    if not bypass_for_autofix:
-                        _safe_print(
-                            f"[t3-patches] Backing off after recent failure on {raw_ver} ({age_str(last_err['at'])} ago); "
-                            "will retry after 6h or on patch/infra/version change (run `t3-patches sync` to retry now).",
-                            flush=True,
-                        )
-                        return 0
+                                    bypass_for_autofix = True
+                        if not bypass_for_autofix:
+                            pending_req = _read_json_dict_nofollow(AUTOFIX_REQUEST_FILE)
+                            if (
+                                isinstance(pending_req.get("target_commit"), str)
+                                and pending_req.get("target_commit") == chk_commit
+                            ):
+                                req_norm = ledger_lib.normalize_autofix_request(pending_req)
+                                if get_autofix_eligible_targets(chk_commit, req_norm.get("targets") or []):
+                                    bypass_for_autofix = True
+                if not bypass_for_autofix:
+                    _safe_print(
+                        f"[t3-patches] Backing off after recent failure on {raw_ver} ({age_str(last_err['at'])} ago); "
+                        "will retry after 6h or on patch/infra/version change (run `t3-patches sync` to retry now).",
+                        flush=True,
+                    )
+                    return 0
 
     # Reuse a fresh staged package for the exact same base package, enabled patches, local/override/infra hashes, and PR heads.
     # If --auto-install is set, finish installing it right away; otherwise let cmd_update/cmd_install handle it.
@@ -5775,7 +5892,7 @@ def _run_sync_locked(args: argparse.Namespace) -> int:
             )
             raise SyncError(
                 f"{first_script} preflight check failed and is ineligible in autofix ledger (rc={first_i.get('exit_code', 1)}): "
-                f"{str(first_i.get('error_tail') or '').splitlines()[-1] if first_i.get('error_tail') else 'infra drift'}",
+                f"{_sanitize_error_tail_line(first_i.get('error_tail'))}",
                 target_kind="infra",
                 failure_kind=first_fk,
                 script=first_script,
@@ -5877,12 +5994,41 @@ def _run_sync_locked(args: argparse.Namespace) -> int:
             run_patch_tests(wt, applied, pkg_dir=pkg_dir)
         except TestFailureError as tfe:
             if not getattr(args, "no_heal", False) and autofix_enabled():
+                hook_b_infra = run_infra_preflight_checks(
+                    pkg_dir,
+                    installed_asar,
+                    wt,
+                    check_desktop=desktop_touched,
+                    require_deps_present=True,
+                    infra_hashes=cur_infra_hashes,
+                )
+                eligible_infra_b = get_autofix_eligible_targets(tag_commit, hook_b_infra) if hook_b_infra else []
+                if hook_b_infra and len(eligible_infra_b) < len(hook_b_infra):
+                    # Never drop an ineligible broken infra target and hand off dependent patches against broken infra!
+                    elig_ids_b = {t.get("id") for t in eligible_infra_b}
+                    first_i = next((x for x in hook_b_infra if x.get("id") not in elig_ids_b), hook_b_infra[0])
+                    first_script = str(first_i["id"]).removeprefix("infra:")
+                    first_fk = str(first_i.get("failure_kind") or "infra_build_script_failure")
+                    _safe_print(
+                        f"[t3-patches] Packaging infra preflight failed ({first_script}) and is ineligible in autofix ledger; "
+                        f"deferring cleanly without handing off failing tests in {tfe.cwd}.",
+                        flush=True,
+                    )
+                    raise SyncError(
+                        f"{first_script} preflight check failed and is ineligible in autofix ledger "
+                        f"(rc={first_i.get('exit_code', 1)}): {_sanitize_error_tail_line(first_i.get('error_tail'))}",
+                        target_kind="infra",
+                        failure_kind=first_fk,
+                        script=first_script,
+                    )
                 suspect_objs = [applied_by_id[pid] for pid in tfe.suspect_patch_ids if pid in applied_by_id] or list(applied)
                 eligible_test = get_autofix_eligible_patches(tag_commit, suspect_objs, pr_heads)
-                if eligible_test:
-                    target_items = [
+                if eligible_infra_b or eligible_test:
+                    patch_items = [
                         {
+                            "target_kind": "patch",
                             "id": ep["id"],
+                            "rev": compute_patch_rev_for_ledger(ep, pr_heads.get(ep["id"])),
                             "patch_rev": compute_patch_rev_for_ledger(ep, pr_heads.get(ep["id"])),
                             "failure_kind": "test_failure",
                             "failing_cwd": tfe.cwd,
@@ -5891,25 +6037,38 @@ def _run_sync_locked(args: argparse.Namespace) -> int:
                         }
                         for ep in eligible_test
                     ]
+                    target_items = list(eligible_infra_b) + patch_items
+                    overall_kind = (
+                        "mixed"
+                        if (eligible_infra_b and eligible_test)
+                        else ("infra" if eligible_infra_b else "patch")
+                    )
                     req_path = emit_autofix_request(
                         target_version=upstream_ver,
                         target_commit=tag_commit,
-                        target_patches=target_items,
+                        targets=target_items,
                         file_to_patches=tfe.file_to_patches,
                         infra_hashes=cur_infra_hashes,
-                        source="sync_test_failure",
+                        source="sync_test_failure" if eligible_test else "sync_infra_failure",
                         defer_half_patched_build=False,
                     )
                     _safe_print(
-                        f"[t3-patches] Unit test failure in {tfe.cwd}; handing off "
-                        f"{', '.join(ep['id'] for ep in eligible_test)} to t3-patches-autofix.",
+                        f"[t3-patches] Unit test failure in {tfe.cwd}"
+                        f"{f' + {len(eligible_infra_b)} infra failure(s)' if eligible_infra_b else ''}; "
+                        f"handing off {', '.join(t['id'] for t in target_items)} ({overall_kind}) to t3-patches-autofix.",
                         flush=True,
                     )
                     raise AutofixHandoff(
                         target_version=upstream_ver,
                         target_commit=tag_commit,
                         patch_ids=[ep["id"] for ep in eligible_test],
-                        failure_kind="test_failure",
+                        target_ids=[t["id"] for t in target_items],
+                        target_kind=overall_kind,
+                        failure_kind=(
+                            "test_failure"
+                            if eligible_test
+                            else str(eligible_infra_b[0].get("failure_kind") or "infra_build_script_failure")
+                        ),
                         request_path=req_path,
                         defer_half_patched_build=False,
                     )
@@ -5956,7 +6115,7 @@ def _run_sync_locked(args: argparse.Namespace) -> int:
                 )
         raise SyncError(
             f"{first_script} preflight check failed (rc={first_i.get('exit_code', 1)}): "
-            f"{str(first_i.get('error_tail') or '').splitlines()[-1] if first_i.get('error_tail') else 'infra drift'}",
+            f"{_sanitize_error_tail_line(first_i.get('error_tail'))}",
             target_kind="infra",
             failure_kind=first_fk,
             script=first_script,
@@ -6758,7 +6917,7 @@ def _wait_for_autofix_service_and_pass2(
         _safe_print("\n[t3-patches] Cancelled while waiting (background unit continues).", file=sys.stderr, flush=True)
         return 130
 
-    latest_af = read_json_dict_if_exists(AUTOFIX_REPORT_LATEST)
+    latest_af = _read_json_dict_nofollow(AUTOFIX_REPORT_LATEST)
     latest_matches = _is_matching_autofix_report(
         latest_af,
         request_id=request_id,
@@ -6766,7 +6925,7 @@ def _wait_for_autofix_service_and_pass2(
     )
     af_status = str(latest_af.get("overall_status") or "") if latest_matches else ""
     has_tamper = latest_matches and (af_status == "tamper_abort" or bool(latest_af.get("tamper_mutations")))
-    last_err = read_json_dict_if_exists(LAST_ERROR_FILE)
+    last_err = _read_json_dict_nofollow(LAST_ERROR_FILE)
     valid_parked_entries = list_valid_parked_entries()
     parked_files = [PARKED_DIR / f"{pk['id']}.json" for pk in valid_parked_entries if pk.get("id")]
     parked_ids = {str(pk["id"]) for pk in valid_parked_entries if pk.get("id")}
@@ -6834,6 +6993,9 @@ def _write_last_error_state(
     target_kind: str = "patch",
     failure_kind: str | None = None,
     script: str | None = None,
+    patch_ids: list[str] | None = None,
+    source: str | None = None,
+    defer_half_patched_build: bool = False,
 ) -> tuple[str | None, str | None, dict[str, Any]]:
     pkg_name = "t3code-nightly-bin"
     manifest_err: dict[str, Any] = {}
@@ -6878,7 +7040,10 @@ def _write_last_error_state(
         "target_kind": target_kind or "patch",
         "failure_kind": failure_kind,
         "script": script,
-        "error": err_msg[:500],
+        **({"patch_ids": [str(x) for x in patch_ids if isinstance(x, str) and x]} if patch_ids else {}),
+        **({"source": source} if source else {}),
+        **({"defer_half_patched_build": True} if defer_half_patched_build else {}),
+        "error": ledger_lib.scrub_secret_patterns(ledger_lib.strip_terminal_controls(err_msg))[:500],
         "at": datetime.now(timezone.utc).isoformat(),
     }
     write_json_atomic(LAST_ERROR_FILE, payload)
@@ -6980,14 +7145,16 @@ def cmd_sync(args: argparse.Namespace, *, already_locked: bool = False) -> int:
         return rc
     except AutofixHandoff as handoff:
         pending_handoff = handoff
-        if handoff.target_kind in ("infra", "mixed"):
-            infra_script = _extract_handoff_infra_script(handoff)
-            _write_last_error_state(
-                str(handoff),
-                target_kind=handoff.target_kind,
-                failure_kind=handoff.failure_kind,
-                script=infra_script,
-            )
+        infra_script = _extract_handoff_infra_script(handoff) if handoff.target_kind in ("infra", "mixed") else None
+        _write_last_error_state(
+            str(handoff),
+            target_kind=handoff.target_kind,
+            failure_kind=handoff.failure_kind,
+            script=infra_script,
+            patch_ids=list(handoff.patch_ids or []) or None,
+            source="autofix_handoff",
+            defer_half_patched_build=bool(handoff.defer_half_patched_build),
+        )
     except PacmanLockBusyError as exc:
         is_stale = bool(getattr(exc, "stale", False))
         lock_mtime = getattr(exc, "lock_mtime", None)
@@ -7025,7 +7192,7 @@ def cmd_sync(args: argparse.Namespace, *, already_locked: bool = False) -> int:
             )
         die(str(exc))
     except SyncError as exc:
-        err_msg = str(exc)
+        err_msg = ledger_lib.scrub_secret_patterns(str(exc))
         err_tk = getattr(exc, "target_kind", "patch") or "patch"
         err_fk = getattr(exc, "failure_kind", None)
         err_script = getattr(exc, "script", None)
@@ -7418,6 +7585,7 @@ def cmd_update(args: argparse.Namespace) -> int:
             req_norm = ledger_lib.normalize_autofix_request(req_meta) if req_meta else {}
             defer_subset = bool(req_norm.get("defer_half_patched_build", False))
             req_kind = str(req_norm.get("target_kind") or "patch")
+            req_id = str((req_meta or {}).get("request_id") or "").strip()
 
             # Strict acyclic lock order: release run.lock BEFORE running or launching autofix!
             if lock_fh is not None:
@@ -7464,8 +7632,9 @@ def cmd_update(args: argparse.Namespace) -> int:
                 except KeyboardInterrupt:
                     _safe_print("\n[t3-patches] Cancelled while waiting.", file=sys.stderr, flush=True)
                     return 130
-                latest_af = read_json_dict_if_exists(AUTOFIX_REPORT_LATEST)
+                latest_af = _read_json_dict_nofollow(AUTOFIX_REPORT_LATEST)
                 af_status = str(latest_af.get("overall_status") or "")
+                effective_kind = _effective_autofix_target_kind(latest_af, req_kind, req_id)
                 tamper = latest_af.get("tamper_mutations") or []
                 if af_status == "tamper_abort" or tamper:
                     _safe_print(
@@ -7480,6 +7649,7 @@ def cmd_update(args: argparse.Namespace) -> int:
                     "infra_failed",
                     "circuit_breaker_tripped",
                     "quota_exhausted",
+                    "auth_failed",
                     "deferred_offline",
                     "deferred_deadline",
                     "deferred_infra_blocked",
@@ -7490,23 +7660,24 @@ def cmd_update(args: argparse.Namespace) -> int:
                 }
                 if not defer_subset and af_status not in ("healed", "infra_healed", "dry_run_passed", "partial_heal"):
                     _safe_print(
-                        f"[t3-patches] Active self-healing did not resolve {req_kind} failure "
+                        f"[t3-patches] Active self-healing did not resolve {effective_kind} failure "
                         f"({af_status or 'no report'}); refusing Pass #2 build.{_latest_autofix_report_hint()}",
                         file=sys.stderr,
                         flush=True,
                     )
                     return 1
-                if req_kind in ("infra", "mixed") and af_status in unresolved_statuses:
+                if effective_kind in ("infra", "mixed") and af_status in unresolved_statuses:
                     _safe_print(
-                        f"[t3-patches] Active self-healing left {req_kind} failure unresolved ({af_status}); "
+                        f"[t3-patches] Active self-healing left {effective_kind} failure unresolved ({af_status}); "
                         f"refusing Pass #2 build.{_latest_autofix_report_hint()}",
                         file=sys.stderr,
                         flush=True,
                     )
                     return 1
             elif af_rc != 0:
-                latest_af = read_json_dict_if_exists(AUTOFIX_REPORT_LATEST)
+                latest_af = _read_json_dict_nofollow(AUTOFIX_REPORT_LATEST)
                 af_status = str(latest_af.get("overall_status") or f"rc={af_rc}")
+                effective_kind = _effective_autofix_target_kind(latest_af, req_kind, req_id)
                 tamper = latest_af.get("tamper_mutations") or []
                 if af_status == "tamper_abort" or tamper:
                     _safe_print(
@@ -7515,9 +7686,9 @@ def cmd_update(args: argparse.Namespace) -> int:
                         flush=True,
                     )
                     return af_rc
-                if not defer_subset or req_kind in ("infra", "mixed"):
+                if not defer_subset or effective_kind in ("infra", "mixed"):
                     _safe_print(
-                        f"[t3-patches] Self-healing did not resolve {req_kind} failure ({af_status}; rc={af_rc})."
+                        f"[t3-patches] Self-healing did not resolve {effective_kind} failure ({af_status}; rc={af_rc})."
                         f"{_latest_autofix_report_hint()}",
                         file=sys.stderr,
                         flush=True,
@@ -7727,7 +7898,7 @@ def cmd_harnesses(args: argparse.Namespace) -> int:
 
 
 def cmd_parked(args: argparse.Namespace) -> int:
-    parked_entries = list_valid_parked_entries()
+    parked_entries = _scrub_json_obj(list_valid_parked_entries())
     if not parked_entries:
         _safe_print(f"No parked T3 Code patches. ({PARKED_DIR})")
         return 0
@@ -7735,9 +7906,10 @@ def cmd_parked(args: argparse.Namespace) -> int:
     for pk in parked_entries:
         if not isinstance(pk, dict):
             continue
-        pk_id = str(pk.get("id") or "?")
-        cfiles = _format_str_list(pk.get("conflicts"), fallback="unknown")
-        _safe_print(f"{pk_id:<12} {age_str(pk.get('parked_at')):<6} {str(pk.get('target_version')):<30} {cfiles}")
+        pk_id = _clean_status_field(pk.get("id") or "?")
+        cfiles = _clean_status_field(_format_str_list(pk.get("conflicts"), fallback="unknown"))
+        pk_ver = _clean_status_field(pk.get("target_version") or "?")
+        _safe_print(f"{pk_id:<12} {age_str(pk.get('parked_at')):<6} {pk_ver:<30} {cfiles}")
     _safe_print("\nInspect:  t3-patches apply <id>  (dry-run conflict check, touches nothing)")
     _safe_print("Diff:     t3-patches diff <id>")
     return 0

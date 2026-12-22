@@ -30,6 +30,13 @@ export const KNOWN_SERVER_DEFINE_KEYS = new Set([
   "__T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_TOKEN__",
 ]);
 
+// Self-contained repo-local source-embedding defines injected directly by
+// apps/server/vite.config.ts from checked-in files (no env vars or app.asar extraction).
+export const KNOWN_SERVER_SOURCE_DEFINE_KEYS = new Set([
+  "__T3CODE_PI_MCP_EXTENSION__",
+  "__T3CODE_SERVER_ASSETS__",
+]);
+
 export const KNOWN_DESKTOP_DEFINE_KEYS = new Set([
   "__T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__",
   "__T3CODE_BUILD_CONNECT_CONFIG__",
@@ -69,7 +76,24 @@ const SERVER_BUNDLE_FILE_RE = /\.[mc]?js$/;
 // lowercase kebab-case entrypoints like `codex-launcher.mjs` or `my-a-worker.mjs` are never
 // misclassified as hashed chunks.
 const HASHED_CHUNK_RE = /-(?=[A-Za-z0-9_-]{0,7}[A-Z0-9_])[A-Za-z0-9_-]{8}\.[mc]?js$/;
-const UNRESOLVED_DEFINE_RE = /\b__T3CODE_(?:BUILD|TELEMETRY)_[A-Z0-9_]+__\b/g;
+const UNRESOLVED_DEFINE_EXTRA_KEYS = [
+  ...new Set([
+    ...KNOWN_SERVER_DEFINE_KEYS,
+    ...KNOWN_SERVER_SOURCE_DEFINE_KEYS,
+    ...KNOWN_DESKTOP_DEFINE_KEYS,
+  ]),
+]
+  .filter((k) => !/^__T3CODE_(?:BUILD|TELEMETRY)_[A-Z0-9_]+__$/.test(k))
+  .sort();
+
+export const UNRESOLVED_DEFINE_RE = new RegExp(
+  `\\b(?:__T3CODE_(?:BUILD|TELEMETRY)_[A-Z0-9_]+__${
+    UNRESOLVED_DEFINE_EXTRA_KEYS.length > 0
+      ? `|${UNRESOLVED_DEFINE_EXTRA_KEYS.map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")}`
+      : ""
+  })\\b`,
+  "g",
+);
 const T3CODE_DEFINE_KEY_RE = /^__T3CODE_[A-Z0-9_]+__$/;
 
 export function isHashedChunkFilename(name) {
@@ -3464,6 +3488,7 @@ function buildViteAstContext(sf) {
   const pendingMetaKeyChecks = [];
   const pendingAssignDestructChecks = [];
   const pendingJsonParseChecks = [];
+  const pendingFromEntriesChecks = [];
   let hasUnsafeProcessImport = false;
   let hasUnsafeProcessWrite = false;
 
@@ -4152,11 +4177,13 @@ function buildViteAstContext(sf) {
     trackedDefineClasses: new Map(),
     pendingTargetUnmodeledChecks,
     pendingJsonParseChecks,
+    pendingFromEntriesChecks,
     mutationsPassComplete: false,
     processUnsafe: hasUnsafeProcessImport || hasUnsafeProcessWrite,
     readOnlyObjectSlotCache: new Map(),
     readOnlyObjectSlotVisiting: new Set(),
     slotRefsCache: null,
+    hasOnlyPlainImportMetaReadsCache: null,
     exportedSlotSetCache: null,
     lookupSlot,
   };
@@ -5014,10 +5041,30 @@ function buildViteAstContext(sf) {
                 }
               }
             }
+          } else if (match.root === "Object" && match.method === "fromEntries") {
+            const hasSpread =
+              args.some((a) => tsApi.isSpreadElement(a)) ||
+              node.arguments.some((a) => tsApi.isSpreadElement(a));
+            let validCallThis = match.mode === "direct";
+            if (!validCallThis && match.mode === "call" && node.arguments.length >= 2) {
+              const thisOrigin = resolveBuiltinOriginAst(node.arguments[0], scope, ctx);
+              validCallThis = Boolean(
+                thisOrigin && thisOrigin.kind === "root" && thisOrigin.root === "Object",
+              );
+            }
+            if (hasSpread || args.length !== 1 || !validCallThis) {
+              directDefineWrites.push({
+                kind: "unknown",
+                reason: "unresolved Object.fromEntries(...) may alias or construct define keys",
+                scope,
+                node,
+              });
+            } else {
+              pendingFromEntriesChecks.push({ node, arg0: args[0], scope });
+            }
           } else if (
             (match.root === "Object" &&
-              (match.method === "fromEntries" ||
-                match.method === "entries" ||
+              (match.method === "entries" ||
                 match.method === "values" ||
                 match.method === "getOwnPropertyDescriptor" ||
                 match.method === "getOwnPropertyDescriptors" ||
@@ -5967,7 +6014,6 @@ const FAIL_CLOSED_META_METHODS = new Map([
   [
     "Object",
     new Set([
-      "fromEntries",
       "entries",
       "values",
       "getOwnPropertyDescriptor",
@@ -5988,7 +6034,7 @@ const FAIL_CLOSED_META_METHODS = new Map([
 ]);
 
 const MODELED_ONLY_META_METHODS = new Map([
-  ["Object", new Set(["assign", "defineProperty", "defineProperties", "create"])],
+  ["Object", new Set(["assign", "defineProperty", "defineProperties", "create", "fromEntries"])],
   ["Reflect", new Set(["defineProperty", "set", "construct"])],
   ["Object.prototype", new Set(["__defineGetter__", "__defineSetter__"])],
   ["JSON", new Set(["parse", "stringify"])],
@@ -6142,6 +6188,7 @@ const ALLOWED_OBJECT_PROPS = new Set([
   "defineProperty",
   "defineProperties",
   "create",
+  "fromEntries",
   "prototype",
 ]);
 const ALLOWED_REFLECT_PROPS = new Set(["defineProperty", "set", "construct"]);
@@ -6531,10 +6578,13 @@ function isAssignmentTargetPattern(node) {
       continue;
     }
     if (tsApi.isBinaryExpression(p)) {
-      return p.operatorToken.kind === tsApi.SyntaxKind.EqualsToken && unwrapTsExpr(p.left) === cur;
+      return (
+        p.operatorToken.kind === tsApi.SyntaxKind.EqualsToken &&
+        unwrapTsExpr(p.left) === unwrapTsExpr(cur)
+      );
     }
     if (tsApi.isForOfStatement(p) || tsApi.isForInStatement(p)) {
-      return unwrapTsExpr(p.initializer) === cur;
+      return unwrapTsExpr(p.initializer) === unwrapTsExpr(cur);
     }
     if (tsApi.isPropertyAssignment(p) && p.initializer === cur && p.parent) {
       cur = p.parent;
@@ -8192,14 +8242,14 @@ function isInsideDestructuringTarget(node) {
     if (
       tsApi.isBinaryExpression(p) &&
       p.operatorToken.kind === tsApi.SyntaxKind.EqualsToken &&
-      unwrapTsExpr(p.left) === cur
+      unwrapTsExpr(p.left) === unwrapTsExpr(cur)
     ) {
       if (sawPattern) return true;
       cur = p;
       continue;
     }
     if (tsApi.isForOfStatement(p) || tsApi.isForInStatement(p)) {
-      return unwrapTsExpr(p.initializer) === cur;
+      return unwrapTsExpr(p.initializer) === unwrapTsExpr(cur);
     }
     if (tsApi.isPropertyAssignment(p) && p.initializer === cur && p.parent) {
       sawPattern = true;
@@ -8635,6 +8685,1031 @@ function auditTrackedDefineParamPropClasses(ctx, outKeys, unresolved) {
 
     auditTrackedClassStaticThisUses(info, ctx, outKeys, unresolved);
   }
+}
+
+const SAFE_FS_STRING_ENCODINGS = new Set([
+  "utf8",
+  "utf-8",
+  "ascii",
+  "latin1",
+  "binary",
+  "base64",
+  "base64url",
+  "hex",
+  "utf16le",
+  "ucs2",
+  "ucs-2",
+]);
+
+const SAFE_FS_READONLY_FLAGS = new Set(["r", "rs", "sr"]);
+
+const SAFE_NODE_PATH_STRING_METHODS = new Set([
+  "join",
+  "resolve",
+  "relative",
+  "dirname",
+  "basename",
+  "extname",
+  "normalize",
+]);
+
+const SAFE_FROM_ENTRIES_STRING_METHODS = new Set([
+  "replace",
+  "replaceAll",
+  "trim",
+  "trimStart",
+  "trimEnd",
+  "toLowerCase",
+  "toUpperCase",
+  "slice",
+  "substring",
+]);
+
+const FORBIDDEN_NODE_MODULE_MEMBERS = new Set(["default", "posix", "win32"]);
+
+function isConstVarDeclNode(varDecl) {
+  if (!varDecl || !tsApi.isVariableDeclaration(varDecl)) return false;
+  const list = varDecl.parent;
+  if (!list || !tsApi.isVariableDeclarationList(list)) return false;
+  return (list.flags & tsApi.NodeFlags.Const) !== 0;
+}
+
+function normalizeSafeNodeModuleForFromEntries(spec) {
+  if (typeof spec !== "string") return null;
+  if (spec === "node:fs") return "node:fs";
+  if (spec === "node:path") return "node:path";
+  if (spec === "node:url") return "node:url";
+  return null;
+}
+
+function mapAnyNodeModuleForTaint(spec) {
+  if (typeof spec !== "string") return null;
+  if (spec === "node:fs" || spec === "fs") return "node:fs";
+  if (
+    spec === "node:path" ||
+    spec === "path" ||
+    spec === "node:path/posix" ||
+    spec === "path/posix" ||
+    spec === "node:path/win32" ||
+    spec === "path/win32"
+  ) {
+    return "node:path";
+  }
+  if (spec === "node:url" || spec === "url") return "node:url";
+  return null;
+}
+
+const ALLOWED_PLAIN_IMPORT_META_PROPS = new Set([
+  "dirname",
+  "filename",
+  "url",
+  "env",
+  "main",
+  "hot",
+]);
+
+function isWriteTargetNode(node) {
+  const cur = unwrapTransparentWrappersUp(node);
+  const p = cur?.parent;
+  if (!p) return false;
+  const unwrappedCur = unwrapTsExpr(cur);
+  if (
+    tsApi.isBinaryExpression(p) &&
+    unwrapTsExpr(p.left) === unwrappedCur &&
+    (isSupportedWriteAssignOp(p.operatorToken.kind) || isAnyCompoundAssignOp(p.operatorToken.kind))
+  ) {
+    return true;
+  }
+  if (
+    (tsApi.isPrefixUnaryExpression(p) || tsApi.isPostfixUnaryExpression(p)) &&
+    (p.operator === tsApi.SyntaxKind.PlusPlusToken ||
+      p.operator === tsApi.SyntaxKind.MinusMinusToken)
+  ) {
+    return true;
+  }
+  if (tsApi.isDeleteExpression(p)) return true;
+  if (
+    (tsApi.isForOfStatement(p) || tsApi.isForInStatement(p)) &&
+    unwrapTsExpr(p.initializer) === unwrappedCur
+  ) {
+    return true;
+  }
+  if (isInsideDestructuringTarget(cur)) return true;
+  return false;
+}
+
+function hasOnlyPlainImportMetaReads(ctx) {
+  if (ctx.hasOnlyPlainImportMetaReadsCache !== null) {
+    return ctx.hasOnlyPlainImportMetaReadsCache;
+  }
+  let ok = true;
+  function walk(node) {
+    if (!node || !ok || isSkippableRuntimeNode(node)) return;
+    if (tsApi.isMetaProperty(node) && node.keywordToken === tsApi.SyntaxKind.ImportKeyword) {
+      const cur = unwrapTransparentWrappersUp(node);
+      const p = cur.parent;
+      if (
+        !p ||
+        !tsApi.isPropertyAccessExpression(p) ||
+        p.expression !== cur ||
+        !tsApi.isIdentifier(p.name) ||
+        !ALLOWED_PLAIN_IMPORT_META_PROPS.has(p.name.text)
+      ) {
+        ok = false;
+        return;
+      }
+      const propCur = unwrapTransparentWrappersUp(p);
+      if (isWriteTargetNode(propCur)) {
+        ok = false;
+        return;
+      }
+      let callCheckCur = propCur;
+      while (callCheckCur && callCheckCur.parent) {
+        const pp = callCheckCur.parent;
+        if (
+          (tsApi.isCallExpression(pp) && pp.expression === callCheckCur) ||
+          (tsApi.isNewExpression(pp) && pp.expression === callCheckCur) ||
+          (tsApi.isTaggedTemplateExpression(pp) && pp.tag === callCheckCur)
+        ) {
+          ok = false;
+          return;
+        }
+        if (
+          tsApi.isParenthesizedExpression(pp) ||
+          tsApi.isAsExpression(pp) ||
+          tsApi.isSatisfiesExpression(pp) ||
+          tsApi.isTypeAssertionExpression(pp) ||
+          tsApi.isNonNullExpression(pp)
+        ) {
+          callCheckCur = pp;
+          continue;
+        }
+        if (
+          tsApi.isConditionalExpression(pp) &&
+          (pp.whenTrue === callCheckCur || pp.whenFalse === callCheckCur)
+        ) {
+          callCheckCur = pp;
+          continue;
+        }
+        if (tsApi.isBinaryExpression(pp)) {
+          const op = pp.operatorToken.kind;
+          if (
+            op === tsApi.SyntaxKind.AmpersandAmpersandToken ||
+            op === tsApi.SyntaxKind.BarBarToken ||
+            op === tsApi.SyntaxKind.QuestionQuestionToken
+          ) {
+            callCheckCur = pp;
+            continue;
+          }
+          if (
+            (op === tsApi.SyntaxKind.CommaToken ||
+              op === tsApi.SyntaxKind.EqualsToken ||
+              op === tsApi.SyntaxKind.QuestionQuestionEqualsToken ||
+              op === tsApi.SyntaxKind.BarBarEqualsToken ||
+              op === tsApi.SyntaxKind.AmpersandAmpersandEqualsToken) &&
+            pp.right === callCheckCur
+          ) {
+            callCheckCur = pp;
+            continue;
+          }
+        }
+        break;
+      }
+    }
+    forEachRuntimeChild(node, walk);
+  }
+  walk(ctx.sf);
+  ctx.hasOnlyPlainImportMetaReadsCache = ok;
+  return ok;
+}
+
+function hasAsyncModifier(node) {
+  if (!node || !tsApi.canHaveModifiers(node)) return false;
+  const mods = tsApi.getModifiers(node);
+  return Boolean(mods && mods.some((m) => m.kind === tsApi.SyntaxKind.AsyncKeyword));
+}
+
+function isPurePrimitiveEntriesArg0(arg0, argScope, ctx, { allSlotRefs, exportedSlotSet, defineReachableSlots }) {
+  function isUnexportedConstDecl(varDecl) {
+    if (!isConstVarDeclNode(varDecl)) return false;
+    const stmt = varDecl.parent?.parent;
+    return !(stmt && tsApi.isVariableStatement(stmt) && hasExportModifier(stmt));
+  }
+
+  function isCleanLocalConstValueSlot(slot) {
+    if (!slot) return false;
+    if (
+      slot.isParam ||
+      slot.isImported ||
+      slot.isExportedDecl ||
+      exportedSlotSet.has(slot) ||
+      slot.hasUnknownWrite ||
+      slot.hasUnknownOriginWrite ||
+      slot.hasUninitializedOrHoistedDecl ||
+      slot.fnDecls.length > 0 ||
+      slot.classDecls.length > 0 ||
+      slot.propWrites.length > 0 ||
+      slot.assignCalls.length > 0 ||
+      slot.values.length !== 1 ||
+      slot.destructuredBindings.length > 0 ||
+      defineReachableSlots.has(slot)
+    ) {
+      return false;
+    }
+    const vNode = slot.values[0].node;
+    return Boolean(vNode && tsApi.isIdentifier(vNode.name) && isUnexportedConstDecl(vNode));
+  }
+
+  function isSingleUseUnescapedConstSlot(slot, refNode) {
+    if (!isCleanLocalConstValueSlot(slot)) return false;
+    const refs = allSlotRefs.get(slot) ?? [];
+    return refs.length === 1 && refs[0] === refNode;
+  }
+
+  function isSafeNamespaceSlotNotTouchingMutableExports(slot, visited = new Set()) {
+    if (!slot || visited.has(slot.id)) return false;
+    if (
+      slot.isExportedDecl ||
+      exportedSlotSet.has(slot) ||
+      slot.propWrites.length > 0 ||
+      slot.assignCalls.length > 0 ||
+      slot.fnDecls.length > 0 ||
+      slot.classDecls.length > 0 ||
+      (slot.isImported
+        ? slot.values.length > 0 || slot.destructuredBindings.length > 0
+        : !isCleanLocalConstValueSlot(slot))
+    ) {
+      return false;
+    }
+    const nextVisited = new Set(visited);
+    nextVisited.add(slot.id);
+    const refs = allSlotRefs.get(slot) ?? [];
+    for (const ref of refs) {
+      const cur = unwrapTransparentWrappersUp(ref);
+      const p = cur.parent;
+      if (!p) return false;
+      if (tsApi.isPropertyAccessExpression(p) && p.expression === cur) {
+        if (!tsApi.isIdentifier(p.name)) return false;
+        if (FORBIDDEN_NODE_MODULE_MEMBERS.has(p.name.text)) return false;
+        const propCur = unwrapTransparentWrappersUp(p);
+        if (isWriteTargetNode(propCur)) return false;
+        continue;
+      }
+      if (tsApi.isVariableDeclaration(p) && p.initializer === cur && isUnexportedConstDecl(p)) {
+        if (tsApi.isObjectBindingPattern(p.name)) {
+          for (const el of p.name.elements) {
+            if (!tsApi.isBindingElement(el) || el.dotDotDotToken) return false;
+            const propNameNode = el.propertyName ?? el.name;
+            const elScope = ctx.nodeToScope.get(el) ?? ctx.rootScope;
+            const info = resolvePropertyNameInfoAst(propNameNode, elScope, ctx);
+            if (
+              !info.complete ||
+              info.keys.length !== 1 ||
+              FORBIDDEN_NODE_MODULE_MEMBERS.has(info.keys[0])
+            ) {
+              return false;
+            }
+          }
+          continue;
+        }
+        if (tsApi.isIdentifier(p.name)) {
+          const aliasScope = ctx.nodeToScope.get(p) ?? ctx.rootScope;
+          const aliasSlot = ctx.lookupSlot(aliasScope, p.name.text);
+          if (
+            !isCleanLocalConstValueSlot(aliasSlot) ||
+            !isSafeNamespaceSlotNotTouchingMutableExports(aliasSlot, nextVisited)
+          ) {
+            return false;
+          }
+          continue;
+        }
+      }
+      return false;
+    }
+    return true;
+  }
+
+  const taintedNodeModules = new Set();
+  for (const s of ctx.allSlots) {
+    if (!s.isImported) continue;
+    const mod = mapAnyNodeModuleForTaint(s.importSource);
+    if (!mod) continue;
+    if (
+      s.importSource !== mod ||
+      s.importedName === "default" ||
+      FORBIDDEN_NODE_MODULE_MEMBERS.has(s.importedName)
+    ) {
+      taintedNodeModules.add(mod);
+      continue;
+    }
+    if (s.importedName === "*") {
+      if (!isSafeNamespaceSlotNotTouchingMutableExports(s)) {
+        taintedNodeModules.add(mod);
+      }
+    }
+  }
+
+  function resolveSafeNodeModuleMember(expr, scope, visited = new Set()) {
+    const e = unwrapTsExpr(expr);
+    if (!e) return null;
+
+    if (tsApi.isIdentifier(e)) {
+      const slot = ctx.lookupSlot(scope, e.text);
+      if (!slot || visited.has(slot.id)) return null;
+      const nextVisited = new Set(visited);
+      nextVisited.add(slot.id);
+
+      if (slot.isImported) {
+        const mod = normalizeSafeNodeModuleForFromEntries(slot.importSource);
+        if (!mod || taintedNodeModules.has(mod)) return null;
+        if (
+          slot.propWrites.length > 0 ||
+          slot.assignCalls.length > 0 ||
+          slot.values.length > 0 ||
+          slot.fnDecls.length > 0 ||
+          slot.classDecls.length > 0
+        ) {
+          return null;
+        }
+        if (slot.importedName === "*") {
+          return { module: mod, member: null };
+        }
+        if (
+          typeof slot.importedName === "string" &&
+          slot.importedName.length > 0 &&
+          !FORBIDDEN_NODE_MODULE_MEMBERS.has(slot.importedName)
+        ) {
+          return { module: mod, member: slot.importedName };
+        }
+        return null;
+      }
+
+      if (isCleanLocalConstValueSlot(slot)) {
+        return resolveSafeNodeModuleMember(slot.values[0].expr, slot.values[0].scope, nextVisited);
+      }
+
+      if (
+        slot.values.length === 0 &&
+        slot.destructuredBindings.length === 1 &&
+        slot.destructuredBindings[0].isVarDecl &&
+        !slot.hasUnknownOriginWrite &&
+        !slot.hasUninitializedOrHoistedDecl &&
+        !slot.isParam &&
+        !slot.isExportedDecl &&
+        !exportedSlotSet.has(slot) &&
+        slot.fnDecls.length === 0 &&
+        slot.classDecls.length === 0 &&
+        slot.propWrites.length === 0 &&
+        slot.assignCalls.length === 0
+      ) {
+        const db = slot.destructuredBindings[0];
+        let baseInfo = resolveSafeNodeModuleMember(db.baseExpr, db.scope, nextVisited);
+        if (!baseInfo) return null;
+        for (const pNode of db.pathNodes) {
+          const pInfo = resolvePropertyNameInfoAst(pNode, db.scope, ctx);
+          if (!pInfo.complete || pInfo.keys.length !== 1) return null;
+          const prop = pInfo.keys[0];
+          if (baseInfo.member !== null || FORBIDDEN_NODE_MODULE_MEMBERS.has(prop)) return null;
+          baseInfo = { module: baseInfo.module, member: prop };
+        }
+        return baseInfo;
+      }
+
+      return null;
+    }
+
+    if (
+      tsApi.isPropertyAccessExpression(e) &&
+      !e.questionDotToken &&
+      tsApi.isIdentifier(e.name)
+    ) {
+      if (FORBIDDEN_NODE_MODULE_MEMBERS.has(e.name.text)) return null;
+      const baseInfo = resolveSafeNodeModuleMember(e.expression, scope, visited);
+      if (!baseInfo || baseInfo.member !== null) return null;
+      return { module: baseInfo.module, member: e.name.text };
+    }
+
+    return null;
+  }
+
+  function isSafeStringEncodingLiteral(expr, scope) {
+    const res = resolveStaticStringKeysAst(expr, scope, ctx);
+    if (!res.complete || res.keys.length !== 1) return false;
+    return SAFE_FS_STRING_ENCODINGS.has(res.keys[0].toLowerCase());
+  }
+
+  function isSafeStringEncodingArg(expr, scope) {
+    const e = unwrapTsExpr(expr);
+    if (!e) return false;
+    if (isSafeStringEncodingLiteral(e, scope)) return true;
+    if (!tsApi.isObjectLiteralExpression(e)) return false;
+    let hasEncoding = false;
+    for (const prop of e.properties) {
+      if (!tsApi.isPropertyAssignment(prop)) return false;
+      const info = resolvePropertyNameInfoAst(prop.name, scope, ctx);
+      if (!info.complete || info.keys.length !== 1) return false;
+      const key = info.keys[0];
+      if (key === "encoding") {
+        if (!isSafeStringEncodingLiteral(prop.initializer, scope)) return false;
+        hasEncoding = true;
+      } else if (key === "flag") {
+        const flagRes = resolveStaticStringKeysAst(prop.initializer, scope, ctx);
+        if (
+          !flagRes.complete ||
+          flagRes.keys.length !== 1 ||
+          !SAFE_FS_READONLY_FLAGS.has(flagRes.keys[0])
+        ) {
+          return false;
+        }
+      } else {
+        return false;
+      }
+    }
+    return hasEncoding;
+  }
+
+  function isSafeNewUrlExpr(expr, scope, env, depth, visitedSlots) {
+    const e = unwrapTsExpr(expr);
+    if (!e || !tsApi.isNewExpression(e)) return false;
+    if (!isUnshadowedGlobalRootIdent(e.expression, "URL", scope, ctx)) return false;
+    const args = e.arguments ?? [];
+    if (args.length < 1 || args.length > 2) return false;
+    if (args.some((a) => tsApi.isSpreadElement(a))) return false;
+    for (const arg of args) {
+      if (evalPrimitiveKind(arg, scope, env, depth + 1, visitedSlots) !== "string") return false;
+    }
+    return true;
+  }
+
+  function evalPrimitiveKind(expr, scope, env, depth = 0, visitedSlots = new Set()) {
+    if (depth > 16) return null;
+    const e = unwrapTsExpr(expr);
+    if (!e) return null;
+
+    if (tsApi.isStringLiteral(e) || tsApi.isNoSubstitutionTemplateLiteral(e)) {
+      return "string";
+    }
+
+    if (tsApi.isTemplateExpression(e)) {
+      for (const span of e.templateSpans) {
+        if (evalPrimitiveKind(span.expression, scope, env, depth + 1, visitedSlots) === null) {
+          return null;
+        }
+      }
+      return "string";
+    }
+
+    if (
+      tsApi.isNumericLiteral(e) ||
+      e.kind === tsApi.SyntaxKind.TrueKeyword ||
+      e.kind === tsApi.SyntaxKind.FalseKeyword ||
+      e.kind === tsApi.SyntaxKind.NullKeyword
+    ) {
+      return "primitive";
+    }
+
+    if (tsApi.isPrefixUnaryExpression(e)) {
+      if (
+        e.operator === tsApi.SyntaxKind.PlusToken ||
+        e.operator === tsApi.SyntaxKind.MinusToken ||
+        e.operator === tsApi.SyntaxKind.ExclamationToken
+      ) {
+        return evalPrimitiveKind(e.operand, scope, env, depth + 1, visitedSlots) !== null
+          ? "primitive"
+          : null;
+      }
+      return null;
+    }
+
+    if (tsApi.isConditionalExpression(e)) {
+      if (evalPrimitiveKind(e.condition, scope, env, depth + 1, visitedSlots) === null) {
+        return null;
+      }
+      const tKind = evalPrimitiveKind(e.whenTrue, scope, env, depth + 1, visitedSlots);
+      const fKind = evalPrimitiveKind(e.whenFalse, scope, env, depth + 1, visitedSlots);
+      if (tKind === null || fKind === null) return null;
+      return tKind === "string" && fKind === "string" ? "string" : "primitive";
+    }
+
+    if (tsApi.isBinaryExpression(e)) {
+      const op = e.operatorToken.kind;
+      if (op === tsApi.SyntaxKind.PlusToken) {
+        const lKind = evalPrimitiveKind(e.left, scope, env, depth + 1, visitedSlots);
+        const rKind = evalPrimitiveKind(e.right, scope, env, depth + 1, visitedSlots);
+        if (lKind === null || rKind === null) return null;
+        return lKind === "string" || rKind === "string" ? "string" : "primitive";
+      }
+      if (
+        op === tsApi.SyntaxKind.QuestionQuestionToken ||
+        op === tsApi.SyntaxKind.BarBarToken ||
+        op === tsApi.SyntaxKind.AmpersandAmpersandToken
+      ) {
+        const lKind = evalPrimitiveKind(e.left, scope, env, depth + 1, visitedSlots);
+        const rKind = evalPrimitiveKind(e.right, scope, env, depth + 1, visitedSlots);
+        if (lKind === null || rKind === null) return null;
+        return lKind === "string" && rKind === "string" ? "string" : "primitive";
+      }
+      return null;
+    }
+
+    if (
+      tsApi.isPropertyAccessExpression(e) &&
+      !e.questionDotToken &&
+      tsApi.isIdentifier(e.name) &&
+      (e.name.text === "dirname" || e.name.text === "filename" || e.name.text === "url")
+    ) {
+      const base = unwrapTsExpr(e.expression);
+      if (
+        base &&
+        tsApi.isMetaProperty(base) &&
+        base.keywordToken === tsApi.SyntaxKind.ImportKeyword &&
+        hasOnlyPlainImportMetaReads(ctx)
+      ) {
+        return "string";
+      }
+    }
+
+    if (tsApi.isIdentifier(e)) {
+      const slot = ctx.lookupSlot(scope, e.text);
+      if (!slot) {
+        return e.text === "undefined" ? "primitive" : null;
+      }
+      if (env.stringParamSlots.has(slot)) return "string";
+      if (env.primitiveParamSlots.has(slot)) return "primitive";
+      if (visitedSlots.has(slot.id)) return null;
+      if (env.localConstKinds.has(slot)) return env.localConstKinds.get(slot);
+      if (!isCleanLocalConstValueSlot(slot)) return null;
+      const nextVisited = new Set(visitedSlots);
+      nextVisited.add(slot.id);
+      return evalPrimitiveKind(slot.values[0].expr, slot.values[0].scope, env, depth + 1, nextVisited);
+    }
+
+    if (tsApi.isCallExpression(e)) {
+      if (e.arguments.some((a) => tsApi.isSpreadElement(a))) return null;
+      const callee = unwrapTsExpr(e.expression);
+      if (!callee) return null;
+
+      // Safe unshadowed String(primitive)
+      if (
+        e.arguments.length === 1 &&
+        isUnshadowedGlobalRootIdent(callee, "String", scope, ctx) &&
+        evalPrimitiveKind(e.arguments[0], scope, env, depth + 1, visitedSlots) !== null
+      ) {
+        return "string";
+      }
+
+      // Safe node:path / node:url / node:fs calls
+      const modMember = resolveSafeNodeModuleMember(callee, scope);
+      if (modMember && modMember.member) {
+        if (
+          modMember.module === "node:path" &&
+          SAFE_NODE_PATH_STRING_METHODS.has(modMember.member)
+        ) {
+          if (e.arguments.length < 1) return null;
+          for (const arg of e.arguments) {
+            if (evalPrimitiveKind(arg, scope, env, depth + 1, visitedSlots) !== "string") {
+              return null;
+            }
+          }
+          return "string";
+        }
+        if (modMember.module === "node:url" && modMember.member === "fileURLToPath") {
+          if (e.arguments.length !== 1) return null;
+          const a0 = e.arguments[0];
+          if (
+            evalPrimitiveKind(a0, scope, env, depth + 1, visitedSlots) === "string" ||
+            isSafeNewUrlExpr(a0, scope, env, depth + 1, visitedSlots)
+          ) {
+            return "string";
+          }
+          return null;
+        }
+        if (modMember.module === "node:fs" && modMember.member === "readFileSync") {
+          if (e.arguments.length !== 2) return null;
+          const pathArg = e.arguments[0];
+          const pathOk =
+            evalPrimitiveKind(pathArg, scope, env, depth + 1, visitedSlots) === "string" ||
+            isSafeNewUrlExpr(pathArg, scope, env, depth + 1, visitedSlots);
+          if (!pathOk) return null;
+          if (!isSafeStringEncodingArg(e.arguments[1], scope)) return null;
+          return "string";
+        }
+        return null;
+      }
+
+      // Pure string-returning prototype methods on a provably-string receiver
+      if (
+        tsApi.isPropertyAccessExpression(callee) &&
+        !callee.questionDotToken &&
+        tsApi.isIdentifier(callee.name) &&
+        SAFE_FROM_ENTRIES_STRING_METHODS.has(callee.name.text)
+      ) {
+        if (evalPrimitiveKind(callee.expression, scope, env, depth + 1, visitedSlots) !== "string") {
+          return null;
+        }
+        const mName = callee.name.text;
+        if (mName === "replace" || mName === "replaceAll") {
+          if (e.arguments.length !== 2) return null;
+          const a0 = unwrapTsExpr(e.arguments[0]);
+          const a0Ok = Boolean(
+            a0 &&
+              (tsApi.isRegularExpressionLiteral(a0) ||
+                evalPrimitiveKind(a0, scope, env, depth + 1, visitedSlots) === "string"),
+          );
+          if (!a0Ok) return null;
+          if (evalPrimitiveKind(e.arguments[1], scope, env, depth + 1, visitedSlots) !== "string") {
+            return null;
+          }
+          return "string";
+        }
+        if (
+          mName === "trim" ||
+          mName === "trimStart" ||
+          mName === "trimEnd" ||
+          mName === "toLowerCase" ||
+          mName === "toUpperCase"
+        ) {
+          return e.arguments.length === 0 ? "string" : null;
+        }
+        if (mName === "slice" || mName === "substring") {
+          if (e.arguments.length < 1 || e.arguments.length > 2) return null;
+          for (const arg of e.arguments) {
+            if (evalPrimitiveKind(arg, scope, env, depth + 1, visitedSlots) === null) return null;
+          }
+          return "string";
+        }
+      }
+    }
+
+    return null;
+  }
+
+  function unwrapCleanSingleUseExpr(expr, scope, visitedSlots = new Set()) {
+    let cur = unwrapTsExpr(expr);
+    let curScope = scope;
+    while (cur && tsApi.isIdentifier(cur)) {
+      const slot = ctx.lookupSlot(curScope, cur.text);
+      if (!slot || visitedSlots.has(slot.id)) return null;
+      if (!isSingleUseUnescapedConstSlot(slot, cur)) return null;
+      visitedSlots.add(slot.id);
+      cur = unwrapTsExpr(slot.values[0].expr);
+      curScope = slot.values[0].scope;
+    }
+    return cur ? { expr: cur, scope: curScope } : null;
+  }
+
+  function isSafeFsOptionsObject(expr, scope, env, { allowStringArrayValues = false } = {}) {
+    const e = unwrapTsExpr(expr);
+    if (!e || !tsApi.isObjectLiteralExpression(e)) return false;
+    for (const prop of e.properties) {
+      let key = null;
+      let valExpr = null;
+      if (tsApi.isPropertyAssignment(prop)) {
+        const info = resolvePropertyNameInfoAst(prop.name, scope, ctx);
+        if (!info.complete || info.keys.length !== 1) return false;
+        key = info.keys[0];
+        valExpr = prop.initializer;
+      } else if (tsApi.isShorthandPropertyAssignment(prop)) {
+        key = prop.name.text;
+        valExpr = prop.name;
+      } else {
+        return false;
+      }
+      if (key === "withFileTypes") {
+        const val = unwrapTsExpr(valExpr);
+        if (!val || val.kind !== tsApi.SyntaxKind.FalseKeyword) return false;
+        continue;
+      }
+      if (key === "encoding") {
+        if (!isSafeStringEncodingLiteral(valExpr, scope)) return false;
+        continue;
+      }
+      if (evalPrimitiveKind(valExpr, scope, env) !== null) continue;
+      if (key === "cwd" && isSafeNewUrlExpr(valExpr, scope, env, 0, new Set())) continue;
+      if (allowStringArrayValues) {
+        const arr = unwrapTsExpr(valExpr);
+        if (
+          arr &&
+          tsApi.isArrayLiteralExpression(arr) &&
+          arr.elements.every(
+            (el) =>
+              !tsApi.isSpreadElement(el) &&
+              !tsApi.isOmittedExpression(el) &&
+              evalPrimitiveKind(el, scope, env) === "string",
+          )
+        ) {
+          continue;
+        }
+      }
+      return false;
+    }
+    return true;
+  }
+
+  function isPureComparatorExpr(expr, scope, cmpEnv, depth = 0) {
+    if (depth > 16) return false;
+    const e = unwrapTsExpr(expr);
+    if (!e) return false;
+    if (evalPrimitiveKind(e, scope, cmpEnv, depth + 1) !== null) return true;
+    if (tsApi.isBinaryExpression(e)) {
+      const op = e.operatorToken.kind;
+      if (
+        op === tsApi.SyntaxKind.LessThanToken ||
+        op === tsApi.SyntaxKind.LessThanEqualsToken ||
+        op === tsApi.SyntaxKind.GreaterThanToken ||
+        op === tsApi.SyntaxKind.GreaterThanEqualsToken ||
+        op === tsApi.SyntaxKind.EqualsEqualsEqualsToken ||
+        op === tsApi.SyntaxKind.ExclamationEqualsEqualsToken ||
+        op === tsApi.SyntaxKind.MinusToken ||
+        op === tsApi.SyntaxKind.BarBarToken ||
+        op === tsApi.SyntaxKind.AmpersandAmpersandToken ||
+        op === tsApi.SyntaxKind.QuestionQuestionToken
+      ) {
+        return (
+          isPureComparatorExpr(e.left, scope, cmpEnv, depth + 1) &&
+          isPureComparatorExpr(e.right, scope, cmpEnv, depth + 1)
+        );
+      }
+      return false;
+    }
+    if (tsApi.isConditionalExpression(e)) {
+      return (
+        isPureComparatorExpr(e.condition, scope, cmpEnv, depth + 1) &&
+        isPureComparatorExpr(e.whenTrue, scope, cmpEnv, depth + 1) &&
+        isPureComparatorExpr(e.whenFalse, scope, cmpEnv, depth + 1)
+      );
+    }
+    if (tsApi.isCallExpression(e) && !e.arguments.some((a) => tsApi.isSpreadElement(a))) {
+      const callee = unwrapTsExpr(e.expression);
+      if (
+        callee &&
+        tsApi.isPropertyAccessExpression(callee) &&
+        !callee.questionDotToken &&
+        tsApi.isIdentifier(callee.name) &&
+        callee.name.text === "localeCompare" &&
+        e.arguments.length === 1 &&
+        evalPrimitiveKind(callee.expression, scope, cmpEnv, depth + 1) === "string" &&
+        evalPrimitiveKind(e.arguments[0], scope, cmpEnv, depth + 1) === "string"
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isPureSortComparatorFn(expr, elemKind) {
+    const fn = unwrapTsExpr(expr);
+    if (!fn || (!tsApi.isArrowFunction(fn) && !tsApi.isFunctionExpression(fn))) return false;
+    if (fn.asteriskToken || hasAsyncModifier(fn)) return false;
+    if (fn.parameters.length !== 2) return false;
+    const fnScope = ctx.nodeToScope.get(fn) ?? argScope;
+    const cmpEnv = {
+      stringParamSlots: new Set(),
+      primitiveParamSlots: new Set(),
+      localConstKinds: new Map(),
+    };
+    for (const param of fn.parameters) {
+      if (param.dotDotDotToken || param.initializer || !tsApi.isIdentifier(param.name)) {
+        return false;
+      }
+      const pSlot = ctx.lookupSlot(fnScope, param.name.text);
+      if (
+        !pSlot ||
+        pSlot.values.length > 0 ||
+        pSlot.propWrites.length > 0 ||
+        pSlot.assignCalls.length > 0 ||
+        pSlot.destructuredBindings.length > 0 ||
+        (allSlotRefs.get(pSlot) ?? []).some((ref) =>
+          isWriteTargetNode(unwrapTransparentWrappersUp(ref)),
+        )
+      ) {
+        return false;
+      }
+      if (elemKind === "string") cmpEnv.stringParamSlots.add(pSlot);
+      else cmpEnv.primitiveParamSlots.add(pSlot);
+    }
+    const bodyScope = ctx.nodeToScope.get(fn.body) ?? fnScope;
+    if (!tsApi.isBlock(fn.body)) {
+      return isPureComparatorExpr(fn.body, bodyScope, cmpEnv);
+    }
+    if (fn.body.statements.length !== 1) return false;
+    const onlyStmt = fn.body.statements[0];
+    if (!tsApi.isReturnStatement(onlyStmt) || !onlyStmt.expression) return false;
+    return isPureComparatorExpr(onlyStmt.expression, bodyScope, cmpEnv);
+  }
+
+  const emptyEnv = {
+    stringParamSlots: new Set(),
+    primitiveParamSlots: new Set(),
+    localConstKinds: new Map(),
+  };
+
+  function resolveSafeBaseIterableKind(expr, scope, visitedSlots = new Set()) {
+    const resolved = unwrapCleanSingleUseExpr(expr, scope, visitedSlots);
+    if (!resolved) return null;
+    const e = resolved.expr;
+    const s = resolved.scope;
+
+    // Pure chain steps: .sort(...) / .reverse() / .slice(...)
+    if (tsApi.isCallExpression(e) && !e.arguments.some((a) => tsApi.isSpreadElement(a))) {
+      const callee = unwrapTsExpr(e.expression);
+      if (
+        callee &&
+        tsApi.isPropertyAccessExpression(callee) &&
+        !callee.questionDotToken &&
+        tsApi.isIdentifier(callee.name)
+      ) {
+        const mName = callee.name.text;
+        if (mName === "sort" || mName === "reverse" || mName === "slice") {
+          const innerKind = resolveSafeBaseIterableKind(callee.expression, s, visitedSlots);
+          if (!innerKind) return null;
+          if (mName === "reverse") {
+            return e.arguments.length === 0 ? innerKind : null;
+          }
+          if (mName === "slice") {
+            if (e.arguments.length > 2) return null;
+            for (const arg of e.arguments) {
+              if (evalPrimitiveKind(arg, s, emptyEnv) === null) return null;
+            }
+            return innerKind;
+          }
+          if (mName === "sort") {
+            if (e.arguments.length === 0) return innerKind;
+            if (e.arguments.length === 1 && isPureSortComparatorFn(e.arguments[0], innerKind)) {
+              return innerKind;
+            }
+            return null;
+          }
+        }
+      }
+
+      // Base Case B1: NodeFS.globSync(...) or NodeFS.readdirSync(...)
+      const modMember = resolveSafeNodeModuleMember(callee, s);
+      if (modMember && modMember.module === "node:fs") {
+        if (modMember.member === "globSync") {
+          if (e.arguments.length < 1 || e.arguments.length > 2) return null;
+          const pat = unwrapTsExpr(e.arguments[0]);
+          const patOk =
+            evalPrimitiveKind(pat, s, emptyEnv) === "string" ||
+            Boolean(
+              pat &&
+                tsApi.isArrayLiteralExpression(pat) &&
+                pat.elements.every(
+                  (el) =>
+                    !tsApi.isSpreadElement(el) &&
+                    !tsApi.isOmittedExpression(el) &&
+                    evalPrimitiveKind(el, s, emptyEnv) === "string",
+                ),
+            );
+          if (!patOk) return null;
+          if (
+            e.arguments.length === 2 &&
+            !isSafeFsOptionsObject(e.arguments[1], s, emptyEnv, { allowStringArrayValues: true })
+          ) {
+            return null;
+          }
+          return "string";
+        }
+        if (modMember.member === "readdirSync") {
+          if (e.arguments.length < 1 || e.arguments.length > 2) return null;
+          const dirOk =
+            evalPrimitiveKind(e.arguments[0], s, emptyEnv) === "string" ||
+            isSafeNewUrlExpr(e.arguments[0], s, emptyEnv, 0, new Set());
+          if (!dirOk) return null;
+          if (
+            e.arguments.length === 2 &&
+            !isSafeStringEncodingLiteral(e.arguments[1], s) &&
+            !isSafeFsOptionsObject(e.arguments[1], s, emptyEnv)
+          ) {
+            return null;
+          }
+          return "string";
+        }
+      }
+      return null;
+    }
+
+    // Base Case B2: inline literal array of primitives
+    if (tsApi.isArrayLiteralExpression(e)) {
+      let allStrings = e.elements.length > 0;
+      for (const el of e.elements) {
+        if (tsApi.isSpreadElement(el) || tsApi.isOmittedExpression(el)) return null;
+        const k = evalPrimitiveKind(el, s, emptyEnv);
+        if (k === null) return null;
+        if (k !== "string") allStrings = false;
+      }
+      return allStrings ? "string" : "primitive";
+    }
+
+    return null;
+  }
+
+  function isValidTupleLiteral(expr, scope, env) {
+    const pair = unwrapTsExpr(expr);
+    if (!pair || !tsApi.isArrayLiteralExpression(pair) || pair.elements.length !== 2) return false;
+    if (
+      tsApi.isSpreadElement(pair.elements[0]) ||
+      tsApi.isOmittedExpression(pair.elements[0]) ||
+      tsApi.isSpreadElement(pair.elements[1]) ||
+      tsApi.isOmittedExpression(pair.elements[1])
+    ) {
+      return false;
+    }
+    return (
+      evalPrimitiveKind(pair.elements[0], scope, env) !== null &&
+      evalPrimitiveKind(pair.elements[1], scope, env) !== null
+    );
+  }
+
+  const resolvedArg0 = unwrapCleanSingleUseExpr(arg0, argScope);
+  if (!resolvedArg0) return false;
+  const e = resolvedArg0.expr;
+  const s = resolvedArg0.scope;
+
+  // Shape A: Literal entries array `[ [keyExpr, valExpr], ... ]`
+  if (tsApi.isArrayLiteralExpression(e)) {
+    for (const el of e.elements) {
+      if (tsApi.isSpreadElement(el) || tsApi.isOmittedExpression(el)) return false;
+      if (!isValidTupleLiteral(el, s, emptyEnv)) return false;
+    }
+    return true;
+  }
+
+  // Shape B: `<safeIterable>[.sort/.reverse/.slice]*.map((param[, idx]) => [keyExpr, valExpr])`
+  if (tsApi.isCallExpression(e) && !e.arguments.some((a) => tsApi.isSpreadElement(a))) {
+    const callee = unwrapTsExpr(e.expression);
+    if (
+      !callee ||
+      !tsApi.isPropertyAccessExpression(callee) ||
+      callee.questionDotToken ||
+      !tsApi.isIdentifier(callee.name) ||
+      callee.name.text !== "map"
+    ) {
+      return false;
+    }
+    if (e.arguments.length !== 1) return false;
+    const elemKind = resolveSafeBaseIterableKind(callee.expression, s);
+    if (!elemKind) return false;
+
+    const cb = unwrapTsExpr(e.arguments[0]);
+    if (!cb || (!tsApi.isArrowFunction(cb) && !tsApi.isFunctionExpression(cb))) return false;
+    if (cb.asteriskToken || hasAsyncModifier(cb)) return false;
+    if (cb.parameters.length < 1 || cb.parameters.length > 2) return false;
+
+    const cbScope = ctx.nodeToScope.get(cb) ?? s;
+    const cbEnv = {
+      stringParamSlots: new Set(),
+      primitiveParamSlots: new Set(),
+      localConstKinds: new Map(),
+    };
+    for (let pi = 0; pi < cb.parameters.length; pi += 1) {
+      const param = cb.parameters[pi];
+      if (param.dotDotDotToken || param.initializer || !tsApi.isIdentifier(param.name)) {
+        return false;
+      }
+      const pSlot = ctx.lookupSlot(cbScope, param.name.text);
+      if (
+        !pSlot ||
+        pSlot.values.length > 0 ||
+        pSlot.propWrites.length > 0 ||
+        pSlot.assignCalls.length > 0 ||
+        pSlot.destructuredBindings.length > 0 ||
+        (allSlotRefs.get(pSlot) ?? []).some((ref) =>
+          isWriteTargetNode(unwrapTransparentWrappersUp(ref)),
+        )
+      ) {
+        return false;
+      }
+      if (pi === 0 && elemKind === "string") cbEnv.stringParamSlots.add(pSlot);
+      else cbEnv.primitiveParamSlots.add(pSlot);
+    }
+
+    const bodyScope = ctx.nodeToScope.get(cb.body) ?? cbScope;
+    if (!tsApi.isBlock(cb.body)) {
+      return isValidTupleLiteral(cb.body, bodyScope, cbEnv);
+    }
+    const stmts = cb.body.statements;
+    if (stmts.length === 0) return false;
+    for (let si = 0; si < stmts.length - 1; si += 1) {
+      const stmt = stmts[si];
+      if (!tsApi.isVariableStatement(stmt)) return false;
+      if ((stmt.declarationList.flags & tsApi.NodeFlags.Const) === 0) return false;
+      for (const decl of stmt.declarationList.declarations) {
+        if (!tsApi.isIdentifier(decl.name) || !decl.initializer) return false;
+        const dScope = ctx.nodeToScope.get(decl) ?? bodyScope;
+        const dSlot = ctx.lookupSlot(dScope, decl.name.text);
+        if (!isCleanLocalConstValueSlot(dSlot)) return false;
+        const dKind = evalPrimitiveKind(decl.initializer, dScope, cbEnv);
+        if (dKind === null) return false;
+        cbEnv.localConstKinds.set(dSlot, dKind);
+      }
+    }
+    const lastStmt = stmts[stmts.length - 1];
+    if (!tsApi.isReturnStatement(lastStmt) || !lastStmt.expression) return false;
+    return isValidTupleLiteral(lastStmt.expression, bodyScope, cbEnv);
+  }
+
+  return false;
 }
 
 function auditDefineReachabilityAndEscapes(ctx, outKeys, unresolved, {
@@ -9618,6 +10693,149 @@ function auditDefineReachabilityAndEscapes(ctx, outKeys, unresolved, {
   }
 
   collectRefs(ctx.sf);
+
+  function checkSafeJsonStringifyArg0(exprNode) {
+    const cur = unwrapTransparentWrappersUp(exprNode);
+    const p = cur.parent;
+    if (!p || !tsApi.isCallExpression(p)) {
+      return { ok: false, isJsonStringify: false, reason: "unresolved Object.fromEntries(...) may alias or construct define keys" };
+    }
+    const pScope = ctx.nodeToScope.get(p) ?? ctx.rootScope;
+    const match = matchBuiltinMetaMethod(unwrapTsExpr(p.expression), pScope, ctx);
+    if (!match || match.root !== "JSON" || match.method !== "stringify") {
+      return { ok: false, isJsonStringify: false, reason: "unresolved Object.fromEntries(...) may alias or construct define keys" };
+    }
+    if (match.mode !== "direct") {
+      return {
+        ok: false,
+        isJsonStringify: true,
+        reason: "unresolved Object.fromEntries(...) must be consumed by direct JSON.stringify(...)",
+      };
+    }
+    if (p.arguments.some((a) => tsApi.isSpreadElement(a))) {
+      return {
+        ok: false,
+        isJsonStringify: true,
+        reason: "unresolved Object.fromEntries(...) passed to JSON.stringify with disallowed replacer/space",
+      };
+    }
+    if (p.arguments.length < 1 || p.arguments.length > 3 || p.arguments[0] !== cur) {
+      return {
+        ok: false,
+        isJsonStringify: true,
+        reason: "unresolved Object.fromEntries(...) must be passed as arg[0] of JSON.stringify(...)",
+      };
+    }
+    if (p.arguments.length >= 2) {
+      const arg1 = unwrapTsExpr(p.arguments[1]);
+      const isSafeNullOrUndef = Boolean(
+        arg1 &&
+          (arg1.kind === tsApi.SyntaxKind.NullKeyword ||
+            (tsApi.isIdentifier(arg1) &&
+              arg1.text === "undefined" &&
+              !ctx.lookupSlot(pScope, "undefined"))),
+      );
+      if (!isSafeNullOrUndef) {
+        return {
+          ok: false,
+          isJsonStringify: true,
+          reason: "unresolved Object.fromEntries(...) passed to JSON.stringify with disallowed replacer/space",
+        };
+      }
+    }
+    if (p.arguments.length === 3) {
+      const arg2 = unwrapTsExpr(p.arguments[2]);
+      const isSafeSpace = Boolean(
+        arg2 &&
+          (isPrimitiveLiteralExpr(arg2) ||
+            (tsApi.isIdentifier(arg2) &&
+              arg2.text === "undefined" &&
+              !ctx.lookupSlot(pScope, "undefined"))),
+      );
+      if (!isSafeSpace) {
+        return {
+          ok: false,
+          isJsonStringify: true,
+          reason: "unresolved Object.fromEntries(...) passed to JSON.stringify with disallowed replacer/space",
+        };
+      }
+    }
+    return { ok: true, isJsonStringify: true, reason: null };
+  }
+
+  function auditStrictlyJsonStringifiedFromEntries(item) {
+    if (subtreeTouchesDefineReachable(item.arg0, ctx, defineReachableSlots)) {
+      return "unresolved Object.fromEntries(...) argument references define-reachable binding";
+    }
+    if (
+      !isPurePrimitiveEntriesArg0(item.arg0, item.scope, ctx, {
+        allSlotRefs,
+        exportedSlotSet,
+        defineReachableSlots,
+      })
+    ) {
+      return "unresolved Object.fromEntries(...) argument is not a pure primitive-value entries expression";
+    }
+    const directCheck = checkSafeJsonStringifyArg0(item.node);
+    if (directCheck.ok) {
+      return null;
+    }
+    if (directCheck.isJsonStringify) {
+      return directCheck.reason;
+    }
+    const cur = unwrapTransparentWrappersUp(item.node);
+    const p = cur.parent;
+    if (
+      !p ||
+      !tsApi.isVariableDeclaration(p) ||
+      p.initializer !== cur ||
+      !tsApi.isIdentifier(p.name) ||
+      !isUnexportedVarDeclNode(p)
+    ) {
+      return "unresolved Object.fromEntries(...) may alias or construct define keys";
+    }
+    const varScope = ctx.nodeToScope.get(p) ?? item.scope;
+    const slot = ctx.lookupSlot(varScope, p.name.text);
+    if (!slot) {
+      return "unresolved Object.fromEntries(...) may alias or construct define keys";
+    }
+    if (defineReachableSlots.has(slot)) {
+      return "unresolved Object.fromEntries(...) bound to define-reachable slot";
+    }
+    if (
+      slot.isParam ||
+      slot.isExportedDecl ||
+      exportedSlotSet.has(slot) ||
+      slot.hasUnknownWrite ||
+      slot.hasUnknownOriginWrite ||
+      slot.hasUninitializedOrHoistedDecl ||
+      slot.fnDecls.length > 0 ||
+      slot.classDecls.length > 0 ||
+      slot.propWrites.length > 0 ||
+      slot.assignCalls.length > 0 ||
+      slot.values.length !== 1 ||
+      slot.values[0].node !== p ||
+      slot.destructuredBindings.length > 0
+    ) {
+      return "unresolved Object.fromEntries(...) may alias or construct define keys";
+    }
+    const refs = allSlotRefs.get(slot) ?? [];
+    if (refs.length === 0) {
+      return "unresolved Object.fromEntries(...) may alias or construct define keys";
+    }
+    for (const ref of refs) {
+      const refCheck = checkSafeJsonStringifyArg0(ref);
+      if (!refCheck.ok) return refCheck.reason;
+    }
+    return null;
+  }
+
+  for (const item of ctx.pendingFromEntriesChecks) {
+    const failureReason = auditStrictlyJsonStringifiedFromEntries(item);
+    if (failureReason) {
+      unresolved.push(failureReason);
+    }
+  }
 
   for (const slot of defineReachableSlots) {
     if (slot.isExportedDecl || exportedSlotSet.has(slot)) {
@@ -11422,11 +12640,27 @@ export function checkViteConfigDefineDrift(worktreeDir, { target = "all" } = {})
     const scan = scanViteConfigDefineKeys(serverVitePath);
     if (!scan.exists) {
       errors.push(`Missing ${serverVitePath}`);
-      report.server = { ...scan, unknownKeys: [], missingKeys: [...KNOWN_SERVER_DEFINE_KEYS].sort() };
+      report.server = {
+        ...scan,
+        unknownKeys: [],
+        missingKeys: [...KNOWN_SERVER_DEFINE_KEYS].sort(),
+        missingSourceKeys: [],
+      };
     } else {
-      const unknownKeys = scan.foundKeys.filter((k) => !KNOWN_SERVER_DEFINE_KEYS.has(k));
+      const unknownKeys = scan.foundKeys.filter(
+        (k) => !KNOWN_SERVER_DEFINE_KEYS.has(k) && !KNOWN_SERVER_SOURCE_DEFINE_KEYS.has(k),
+      );
       const missingKeys = [...KNOWN_SERVER_DEFINE_KEYS].filter((k) => !scan.foundKeys.includes(k)).sort();
-      report.server = { ...scan, unknownKeys, missingKeys };
+      const presentSourceKeys = [...KNOWN_SERVER_SOURCE_DEFINE_KEYS].filter((k) =>
+        scan.foundKeys.includes(k),
+      );
+      const missingSourceKeys =
+        presentSourceKeys.length > 0
+          ? [...KNOWN_SERVER_SOURCE_DEFINE_KEYS]
+              .filter((k) => !scan.foundKeys.includes(k))
+              .sort()
+          : [];
+      report.server = { ...scan, unknownKeys, missingKeys, missingSourceKeys };
       if (scan.foundKeys.length === 0) {
         errors.push(`No __T3CODE_*__ define keys found in ${serverVitePath} (possible config refactor)`);
       }
@@ -11442,6 +12676,11 @@ export function checkViteConfigDefineDrift(worktreeDir, { target = "all" } = {})
       }
       if (missingKeys.length > 0) {
         warnings.push(`Known define key(s) no longer present in apps/server/vite.config.ts: ${missingKeys.join(", ")}`);
+      }
+      if (missingSourceKeys.length > 0) {
+        warnings.push(
+          `Known source define key(s) partially missing in apps/server/vite.config.ts: ${missingSourceKeys.join(", ")}`,
+        );
       }
     }
   }

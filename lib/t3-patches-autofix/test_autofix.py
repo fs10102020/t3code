@@ -4843,23 +4843,25 @@ class TestWave4AutofixRegressions(unittest.TestCase):
             env_d = self._setup_minimal_autofix_env(Path(td))
             cfg_1 = ledger_lib.validate_autofix_config({"max_healer_backends_per_target": 1, "max_healer_retries_per_backend": 0})
             (env_d["cfg_dir"] / "autofix.json").write_text(json.dumps(cfg_1), encoding="utf-8")
+            fake_clock_dl = [1000.0]
 
             def _mock_heal_dl(*, wt, **kwargs):
                 (wt / "app.ts").write_text("export const timeout = 60000;\n", encoding="utf-8")
                 return "ok", self._valid_healer_payload(), ""
 
+            def _mock_gate4_dl(*args, **kwargs):
+                fake_clock_dl[0] = 2600.0  # past 1000 + soft_deadline_s (1560)
+                return False, "soft deadline exceeded before Gate 4"
+
             with ExitStack() as es:
                 self._enter_autofix_path_patches(es, env_d)
+                es.enter_context(mock.patch.object(af.time, "monotonic", side_effect=lambda: fake_clock_dl[0]))
                 es.enter_context(mock.patch.object(af, "_resolve_installed_target", return_value=("0.1.17", env_d["target_sha"])))
                 es.enter_context(mock.patch.object(af, "preflight_backend_entry", return_value=("ok", {"model": "m"})))
                 es.enter_context(mock.patch.object(af, "ensure_autofix_deps", return_value=None))
                 es.enter_context(mock.patch.object(af, "gate3_format", return_value=(True, "ok")))
                 es.enter_context(mock.patch.object(af, "gate2_ast_test_guard", return_value=(True, [], {"summary": {}})))
-                es.enter_context(
-                    mock.patch.object(
-                        af, "gate4_lint_and_typecheck", return_value=(False, "soft deadline exceeded before Gate 4")
-                    )
-                )
+                es.enter_context(mock.patch.object(af, "gate4_lint_and_typecheck", side_effect=_mock_gate4_dl))
                 es.enter_context(mock.patch.object(af, "invoke_healer", side_effect=_mock_heal_dl))
                 es.enter_context(mock.patch.object(af, "notify_deduped", return_value=True))
                 with mock.patch("sys.stdout", new_callable=io.StringIO):
@@ -28040,6 +28042,1226 @@ class TestOpusReviewSoundnessFixes(unittest.TestCase):
                 ),
                 f"hash_safe_typed_control: expected safe=True in portability boundary spy, got {pb_captured_safe}",
             )
+
+
+class TestAutofixAuditRemediationRegressions(unittest.TestCase):
+    @staticmethod
+    def _enter_hermetic_paths(es, env_d: dict) -> None:
+        TestWave4AutofixRegressions._enter_autofix_path_patches(es, env_d)
+        tmp_home = env_d["cfg_dir"].parent
+        tmp_lib = tmp_home / "lib-autofix"
+        tmp_lib.mkdir(parents=True, exist_ok=True)
+        for attr, val in (
+            ("HOME", tmp_home),
+            ("PKG_DIR", env_d["pkg_dir"]),
+            ("LOCAL_PATCHES_DIR", env_d["cfg_dir"] / "local"),
+            ("LIB_DIR", tmp_lib),
+            ("STANDALONE_AGY_TOKEN", tmp_home / ".gemini/antigravity-cli/antigravity-oauth-token"),
+            ("T3_AGY_PROVIDERS_DIR", tmp_home / ".t3/userdata/providers/antigravity"),
+        ):
+            es.enter_context(mock.patch.object(af, attr, val))
+        for attr, val in (
+            ("HOME", tmp_home),
+            ("HERMES_ROOT", tmp_home / ".hermes"),
+            ("OPENCODE_AUTH_PATH", tmp_home / ".local/share/opencode/auth.json"),
+            ("CACHE_DIR", tmp_home / ".cache/t3-patches-autofix"),
+            ("CLAUDE_CREDS_PATH", tmp_home / ".claude/.credentials.json"),
+            ("CODEX_AUTH_PATH", tmp_home / ".codex/auth.json"),
+            ("STANDALONE_AGY_TOKEN", tmp_home / ".gemini/antigravity-cli/antigravity-oauth-token"),
+            ("T3_AGY_PROVIDERS_DIR", tmp_home / ".t3/userdata/providers/antigravity"),
+            ("_LIVE_SECRETS_CACHE", {}),
+        ):
+            es.enter_context(mock.patch.object(backends, attr, val))
+        es.enter_context(mock.patch.dict(os.environ, {"HOME": str(tmp_home)}))
+
+    def test_invoke_healer_deadline_clamped_timeout_vs_full_budget_and_clean_envelope_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            wt = Path(td)
+            cfg = ledger_lib.validate_autofix_config({})
+            t0 = 10000.0
+
+            # 1. Clamped deadline-exhausted timeout (cap=480, rem=402 -> timeout_s=357, burns full 357s -> rem_after=45s) -> deferred_deadline!
+            captured_timeouts: list[float] = []
+            clk1 = [t0]
+
+            def _fake_clamped_exhausted(entry, **kw):
+                captured_timeouts.append(kw["timeout_s"])
+                clk1[0] = t0 + 357.0
+                raw_json = json.dumps(
+                    {
+                        "type": "result",
+                        "is_error": True,
+                        "error": "\x1b]52;c;cHduZWQ=\x07print timeout after 5m57s (key=sk-1234567890abcdef1234567890abcdef)",
+                        "finished_reason": "print_timeout",
+                    }
+                )
+                return (
+                    "timeout",
+                    None,
+                    raw_json,
+                    {
+                        "rc": 3,
+                        "envelope": {
+                            "error": "\x1b]52;c;cHduZWQ=\x07print timeout after 5m57s (key=sk-1234567890abcdef1234567890abcdef)",
+                            "finished_reason": "print_timeout",
+                        },
+                    },
+                )
+
+            meta_out_1: dict = {}
+            with mock.patch.object(af.time, "monotonic", side_effect=lambda: clk1[0]), mock.patch.object(
+                backends, "run_healer_in_bwrap", side_effect=_fake_clamped_exhausted
+            ):
+                st1, pl1, tail1 = af.invoke_healer(
+                    backend="agy",
+                    wt=wt,
+                    prompt="fix",
+                    config=cfg,
+                    deadline_monotonic=t0 + 402.0,
+                    meta_out=meta_out_1,
+                )
+            self.assertEqual(captured_timeouts[-1], 357)
+            self.assertEqual(st1, "deferred_deadline")
+            self.assertIsNone(pl1)
+            self.assertEqual(meta_out_1.get("rc"), 3)
+            self.assertIn("budget clamped to 357s/480s", tail1)
+            self.assertIn("print timeout after 5m57s", tail1)
+            self.assertIn("(rc=3)", tail1)
+            self.assertNotIn('{"type":"result"', tail1, "must not dump raw JSON envelope into tail")
+            self.assertNotIn("sk-1234567890abcdef1234567890abcdef", tail1, "secrets in envelope error must be scrubbed")
+            self.assertNotIn("\x1b", tail1, "OSC/ANSI escape sequences must be stripped")
+            self.assertNotIn("52;c;", tail1)
+
+            # 2. Clamped EARLY rc=3 (cap=480, rem=450 -> timeout_s=405, fails after 5s with 445s remaining) -> stays "timeout" (NOT deferred_deadline!)
+            clk2 = [t0]
+
+            def _fake_clamped_early_rc3(entry, **kw):
+                captured_timeouts.append(kw["timeout_s"])
+                clk2[0] = t0 + 5.0
+                return (
+                    "timeout",
+                    None,
+                    "agy early rc=3",
+                    {"rc": 3, "envelope": {"error": "print timeout: backend rejected early"}},
+                )
+
+            with mock.patch.object(af.time, "monotonic", side_effect=lambda: clk2[0]), mock.patch.object(
+                backends, "run_healer_in_bwrap", side_effect=_fake_clamped_early_rc3
+            ):
+                st2, _, tail2 = af.invoke_healer(
+                    backend="agy",
+                    wt=wt,
+                    prompt="fix",
+                    config=cfg,
+                    deadline_monotonic=t0 + 450.0,
+                )
+            self.assertEqual(captured_timeouts[-1], 405)
+            self.assertEqual(st2, "timeout", "early clamped rc=3 with 445s remaining must stay timeout for failover")
+            self.assertIn("backend rejected early", tail2)
+
+            # 3. Genuine full-budget timeout (cap=300, rem=1400 -> timeout_s=300, burns 300s) -> stays "timeout"
+            clk3 = [t0]
+
+            def _fake_full_timeout(entry, **kw):
+                captured_timeouts.append(kw["timeout_s"])
+                clk3[0] = t0 + 300.0
+                return ("timeout", None, "hermes partial stderr", {"rc": 124, "envelope": {}})
+
+            meta_out_3: dict = {}
+            with mock.patch.object(af.time, "monotonic", side_effect=lambda: clk3[0]), mock.patch.object(
+                backends, "run_healer_in_bwrap", side_effect=_fake_full_timeout
+            ):
+                st3, pl3, tail3 = af.invoke_healer(
+                    backend="hermes",
+                    wt=wt,
+                    prompt="fix",
+                    config=cfg,
+                    deadline_monotonic=t0 + 1400.0,
+                    meta_out=meta_out_3,
+                )
+            self.assertEqual(captured_timeouts[-1], 300)
+            self.assertEqual(st3, "timeout")
+            self.assertIsNone(pl3)
+            self.assertEqual(meta_out_3.get("rc"), 124)
+            self.assertTrue(tail3.startswith("timed out:"), f"rc=124 must lead with 'timed out', got {tail3!r}")
+
+            # 4. Full-budget timeout that finishes with <= 50s remaining (clamped_by_deadline=False!) -> STILL "timeout"
+            clk4 = [t0]
+
+            def _fake_full_near_end(entry, **kw):
+                clk4[0] = t0 + 100.0  # leaves 45s <= 50s, but backend got its FULL 100s cap!
+                return ("timeout", None, "hung full budget", {"rc": 124, "envelope": {}})
+
+            with mock.patch.object(af.time, "monotonic", side_effect=lambda: clk4[0]), mock.patch.object(
+                backends, "run_healer_in_bwrap", side_effect=_fake_full_near_end
+            ):
+                st4, _, _ = af.invoke_healer(
+                    backend="hermes",
+                    backend_entry={"backend": "hermes", "model": "deepseek-v4.1-flash", "timeout_s": 100},
+                    wt=wt,
+                    prompt="fix",
+                    config=cfg,
+                    deadline_monotonic=t0 + 145.0,
+                )
+            self.assertEqual(st4, "timeout", "unclamped full-budget timeout must stay 'timeout' (outer chain handles deferral if fallback exists)")
+
+            # 4b. Unclamped agy outer firewall overrun crossing soft_deadline (rem_after <= 0.0) -> deferred_deadline!
+            clk4b = [t0]
+
+            def _fake_firewall_overrun(entry, **kw):
+                clk4b[0] = t0 + 540.0  # timeout_s=480, rem=525 initially -> rem_after = -15.0 <= 0.0!
+                return ("timeout", None, "agy outer firewall killed", {"rc": 124, "envelope": {}})
+
+            with mock.patch.object(af.time, "monotonic", side_effect=lambda: clk4b[0]), mock.patch.object(
+                backends, "run_healer_in_bwrap", side_effect=_fake_firewall_overrun
+            ):
+                st4b, _, tail4b = af.invoke_healer(
+                    backend="agy",
+                    wt=wt,
+                    prompt="fix",
+                    config=cfg,
+                    deadline_monotonic=t0 + 525.0,
+                )
+            self.assertEqual(st4b, "deferred_deadline", "firewall overrun crossing soft_deadline (rem_after<=0) must defer")
+            self.assertIn("soft deadline exceeded during healer", tail4b)
+
+            # 5. Envelope error extraction across Claude is_error, Codex dict error/message, Hermes rc=124, and split-secret + ANSI/OSC/C1 stripping!
+            claude_err = af._format_healer_error_detail(
+                '{"type":"result","is_error":true,"result":"API Error: 529 overloaded"}',
+                {"rc": 1, "envelope": {"type": "result", "is_error": True, "result": "API Error: 529 overloaded"}},
+            )
+            self.assertEqual(claude_err, "API Error: 529 overloaded (rc=1)")
+
+            codex_turn_failed = af._format_healer_error_detail(
+                '{"type":"turn.failed","error":{"message":"context window exceeded"}}',
+                {"rc": 1, "envelope": {"type": "turn.failed", "error": {"message": "context window exceeded"}}},
+            )
+            self.assertEqual(codex_turn_failed, "context window exceeded (rc=1)")
+
+            codex_msg_err = af._format_healer_error_detail(
+                '{"type":"error","message":"rate limit reached"}',
+                {"rc": 1, "envelope": {"type": "error", "message": "rate limit reached"}},
+            )
+            self.assertEqual(codex_msg_err, "rate limit reached (rc=1)")
+
+            hermes_124 = af._format_healer_error_detail("", {"rc": 124, "envelope": {}})
+            self.assertEqual(hermes_124, "timed out (rc=124)")
+
+            # Split/SGR-colored secret must be stripped BEFORE scrubbing so the rejoined secret is 100% redacted!
+            split_tok = "\x1b[33msk-ant-api03-123456\x1b[0m7890abcdef1234567890abcdef"
+            clean_split = af._clean_diag_text(split_tok)
+            self.assertNotIn("123456", clean_split)
+            self.assertNotIn("7890abcdef", clean_split)
+            self.assertNotIn("\x1b", clean_split)
+
+            # C1 \x9d/\x9b and lone \r stripped in _format_md_inline & _scrub_obj / write_audit_report!
+            md_c1 = af._format_md_inline("\x9d52;c;evil\x9c\x9b31m" + split_tok + "\rFAKE")
+            self.assertNotIn("\x9d", md_c1)
+            self.assertNotIn("\x9b", md_c1)
+            self.assertNotIn("\r", md_c1)
+            self.assertNotIn("123456", md_c1)
+            self.assertNotIn("7890abcdef", md_c1)
+
+            # ANSI CSI + OSC 52 + C1 CSI + raw C0 stripping in hop record & _log_hop_outcome
+            evil = "\x1b]52;c;cHduZWQ=\x07\x1b[31mred\x1b[0m\x9b2J\x08clean"
+            hop = af._make_hop_record("hermes", "m", "failed", summary=evil, violations=[evil])
+            self.assertEqual(hop["summary"], "redclean")
+            self.assertEqual(hop["violations"], ["redclean"])
+            log_buf = io.StringIO()
+            with mock.patch("sys.stdout", log_buf):
+                af._log_hop_outcome("p1", {"backend": "hermes", "model": "m", "outcome": "failed", "summary": evil})
+            self.assertNotIn("\x1b", log_buf.getvalue())
+            self.assertNotIn("\x9b", log_buf.getvalue())
+            self.assertIn("redclean", log_buf.getvalue())
+
+            # _is_soft_deadline_message MUST reject spoofed "soft deadline exceeded" strings when plenty of time remains
+            # (even when the string starts with "soft deadline exceeded" or when deadline_monotonic is None)!
+            self.assertFalse(
+                af._is_soft_deadline_message("vitest output: soft deadline exceeded", deadline_monotonic=time.monotonic() + 900.0),
+                "healer-controlled test output with 900s left must NEVER spoof soft deadline deferral",
+            )
+            self.assertFalse(
+                af._is_soft_deadline_message("soft deadline exceeded fake", deadline_monotonic=time.monotonic() + 900.0),
+                "startswith 'soft deadline exceeded' at +900s must NEVER bypass near_deadline check",
+            )
+            self.assertFalse(
+                af._is_soft_deadline_message("soft deadline exceeded fake", deadline_monotonic=None),
+                "missing deadline_monotonic must fail-closed to False",
+            )
+            self.assertTrue(
+                af._is_soft_deadline_message("soft deadline exceeded before Gate 5", deadline_monotonic=time.monotonic() + 30.0)
+            )
+
+    def test_chain_soft_deadline_abort_reclassifies_deferred_deadline_and_caps_retries(self) -> None:
+        from contextlib import ExitStack, redirect_stdout
+
+        for target_mode in ("infra", "patch"):
+            with tempfile.TemporaryDirectory() as td:
+                env_d = TestWave4fAstraAndDeepSeekRegressions._setup_multi_patch_env(Path(td), ["p1"])
+                cfg = ledger_lib.validate_autofix_config(
+                    {
+                        "soft_deadline_s": 600,
+                        "max_healer_backends_per_target": 3,
+                        "max_healer_retries_per_backend": 0,
+                        "max_deadline_retries": 2,
+                    }
+                )
+                (env_d["cfg_dir"] / "autofix.json").write_text(json.dumps(cfg), encoding="utf-8")
+                if target_mode == "infra":
+                    tid = "infra:build-server.mjs"
+                    trev = af.sha256_file(env_d["script"])
+                    req_targets = [
+                        {
+                            "target_kind": "infra",
+                            "id": tid,
+                            "rev": trev,
+                            "failure_kind": "infra_build_script_failure",
+                            "allowed_files": ["build-server.mjs"],
+                        }
+                    ]
+                else:
+                    tid = "p1"
+                    trev = af.sha256_file(env_d["patch_files"]["p1"])
+                    req_targets = [{"id": tid, "rev": trev, "failure_kind": "apply_conflict"}]
+
+                (env_d["state_dir"] / "autofix-request.json").write_text(
+                    json.dumps(
+                        ledger_lib.build_autofix_request(
+                            target_version="0.1.18",
+                            target_commit=env_d["target_sha"],
+                            targets=req_targets,
+                        )
+                    ),
+                    encoding="utf-8",
+                )
+
+                clk = [1000.0]
+                seen_backends: list[str] = []
+
+                def _fail_and_burn_clock(*, backend, meta_out=None, **kw):
+                    seen_backends.append(backend)
+                    if meta_out is not None:
+                        meta_out["rc"] = 1
+                    clk[0] = 1520.0
+                    return ("failed", None, "hermes exited 1: transient failure")
+
+                out_buf = io.StringIO()
+                with ExitStack() as es:
+                    self._enter_hermetic_paths(es, env_d)
+                    es.enter_context(mock.patch.object(af.time, "monotonic", side_effect=lambda: clk[0]))
+                    es.enter_context(mock.patch.object(af, "_resolve_installed_target", return_value=("0.1.18", env_d["target_sha"])))
+                    es.enter_context(mock.patch.object(af, "_query_installed_pkg_version", return_value="0.1.18-1"))
+                    es.enter_context(mock.patch.object(af, "ensure_autofix_deps", return_value=None))
+                    es.enter_context(mock.patch.object(af, "_check_infra_preflight", return_value=(True, "")))
+                    es.enter_context(mock.patch.object(af, "preflight_backend_entry", return_value=("ok", {"model": "m"})))
+                    es.enter_context(mock.patch.object(af, "notify_deduped", return_value=True))
+                    es.enter_context(mock.patch.object(af, "invoke_healer", side_effect=_fail_and_burn_clock))
+                    with redirect_stdout(out_buf):
+                        rc = af.main(["--from-request", "--foreground", "--no-retrigger"])
+
+                self.assertEqual(rc, 1)
+                self.assertEqual(seen_backends, ["hermes"], f"{target_mode}: should abort before invoking agy")
+                latest = json.loads((env_d["state_dir"] / "autofix-reports/latest.json").read_text(encoding="utf-8"))
+                self.assertEqual(latest["overall_status"], "deferred_deadline", f"{target_mode}: {latest}")
+                items = latest["infra_results"] if target_mode == "infra" else latest["patches"]
+                self.assertEqual(items[0]["status"], "deferred_deadline")
+                self.assertIn("soft deadline reached before trying fallback backend agy/", items[0]["summary"])
+
+                led = ledger_lib.AutofixLedger(env_d["state_dir"] / "autofix-ledger.json", cfg)
+                _, ent = led._lookup_entry(env_d["target_sha"], tid, trev, target_kind=target_mode)
+                self.assertIsNotNone(ent)
+                self.assertEqual(ent["status"], "deferred_deadline")
+                self.assertEqual(ent["termination_reason"], "soft_deadline")
+                self.assertEqual(ent["deadline_retries"], 1)
+                ok_r1, why_r1 = led.is_eligible(env_d["target_sha"], tid, trev, target_kind=target_mode)
+                self.assertTrue(ok_r1)
+                self.assertEqual(why_r1, "deferred_deadline_retry")
+
+                led.record_outcome(
+                    env_d["target_sha"], tid, trev, "deferred_deadline", target_kind=target_mode, termination_reason="soft_deadline"
+                )
+                ok_r2, why_r2 = led.is_eligible(env_d["target_sha"], tid, trev, target_kind=target_mode)
+                self.assertFalse(ok_r2)
+                self.assertEqual(why_r2, "deadline_retries_exhausted")
+
+                # Mid-chain invoke_healer returning deferred_unstarted on Backend 2 (after Backend 1 ran)
+                env_d2 = TestWave4fAstraAndDeepSeekRegressions._setup_multi_patch_env(Path(td) / "sub2", ["p1"])
+                (env_d2["cfg_dir"] / "autofix.json").write_text(json.dumps(cfg), encoding="utf-8")
+                tid2 = "infra:build-server.mjs" if target_mode == "infra" else "p1"
+                trev2 = af.sha256_file(env_d2["script"]) if target_mode == "infra" else af.sha256_file(env_d2["patch_files"]["p1"])
+                req_t2 = (
+                    [{"target_kind": "infra", "id": tid2, "rev": trev2, "failure_kind": "infra_build_script_failure", "allowed_files": ["build-server.mjs"]}]
+                    if target_mode == "infra"
+                    else [{"id": tid2, "rev": trev2, "failure_kind": "apply_conflict"}]
+                )
+                (env_d2["state_dir"] / "autofix-request.json").write_text(
+                    json.dumps(ledger_lib.build_autofix_request(target_version="0.1.18", target_commit=env_d2["target_sha"], targets=req_t2)),
+                    encoding="utf-8",
+                )
+                calls2: list[str] = []
+
+                def _b1_fail_b2_unstarted(*, backend, **kw):
+                    calls2.append(backend)
+                    if len(calls2) == 1:
+                        return ("failed", None, "first backend failed")
+                    return ("deferred_unstarted", None, "soft deadline reached before invoking healer")
+
+                with ExitStack() as es:
+                    self._enter_hermetic_paths(es, env_d2)
+                    es.enter_context(mock.patch.object(af, "_resolve_installed_target", return_value=("0.1.18", env_d2["target_sha"])))
+                    es.enter_context(mock.patch.object(af, "_query_installed_pkg_version", return_value="0.1.18-1"))
+                    es.enter_context(mock.patch.object(af, "ensure_autofix_deps", return_value=None))
+                    es.enter_context(mock.patch.object(af, "_check_infra_preflight", return_value=(True, "")))
+                    es.enter_context(mock.patch.object(af, "preflight_backend_entry", return_value=("ok", {"model": "m"})))
+                    es.enter_context(mock.patch.object(af, "notify_deduped", return_value=True))
+                    es.enter_context(mock.patch.object(af, "invoke_healer", side_effect=_b1_fail_b2_unstarted))
+                    with redirect_stdout(io.StringIO()):
+                        af.main(["--from-request", "--foreground", "--no-retrigger"])
+                latest2 = json.loads((env_d2["state_dir"] / "autofix-reports/latest.json").read_text(encoding="utf-8"))
+                self.assertEqual(calls2, ["hermes", "agy"])
+                self.assertEqual(latest2["overall_status"], "deferred_deadline", f"{target_mode}: mid-chain deferred_unstarted must become deferred_deadline")
+
+    def test_mid_chain_24h_cap_defers_and_deadline_preserves_transient_cooldown_statuses(self) -> None:
+        from contextlib import ExitStack, redirect_stdout
+
+        for target_mode in ("infra", "patch"):
+            # Part A: Mid-chain 24h cap hits after Backend 1 fails -> MUST defer as deferred_deadline (patch_cap_24h), NOT burn permanently!
+            with tempfile.TemporaryDirectory() as td:
+                env_d = TestWave4fAstraAndDeepSeekRegressions._setup_multi_patch_env(Path(td), ["p1"])
+                cfg = ledger_lib.validate_autofix_config(
+                    {
+                        "soft_deadline_s": 1560,
+                        "max_healer_backends_per_target": 3,
+                        "max_healer_retries_per_backend": 0,
+                        "max_auto_patches_24h": 1,
+                    }
+                )
+                (env_d["cfg_dir"] / "autofix.json").write_text(json.dumps(cfg), encoding="utf-8")
+                tid = "infra:build-server.mjs" if target_mode == "infra" else "p1"
+                trev = af.sha256_file(env_d["script"]) if target_mode == "infra" else af.sha256_file(env_d["patch_files"]["p1"])
+                req_t = (
+                    [{"target_kind": "infra", "id": tid, "rev": trev, "failure_kind": "infra_build_script_failure", "allowed_files": ["build-server.mjs"]}]
+                    if target_mode == "infra"
+                    else [{"id": tid, "rev": trev, "failure_kind": "apply_conflict"}]
+                )
+                (env_d["state_dir"] / "autofix-request.json").write_text(
+                    json.dumps(ledger_lib.build_autofix_request(target_version="0.1.18", target_commit=env_d["target_sha"], targets=req_t)),
+                    encoding="utf-8",
+                )
+                calls_cap: list[str] = []
+
+                def _fail_first(*, backend, **kw):
+                    calls_cap.append(backend)
+                    return ("failed", None, "first backend failed")
+
+                with ExitStack() as es:
+                    self._enter_hermetic_paths(es, env_d)
+                    es.enter_context(mock.patch.object(af, "_resolve_installed_target", return_value=("0.1.18", env_d["target_sha"])))
+                    es.enter_context(mock.patch.object(af, "_query_installed_pkg_version", return_value="0.1.18-1"))
+                    es.enter_context(mock.patch.object(af, "ensure_autofix_deps", return_value=None))
+                    es.enter_context(mock.patch.object(af, "_check_infra_preflight", return_value=(True, "")))
+                    es.enter_context(mock.patch.object(af, "preflight_backend_entry", return_value=("ok", {"model": "m"})))
+                    es.enter_context(mock.patch.object(af, "notify_deduped", return_value=True))
+                    es.enter_context(mock.patch.object(af, "invoke_healer", side_effect=_fail_first))
+                    with redirect_stdout(io.StringIO()):
+                        af.main(["--from-request", "--foreground", "--no-retrigger"])
+
+                self.assertEqual(calls_cap, ["hermes"])
+                lat = json.loads((env_d["state_dir"] / "autofix-reports/latest.json").read_text(encoding="utf-8"))
+                self.assertEqual(lat["overall_status"], "deferred_deadline", f"{target_mode}: mid-chain 24h cap must defer")
+                led = ledger_lib.AutofixLedger(env_d["state_dir"] / "autofix-ledger.json", cfg)
+                _, ent = led._lookup_entry(env_d["target_sha"], tid, trev, target_kind=target_mode)
+                self.assertEqual(ent["status"], "deferred_deadline")
+                self.assertEqual(ent["termination_reason"], "patch_cap_24h")
+
+            # Part B: Top-of-chain deadline break MUST preserve quota_exhausted / deferred_offline cooldown statuses!
+            for transient_st, counter_key in (("quota_exhausted", "transient_retries"), ("deferred_offline", "offline_retries")):
+                with tempfile.TemporaryDirectory() as td:
+                    env_d = TestWave4fAstraAndDeepSeekRegressions._setup_multi_patch_env(Path(td), ["p1"])
+                    cfg = ledger_lib.validate_autofix_config(
+                        {"soft_deadline_s": 600, "max_healer_backends_per_target": 3, "max_healer_retries_per_backend": 0}
+                    )
+                    (env_d["cfg_dir"] / "autofix.json").write_text(json.dumps(cfg), encoding="utf-8")
+                    tid = "infra:build-server.mjs" if target_mode == "infra" else "p1"
+                    trev = af.sha256_file(env_d["script"]) if target_mode == "infra" else af.sha256_file(env_d["patch_files"]["p1"])
+                    req_t = (
+                        [{"target_kind": "infra", "id": tid, "rev": trev, "failure_kind": "infra_build_script_failure", "allowed_files": ["build-server.mjs"]}]
+                        if target_mode == "infra"
+                        else [{"id": tid, "rev": trev, "failure_kind": "apply_conflict"}]
+                    )
+                    (env_d["state_dir"] / "autofix-request.json").write_text(
+                        json.dumps(ledger_lib.build_autofix_request(target_version="0.1.18", target_commit=env_d["target_sha"], targets=req_t)),
+                        encoding="utf-8",
+                    )
+                    clk_t = [1000.0]
+
+                    def _transient_and_burn(*, backend, _st=transient_st, **kw):
+                        clk_t[0] = 1520.0
+                        return (_st, None, f"{backend} {_st}")
+
+                    with ExitStack() as es:
+                        self._enter_hermetic_paths(es, env_d)
+                        es.enter_context(mock.patch.object(af.time, "monotonic", side_effect=lambda: clk_t[0]))
+                        es.enter_context(mock.patch.object(af, "_resolve_installed_target", return_value=("0.1.18", env_d["target_sha"])))
+                        es.enter_context(mock.patch.object(af, "_query_installed_pkg_version", return_value="0.1.18-1"))
+                        es.enter_context(mock.patch.object(af, "ensure_autofix_deps", return_value=None))
+                        es.enter_context(mock.patch.object(af, "_check_infra_preflight", return_value=(True, "")))
+                        es.enter_context(mock.patch.object(af, "preflight_backend_entry", return_value=("ok", {"model": "m"})))
+                        es.enter_context(mock.patch.object(af, "notify_deduped", return_value=True))
+                        es.enter_context(mock.patch.object(af, "invoke_healer", side_effect=_transient_and_burn))
+                        with redirect_stdout(io.StringIO()):
+                            af.main(["--from-request", "--foreground", "--no-retrigger"])
+
+                    led_t = ledger_lib.AutofixLedger(env_d["state_dir"] / "autofix-ledger.json", cfg)
+                    _, ent_t = led_t._lookup_entry(env_d["target_sha"], tid, trev, target_kind=target_mode)
+                    self.assertEqual(ent_t["status"], transient_st, f"{target_mode}/{transient_st}: must NOT overwrite cooldown status with deferred_deadline")
+                    self.assertEqual(ent_t[counter_key], 1)
+                    self.assertEqual(ent_t["deadline_retries"], 0)
+
+            # Part C: Preflight-only `auth_failed` on Backend 1 followed by top-of-chain deadline break MUST preserve `auth_failed` (NOT deferred_unstarted or quota_exhausted)!
+            with tempfile.TemporaryDirectory() as td:
+                env_d = TestWave4fAstraAndDeepSeekRegressions._setup_multi_patch_env(Path(td), ["p1"])
+                cfg = ledger_lib.validate_autofix_config(
+                    {"soft_deadline_s": 600, "max_healer_backends_per_target": 3, "max_healer_retries_per_backend": 0}
+                )
+                (env_d["cfg_dir"] / "autofix.json").write_text(json.dumps(cfg), encoding="utf-8")
+                tid = "infra:build-server.mjs" if target_mode == "infra" else "p1"
+                trev = af.sha256_file(env_d["script"]) if target_mode == "infra" else af.sha256_file(env_d["patch_files"]["p1"])
+                req_t = (
+                    [{"target_kind": "infra", "id": tid, "rev": trev, "failure_kind": "infra_build_script_failure", "allowed_files": ["build-server.mjs"]}]
+                    if target_mode == "infra"
+                    else [{"id": tid, "rev": trev, "failure_kind": "apply_conflict"}]
+                )
+                (env_d["state_dir"] / "autofix-request.json").write_text(
+                    json.dumps(ledger_lib.build_autofix_request(target_version="0.1.18", target_commit=env_d["target_sha"], targets=req_t)),
+                    encoding="utf-8",
+                )
+                clk_pf = [1000.0]
+
+                def _pf_auth_then_burn(entry):
+                    clk_pf[0] = 1520.0
+                    return ("auth_failed", {"step": "auth_check", "http_status": 401})
+
+                with ExitStack() as es:
+                    self._enter_hermetic_paths(es, env_d)
+                    es.enter_context(mock.patch.object(af.time, "monotonic", side_effect=lambda: clk_pf[0]))
+                    es.enter_context(mock.patch.object(af, "_resolve_installed_target", return_value=("0.1.18", env_d["target_sha"])))
+                    es.enter_context(mock.patch.object(af, "_query_installed_pkg_version", return_value="0.1.18-1"))
+                    es.enter_context(mock.patch.object(af, "ensure_autofix_deps", return_value=None))
+                    es.enter_context(mock.patch.object(af, "_check_infra_preflight", return_value=(True, "")))
+                    es.enter_context(mock.patch.object(af, "preflight_backend_entry", side_effect=_pf_auth_then_burn))
+                    es.enter_context(mock.patch.object(af, "notify_deduped", return_value=True))
+                    es.enter_context(mock.patch.object(af, "invoke_healer", side_effect=AssertionError("must not invoke healer")))
+                    with redirect_stdout(io.StringIO()):
+                        af.main(["--from-request", "--foreground", "--no-retrigger"])
+
+                led_pf = ledger_lib.AutofixLedger(env_d["state_dir"] / "autofix-ledger.json", cfg)
+                _, ent_pf = led_pf._lookup_entry(env_d["target_sha"], tid, trev, target_kind=target_mode)
+                self.assertEqual(ent_pf["status"], "auth_failed", f"{target_mode}: preflight auth_failed must be preserved distinct from quota_exhausted/deferred_unstarted")
+                self.assertEqual(ent_pf["transient_retries"], 1)
+
+    def test_gate_i1_clamps_ast_guard_and_node_check_to_deadline_monotonic(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            staging = Path(td) / "staging"
+            staging.mkdir()
+            ebc = staging / "extract-build-config.mjs"
+            ebc.write_text("export const x = 1;\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(staging), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(staging), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(staging), "config", "user.name", "Test"], check=True)
+            subprocess.run(["git", "-C", str(staging), "add", "extract-build-config.mjs"], check=True)
+            subprocess.run(["git", "-C", str(staging), "commit", "-q", "-m", "base"], check=True)
+            base_sha = subprocess.check_output(["git", "-C", str(staging), "rev-parse", "HEAD"], text=True).strip()
+            ebc.write_text("export const x = 2;\n", encoding="utf-8")
+
+            orig_run = af.run_cmd
+            ast_timeouts: list[float] = []
+
+            def _mock_ast_timeout(cmd, **kw):
+                if any("ast_test_guard.mjs" in str(c) for c in cmd):
+                    ast_timeouts.append(float(kw.get("timeout", 0)))
+                    return (124, "", "timed out")
+                return orig_run(cmd, **kw)
+
+            # 1. Clamped deadline (25s < INFRA_AST_GUARD_TIMEOUT_S=120) + rc=124 -> summary["deadline_exceeded"] is True
+            dl_short = time.monotonic() + 25.0
+            with mock.patch.object(af, "run_cmd", side_effect=_mock_ast_timeout):
+                ok_1, viols_1, _, sum_1 = af.gate_i1_infra_scope_and_security(
+                    staging,
+                    base_sha,
+                    allowed_files=["extract-build-config.mjs"],
+                    deadline_monotonic=dl_short,
+                )
+            self.assertFalse(ok_1)
+            self.assertTrue(sum_1.get("deadline_exceeded"), sum_1)
+            self.assertEqual(len(ast_timeouts), 1)
+            self.assertLess(ast_timeouts[0], af.INFRA_AST_GUARD_TIMEOUT_S)
+            self.assertGreaterEqual(ast_timeouts[0], 10.0)
+            self.assertTrue(any("soft deadline exceeded" in v for v in viols_1), viols_1)
+
+            # 2. Already expired deadline -> aborts before invoking ast_test_guard.mjs with deadline_exceeded=True
+            def _forbid_ast(cmd, **kw):
+                if any("ast_test_guard.mjs" in str(c) for c in cmd):
+                    raise AssertionError("ast_test_guard must not run when deadline already expired")
+                return orig_run(cmd, **kw)
+
+            with mock.patch.object(af, "run_cmd", side_effect=_forbid_ast):
+                ok_2, viols_2, _, sum_2 = af.gate_i1_infra_scope_and_security(
+                    staging,
+                    base_sha,
+                    allowed_files=["extract-build-config.mjs"],
+                    deadline_monotonic=time.monotonic() - 1.0,
+                )
+            self.assertFalse(ok_2)
+            self.assertTrue(sum_2.get("deadline_exceeded"), sum_2)
+            self.assertTrue(any("soft deadline exceeded before ast_test_guard" in v for v in viols_2), viols_2)
+
+            # 3. Spoofed filename "soft deadline exceeded.mjs" MUST keep deadline_exceeded=False (cannot spoof deferral!)
+            (staging / "soft deadline exceeded.mjs").write_text("export {};\n", encoding="utf-8")
+
+            def _ok_ast_and_node(cmd, **kw):
+                if any("ast_test_guard.mjs" in str(c) for c in cmd) or "--check" in cmd:
+                    return (0, '{"ok": true}', "")
+                return orig_run(cmd, **kw)
+
+            with mock.patch.object(af, "run_cmd", side_effect=_ok_ast_and_node):
+                ok_3, viols_3, _, sum_3 = af.gate_i1_infra_scope_and_security(
+                    staging,
+                    base_sha,
+                    allowed_files=["extract-build-config.mjs"],
+                    deadline_monotonic=time.monotonic() + 600.0,
+                )
+            self.assertFalse(ok_3)
+            self.assertFalse(sum_3.get("deadline_exceeded"), "spoofed filename must NEVER set deadline_exceeded=True")
+            self.assertTrue(any("soft deadline exceeded.mjs" in v for v in viols_3), viols_3)
+
+    def test_multi_attempt_report_preserves_per_hop_diagnostics_and_skip_run_preserves_prior_context(self) -> None:
+        from contextlib import ExitStack, redirect_stdout
+
+        # Preflight detail summary preserves http_status and strips control chars
+        self.assertEqual(
+            af._summarize_preflight_detail({"step": "opencode_go_usage", "http_status": 429}),
+            "opencode_go_usage: HTTP 429",
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            env_d = TestWave4fAstraAndDeepSeekRegressions._setup_multi_patch_env(Path(td), ["p1"])
+            cfg = ledger_lib.validate_autofix_config(
+                {
+                    "max_healer_backends_per_target": 3,
+                    "max_healer_retries_per_backend": 0,
+                    "soft_deadline_s": 1560,
+                }
+            )
+            (env_d["cfg_dir"] / "autofix.json").write_text(json.dumps(cfg), encoding="utf-8")
+            irev = af.sha256_file(env_d["script"])
+            prev = af.sha256_file(env_d["patch_files"]["p1"])
+
+            (env_d["state_dir"] / "autofix-request.json").write_text(
+                json.dumps(
+                    ledger_lib.build_autofix_request(
+                        target_version="0.1.18",
+                        target_commit=env_d["target_sha"],
+                        targets=[
+                            {
+                                "target_kind": "infra",
+                                "id": "infra:build-server.mjs",
+                                "rev": irev,
+                                "failure_kind": "infra_build_script_failure",
+                                "allowed_files": ["build-server.mjs"],
+                            }
+                        ],
+                    )
+                ),
+                encoding="utf-8",
+            )
+
+            call_n = 0
+
+            def _three_attempts(*, backend, work_dir=None, meta_out=None, **kw):
+                nonlocal call_n
+                call_n += 1
+                if call_n == 1:
+                    assert work_dir is not None
+                    (work_dir / "build-server.mjs").write_text("#!/usr/bin/env node\nconsole.log('v2');\n", encoding="utf-8")
+                    if meta_out is not None:
+                        meta_out["rc"] = 0
+                    return (
+                        "ok",
+                        {
+                            "status": "FIXED",
+                            "summary": "updated build-server define keys",
+                            "root_cause": "new upstream key",
+                            "upstream_commits": [],
+                            "modified_files": ["build-server.mjs"],
+                        },
+                        "",
+                    )
+                if call_n == 2:
+                    if meta_out is not None:
+                        meta_out["rc"] = 1
+                    return ("failed", None, "agy exited 1: upstream gateway 502 (rc=1)")
+                if meta_out is not None:
+                    meta_out["rc"] = 124
+                return ("timeout", None, "timed out: claude after 480s (rc=124)")
+
+            stdout_1 = io.StringIO()
+            with ExitStack() as es:
+                self._enter_hermetic_paths(es, env_d)
+                es.enter_context(mock.patch.object(af, "_resolve_installed_target", return_value=("0.1.18", env_d["target_sha"])))
+                es.enter_context(mock.patch.object(af, "_query_installed_pkg_version", return_value="0.1.18-1"))
+                es.enter_context(mock.patch.object(af, "ensure_autofix_deps", return_value=None))
+                es.enter_context(mock.patch.object(af, "_check_infra_preflight", return_value=(True, "")))
+                es.enter_context(mock.patch.object(af, "preflight_backend_entry", return_value=("ok", {"model": "m"})))
+                es.enter_context(mock.patch.object(af, "notify_deduped", return_value=True))
+                es.enter_context(mock.patch.object(af, "invoke_healer", side_effect=_three_attempts))
+                es.enter_context(
+                    mock.patch.object(
+                        af,
+                        "gate_i1_infra_scope_and_security",
+                        return_value=(
+                            True,
+                            [],
+                            "diff --git a/build-server.mjs b/build-server.mjs\n",
+                            {"files": ["build-server.mjs"], "deadline_exceeded": False},
+                        ),
+                    )
+                )
+                es.enter_context(
+                    mock.patch.object(
+                        af,
+                        "gate_i2_local_pkg_tests",
+                        return_value=(False, "test-local-pkg.mjs failed (rc=1): AssertionError: expected 8 got 10"),
+                    )
+                )
+                with redirect_stdout(stdout_1):
+                    rc1 = af.main(["--from-request", "--foreground", "--no-retrigger"])
+
+            self.assertEqual(rc1, 1)
+            self.assertEqual(call_n, 3)
+            log_1 = stdout_1.getvalue()
+            self.assertIn("failed_gates=gate_i2_local_pkg_tests", log_1)
+            self.assertNotIn("gate_i3_live_clean_smoke", log_1, "unrun skipped Gate I3 must NOT be listed as failed")
+            self.assertIn("upstream gateway 502", log_1)
+            self.assertIn("timed out: claude after 480s", log_1)
+
+            rep1_json = json.loads((env_d["state_dir"] / "autofix-reports/latest.json").read_text(encoding="utf-8"))
+            rep1_md = (env_d["state_dir"] / "autofix-reports/latest.md").read_text(encoding="utf-8")
+            hops = rep1_json["infra_results"][0]["backends_tried"]
+            self.assertEqual(len(hops), 3)
+            self.assertEqual(hops[0]["outcome"], "rejected_gate")
+            self.assertIs(hops[0]["gates"]["gate_i2_local_pkg_tests"], False)
+            self.assertEqual(hops[0]["gates"]["gate_i3_live_clean_smoke"], "skipped")
+            self.assertTrue(any("AssertionError: expected 8 got 10" in v for v in hops[0]["violations"]))
+            self.assertEqual(hops[1]["outcome"], "failed")
+            self.assertEqual(hops[1]["rc"], 1)
+            self.assertIn("upstream gateway 502", hops[1]["summary"])
+            self.assertEqual(hops[2]["outcome"], "timeout")
+            self.assertEqual(hops[2]["rc"], 124)
+            self.assertIn("`rejected_gate`", rep1_md, "code-span outcome must not be double-escaped")
+            self.assertNotIn("rejected\\_gate", rep1_md)
+            self.assertIn("failed gates: gate_i2_local_pkg_tests", rep1_md)
+            self.assertNotIn("failed gates: gate_i2_local_pkg_tests, gate_i3_live_clean_smoke", rep1_md)
+            self.assertIn("AssertionError: expected 8 got 10", rep1_md)
+            self.assertIn("upstream gateway 502", rep1_md)
+            self.assertIn("timed out: claude after 480s", rep1_md)
+
+            led = ledger_lib.AutofixLedger(env_d["state_dir"] / "autofix-ledger.json", cfg)
+            _, ent1 = led._lookup_entry(env_d["target_sha"], "infra:build-server.mjs", irev, target_kind="infra")
+            prior_md_path = ent1["report_path"]
+            self.assertTrue(Path(prior_md_path).is_file())
+
+            # Run 2: mixed request where infra is already_attempted:timeout (skipped) and p1 is deferred_infra_blocked (0 LLM calls).
+            (env_d["state_dir"] / "autofix-request.json").write_text(
+                json.dumps(
+                    ledger_lib.build_autofix_request(
+                        target_version="0.1.18",
+                        target_commit=env_d["target_sha"],
+                        targets=[
+                            {
+                                "target_kind": "infra",
+                                "id": "infra:build-server.mjs",
+                                "rev": irev,
+                                "failure_kind": "infra_build_script_failure",
+                                "allowed_files": ["build-server.mjs"],
+                            },
+                            {"target_kind": "patch", "id": "p1", "rev": prev, "failure_kind": "apply_conflict"},
+                        ],
+                    )
+                ),
+                encoding="utf-8",
+            )
+            with ExitStack() as es:
+                self._enter_hermetic_paths(es, env_d)
+                es.enter_context(mock.patch.object(af, "_resolve_installed_target", return_value=("0.1.18", env_d["target_sha"])))
+                es.enter_context(mock.patch.object(af, "_query_installed_pkg_version", return_value="0.1.18-1"))
+                es.enter_context(mock.patch.object(af, "ensure_autofix_deps", return_value=None))
+                es.enter_context(mock.patch.object(af, "_check_infra_preflight", return_value=(True, "")))
+                es.enter_context(mock.patch.object(af, "notify_deduped", return_value=True))
+                es.enter_context(mock.patch.object(af, "invoke_healer", side_effect=AssertionError("0 LLM calls expected")))
+                with redirect_stdout(io.StringIO()):
+                    rc2 = af.main(["--from-request", "--foreground", "--no-retrigger"])
+
+            self.assertEqual(rc2, 1)
+            rep2_json = json.loads((env_d["state_dir"] / "autofix-reports/latest.json").read_text(encoding="utf-8"))
+            rep2_md = (env_d["state_dir"] / "autofix-reports/latest.md").read_text(encoding="utf-8")
+            self.assertEqual(rep2_json["overall_status"], "deferred_infra_blocked")
+            skip_infra = rep2_json["infra_results"][0]
+            self.assertEqual(skip_infra["status"], "skipped")
+            self.assertEqual(skip_infra["summary"], "already_attempted:timeout")
+            self.assertEqual(skip_infra["prior_status"], "timeout")
+            self.assertEqual(skip_infra["prior_report_path"], prior_md_path)
+            self.assertEqual(len(skip_infra["prior_backends_tried"]), 3)
+            self.assertIn("Prior attempt status:", rep2_md)
+            self.assertIn("`timeout`", rep2_md)
+            self.assertIn(prior_md_path, rep2_md)
+            self.assertIn("AssertionError: expected 8 got 10", rep2_md)
+
+    def test_default_config_budgets_opus_5_6_and_pending_promotion_does_not_write_latest_json(self) -> None:
+        from contextlib import ExitStack, redirect_stderr
+
+        # Strictly hermetic: assert code defaults ONLY (never reads live ~/.config/t3-patches/autofix.json)
+        cfg = ledger_lib.validate_autofix_config({})
+        self.assertEqual(cfg["soft_deadline_s"], 1560)
+        self.assertEqual(cfg["max_healer_retries_per_backend"], 0)
+        self.assertEqual(cfg["reviewer_model"], "claude-opus-5-6")
+        healers = {e["backend"]: e for e in cfg["healer_chain"]}
+        reviewers = {e["backend"]: e for e in cfg["reviewer_chain"]}
+        self.assertEqual(healers["hermes"]["timeout_s"], 300)
+        self.assertEqual(healers["agy"]["timeout_s"], 480)
+        self.assertEqual(healers["claude"]["timeout_s"], 480)
+        self.assertEqual(healers["codex"]["timeout_s"], 480)
+        self.assertEqual(healers["claude"]["model"], "claude-opus-5-6")
+        self.assertEqual(reviewers["claude"]["model"], "claude-opus-5-6")
+
+        # Verify failed pending-promotion reconciliation exits 1 WITHOUT writing a partial latest.json (post-quarantine retry stays unblocked)
+        with tempfile.TemporaryDirectory() as td:
+            env_d = TestWave4fAstraAndDeepSeekRegressions._setup_multi_patch_env(Path(td), ["p1"])
+            (env_d["cfg_dir"] / "autofix.json").write_text(json.dumps(cfg), encoding="utf-8")
+            with ExitStack() as es:
+                self._enter_hermetic_paths(es, env_d)
+                es.enter_context(
+                    mock.patch.object(
+                        af,
+                        "reconcile_pending_promotions",
+                        return_value=[{"backup_id": "bk-stuck-1", "status": "error", "error": "disk read-only"}],
+                    )
+                )
+                es.enter_context(mock.patch.object(ledger_lib, "has_pending_promotions", return_value=["bk-stuck-1"]))
+                es.enter_context(mock.patch.object(af, "notify_deduped", return_value=True))
+                with redirect_stderr(io.StringIO()):
+                    rc_pp = af.main(["--from-request", "--foreground", "--no-retrigger"])
+            self.assertEqual(rc_pp, 1)
+            self.assertFalse(
+                (env_d["state_dir"] / "autofix-reports/latest.json").exists(),
+                "failed reconcile_pending_promotions must NOT write partial latest.json without latest.md",
+            )
+
+    def test_round3_final_polish_envelope_dict_esc_cmd_status_nofollow_and_auth_failed(self) -> None:
+        from contextlib import ExitStack, redirect_stdout
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. backends.scrub_secrets strips ECMA-48 ESC BEFORE exact-value live host secret redaction
+            fake_env = root / "hermes.env"
+            fake_env.write_text("MY_CUSTOM_TOKEN=HOST_SUPER_SECRET_7777\n", encoding="utf-8")
+            fake_auth = root / "auth.json"
+            fake_auth.write_text("{}", encoding="utf-8")
+            split_live = "err HOST_SUPER_\x1b(BSECRET_7777 Fetching\rsk-ant-api03-SPLIT99999999"
+            with mock.patch.object(backends, "_LIVE_SECRETS_CACHE", {}):
+                scrubbed = backends.scrub_secrets(split_live, hermes_env_path=fake_env, opencode_auth_path=fake_auth)
+            self.assertNotIn("HOST_SUPER_SECRET_7777", scrubbed)
+            self.assertNotIn("SPLIT99999999", scrubbed)
+            self.assertNotIn("\x1b", scrubbed)
+            self.assertEqual(scrubbed, "err [REDACTED] Fetching\n[REDACTED]")
+
+            # 2. _format_healer_error_detail scrubs dict error BEFORE json.dumps() (no \u001b escape residue or leaked split secret!)
+            meta_dict_err = {
+                "rc": 1,
+                "envelope": {
+                    "error": {
+                        "code": "\x1b[31mE_AUTH\x1b[0m",
+                        "raw": "bad sk-ant-\x1b(Bapi03-DICTSECRET123456",
+                    }
+                },
+            }
+            with mock.patch.object(backends, "_LIVE_SECRETS_CACHE", {}), mock.patch.object(
+                backends, "HERMES_ROOT", root / "no-hermes"
+            ), mock.patch.object(backends, "OPENCODE_AUTH_PATH", root / "no-auth.json"):
+                detail = af._format_healer_error_detail("", meta_dict_err)
+            self.assertIn("E_AUTH", detail)
+            self.assertNotIn("\\u001b", detail)
+            self.assertNotIn("\x1b", detail)
+            self.assertNotIn("DICTSECRET123456", detail)
+            self.assertIn("[REDACTED]", detail)
+
+            # 2b. Dict finished_reason, list error, dict _schema_errors, and validate_json_schema invalid enum/extra key with \x1b(B-split secrets!
+            with mock.patch.object(backends, "_LIVE_SECRETS_CACHE", {}), mock.patch.object(
+                backends, "HERMES_ROOT", root / "no-hermes"
+            ), mock.patch.object(backends, "OPENCODE_AUTH_PATH", root / "no-auth.json"):
+                detail_fin = af._format_healer_error_detail(
+                    "",
+                    {
+                        "rc": 1,
+                        "envelope": {
+                            "error": "boom",
+                            "finished_reason": {"why": "sk-ant-a\x1b(Bpi03-FINSECRET123456"},
+                        },
+                    },
+                )
+                self.assertNotIn("\\x1b", detail_fin)
+                self.assertNotIn("\\u001b", detail_fin)
+                self.assertNotIn("\x1b", detail_fin)
+                self.assertNotIn("FINSECRET123456", detail_fin)
+                self.assertIn("[REDACTED]", detail_fin)
+
+                detail_list = af._format_healer_error_detail(
+                    "",
+                    {
+                        "rc": 1,
+                        "envelope": {
+                            "error": [{"item": "tok=sk-ant-a\x1b(Bpi03-LISTSECRET123456"}],
+                        },
+                    },
+                )
+                self.assertNotIn("\\x1b", detail_list)
+                self.assertNotIn("\\u001b", detail_list)
+                self.assertNotIn("\x1b", detail_list)
+                self.assertNotIn("LISTSECRET123456", detail_list)
+                self.assertIn("[REDACTED]", detail_list)
+
+                detail_se = af._format_healer_error_detail(
+                    "",
+                    {
+                        "rc": 1,
+                        "envelope": {
+                            "_schema_errors": [{"bad": "sk-ant-a\x1b(Bpi03-SCHEMASECRET99"}],
+                        },
+                    },
+                )
+                self.assertNotIn("\\x1b", detail_se)
+                self.assertNotIn("\\u001b", detail_se)
+                self.assertNotIn("\x1b", detail_se)
+                self.assertNotIn("SCHEMASECRET99", detail_se)
+                self.assertIn("[REDACTED]", detail_se)
+
+            ok_en, errs_en = prompts.validate_json_schema(
+                "sk-ant-a\x1b(Bpi03-ENUMSECRET123456",
+                {"type": "string", "enum": ["FIXED", "CANNOT_FIX"]},
+                path="$.status",
+            )
+            self.assertFalse(ok_en)
+            en_joined = " ".join(errs_en)
+            self.assertNotIn("\\x1b", en_joined)
+            self.assertNotIn("\x1b", en_joined)
+            self.assertNotIn("ENUMSECRET123456", en_joined)
+            self.assertIn("[REDACTED]", en_joined)
+
+            ok_ex, errs_ex = prompts.validate_json_schema(
+                {"status": "FIXED", "sk-ant-a\x1b(Bpi03-EXTRAKEY123456": 1},
+                {"type": "object", "additionalProperties": False, "properties": {"status": {"type": "string"}}},
+                path="$",
+            )
+            self.assertFalse(ok_ex)
+            ex_joined = " ".join(errs_ex)
+            self.assertNotIn("\\x1b", ex_joined)
+            self.assertNotIn("\x1b", ex_joined)
+            self.assertNotIn("EXTRAKEY123456", ex_joined)
+            self.assertIn("[REDACTED]", ex_joined)
+
+            # 3. cmd_status(): parent-dir symlink and leaf symlink on latest.json are BOTH refused; poisoned regular latest.json is sanitized
+            env_d = TestWave4fAstraAndDeepSeekRegressions._setup_multi_patch_env(root / "st", ["p1"])
+            cfg = ledger_lib.validate_autofix_config({})
+            (env_d["cfg_dir"] / "autofix.json").write_text(json.dumps(cfg), encoding="utf-8")
+            real_rep = root / "external-report.json"
+            real_rep.write_text(
+                json.dumps(
+                    {
+                        "overall_status": "failed\x1b]52;c;cHduZWQ=\x07\nFAKE_LINE",
+                        "target_kind": "patch\x1b[31m",
+                        "target_version": "0.1.18\x1b(B sk-ant-api03-STATUSSECRET99",
+                        "finished_at": "2026-12-22T01:00:00Z",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            reports_dir = env_d["state_dir"] / "autofix-reports"
+            reports_dir.mkdir(parents=True, exist_ok=True)
+            # 3a. Leaf symlink refused
+            (reports_dir / "latest.json").symlink_to(real_rep)
+            with ExitStack() as es:
+                self._enter_hermetic_paths(es, env_d)
+                buf_leaf = io.StringIO()
+                with redirect_stdout(buf_leaf):
+                    rc_leaf = af.cmd_status(as_json=True)
+            self.assertEqual(rc_leaf, 0)
+            self.assertIsNone(json.loads(buf_leaf.getvalue())["latest_report_summary"])
+            (reports_dir / "latest.json").unlink()
+
+            # 3b. Parent-dir symlink refused
+            real_rep_dir = root / "real-rep-dir"
+            real_rep_dir.mkdir()
+            (real_rep_dir / "latest.json").write_text(real_rep.read_text(encoding="utf-8"), encoding="utf-8")
+            sym_rep_dir = root / "sym-rep-dir"
+            sym_rep_dir.symlink_to(real_rep_dir)
+            with ExitStack() as es:
+                self._enter_hermetic_paths(es, env_d)
+                es.enter_context(mock.patch.object(af, "REPORTS_DIR", sym_rep_dir))
+                buf_parent = io.StringIO()
+                with redirect_stdout(buf_parent):
+                    rc_parent = af.cmd_status(as_json=True)
+            self.assertEqual(rc_parent, 0)
+            self.assertIsNone(json.loads(buf_parent.getvalue())["latest_report_summary"])
+
+            # 3c. Regular poisoned latest.json -> ANSI/OSC/newline stripped & secrets scrubbed in BOTH human and JSON output
+            (reports_dir / "latest.json").write_text(real_rep.read_text(encoding="utf-8"), encoding="utf-8")
+            with ExitStack() as es:
+                self._enter_hermetic_paths(es, env_d)
+                buf_human = io.StringIO()
+                with redirect_stdout(buf_human):
+                    rc_human = af.cmd_status(as_json=False)
+            self.assertEqual(rc_human, 0)
+            human_out = buf_human.getvalue()
+            self.assertNotIn("\x1b", human_out)
+            self.assertNotIn("52;c;", human_out)
+            self.assertNotIn("STATUSSECRET99", human_out)
+            self.assertIn("Latest report: failed FAKE_LINE [patch] on 0.1.18 [REDACTED]", human_out)
+
+            # 4. Top-level overall_status == "auth_failed" stays distinct from "quota_exhausted" and sends critical notification!
+            env_af = TestWave4fAstraAndDeepSeekRegressions._setup_multi_patch_env(root / "af", ["p1"])
+            cfg_1 = ledger_lib.validate_autofix_config({"max_healer_backends_per_target": 1, "max_healer_retries_per_backend": 0})
+            (env_af["cfg_dir"] / "autofix.json").write_text(json.dumps(cfg_1), encoding="utf-8")
+            (env_af["state_dir"] / "autofix-request.json").write_text(
+                json.dumps(
+                    ledger_lib.build_autofix_request(
+                        target_version="0.1.18",
+                        target_commit=env_af["target_sha"],
+                        targets=[{"id": "p1", "rev": af.sha256_file(env_af["patch_files"]["p1"]), "failure_kind": "apply_conflict"}],
+                    )
+                ),
+                encoding="utf-8",
+            )
+            notify_calls: list[tuple] = []
+
+            def _rec_notify(*args, **kwargs):
+                notify_calls.append((args, kwargs))
+                return True
+
+            with ExitStack() as es:
+                self._enter_hermetic_paths(es, env_af)
+                es.enter_context(mock.patch.object(af, "_resolve_installed_target", return_value=("0.1.18", env_af["target_sha"])))
+                es.enter_context(mock.patch.object(af, "_query_installed_pkg_version", return_value="0.1.18-1"))
+                es.enter_context(mock.patch.object(af, "preflight_backend_entry", return_value=("auth_failed", {"http_status": 401})))
+                es.enter_context(mock.patch.object(af, "ensure_autofix_deps", return_value=None))
+                es.enter_context(mock.patch.object(af, "notify_deduped", side_effect=_rec_notify))
+                with redirect_stdout(io.StringIO()):
+                    rc_af = af.main(["--from-request", "--foreground", "--no-retrigger"])
+            self.assertEqual(rc_af, 1)
+            rep_af = json.loads((env_af["state_dir"] / "autofix-reports/latest.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep_af["overall_status"], "auth_failed")
+            self.assertEqual(rep_af["patches"][0]["status"], "auth_failed")
+            self.assertTrue(
+                any("auth_failed" in str(a[0]) and kw.get("urgency") == "critical" for a, kw in notify_calls),
+                f"expected critical notification for auth_failed, got {notify_calls}",
+            )
+
+    def test_astra_r5_ebc_err_prompt_sanitization_deferred_unstarted_cooldown_and_gate_i1_min_s(self) -> None:
+        from contextlib import ExitStack, redirect_stdout
+
+        # 1a. prompts.py sanitizes error_context BEFORE _truncate (ANSI-split token straddling 6000-char boundary!)
+        boundary_ctx = ("a" * 5995) + " sk-ant-a\x1b(Bpi03-PROMPTBOUNDARY9999"
+        pr_infra = prompts.build_infra_healer_prompt(
+            target={"id": "infra:extract-build-config.mjs", "failure_kind": "infra_build_script_failure"},
+            target_version="0.1.18",
+            target_commit="a" * 40,
+            staging_dir="/tmp/st",
+            worktree_dir="/tmp/wt",
+            installed_asar="/tmp/app.asar",
+            allowed_files=["extract-build-config.mjs"],
+            error_context=boundary_ctx,
+            upstream_log="",
+        )
+        self.assertNotIn("PROMPTBOUNDARY9999", pr_infra)
+        self.assertNotIn("\x1b", pr_infra)
+        self.assertIn("[REDACTED]", pr_infra)
+
+        # 1b. Automatic infra preflight ebc_err with ANSI-split token is sanitized BEFORE storing in error_tail & healer prompt!
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env_d = TestWave4fAstraAndDeepSeekRegressions._setup_multi_patch_env(root / "ebc", ["p1"])
+            cfg = ledger_lib.validate_autofix_config({"max_healer_backends_per_target": 1, "max_healer_retries_per_backend": 0})
+            (env_d["cfg_dir"] / "autofix.json").write_text(json.dumps(cfg), encoding="utf-8")
+            (env_d["pkg_dir"] / "extract-build-config.mjs").write_text("export const ok = 1;\n", encoding="utf-8")
+            (env_d["state_dir"] / "autofix-request.json").write_text(
+                json.dumps(
+                    ledger_lib.build_autofix_request(
+                        target_version="0.1.18",
+                        target_commit=env_d["target_sha"],
+                        targets=[{"id": "p1", "rev": af.sha256_file(env_d["patch_files"]["p1"]), "failure_kind": "apply_conflict"}],
+                    )
+                ),
+                encoding="utf-8",
+            )
+            captured_prompts: list[str] = []
+
+            def _cap_healer(**kw):
+                captured_prompts.append(str(kw.get("prompt") or ""))
+                return "cannot_fix", None, "cannot fix"
+
+            with ExitStack() as es:
+                self._enter_hermetic_paths(es, env_d)
+                es.enter_context(mock.patch.object(af, "_resolve_installed_target", return_value=("0.1.18", env_d["target_sha"])))
+                es.enter_context(mock.patch.object(af, "_query_installed_pkg_version", return_value="0.1.18-1"))
+                es.enter_context(mock.patch.object(af, "ensure_autofix_deps", return_value=None))
+                es.enter_context(
+                    mock.patch.object(
+                        af,
+                        "_check_infra_preflight",
+                        return_value=(False, "\x1b]52;c;pwn\x07boom sk-ant-a\x1b(Bpi03-EBCLEAK123456"),
+                    )
+                )
+                es.enter_context(mock.patch.object(af, "preflight_backend_entry", return_value=("ok", {"model": "m"})))
+                es.enter_context(mock.patch.object(af, "invoke_healer", side_effect=_cap_healer))
+                es.enter_context(mock.patch.object(af, "notify_deduped", return_value=True))
+                with redirect_stdout(io.StringIO()):
+                    af.main(["--from-request", "--foreground", "--no-retrigger"])
+            self.assertGreaterEqual(len(captured_prompts), 1)
+            self.assertNotIn("EBCLEAK123456", captured_prompts[0])
+            self.assertNotIn("\x1b", captured_prompts[0])
+            self.assertNotIn("52;c;pwn", captured_prompts[0])
+            self.assertIn("[REDACTED]", captured_prompts[0])
+
+            # 2. deferred_unstarted after prior transient preflight preserves status & cooldown (infra & patch)
+            self.assertEqual(
+                af._classify_non_healed_chain_outcome(
+                    [{"backend": "hermes", "outcome": "preflight:quota_exhausted"}],
+                    "deferred_unstarted",
+                    0,
+                ),
+                "quota_exhausted",
+            )
+            self.assertEqual(
+                af._classify_non_healed_chain_outcome(
+                    [{"backend": "hermes", "outcome": "preflight:auth_failed"}],
+                    "deferred_unstarted",
+                    0,
+                ),
+                "auth_failed",
+            )
+            self.assertEqual(
+                af._classify_non_healed_chain_outcome([], "deferred_unstarted", 0),
+                "deferred_unstarted",
+            )
+
+            for target_mode, pf_err, exp_retry_field in (
+                ("infra", "quota_exhausted", "transient_retries"),
+                ("patch", "deferred_offline", "offline_retries"),
+            ):
+                env_du = TestWave4fAstraAndDeepSeekRegressions._setup_multi_patch_env(root / f"du-{target_mode}", ["p1"])
+                cfg_du = ledger_lib.validate_autofix_config(
+                    {"max_healer_backends_per_target": 2, "max_healer_retries_per_backend": 0}
+                )
+                (env_du["cfg_dir"] / "autofix.json").write_text(json.dumps(cfg_du), encoding="utf-8")
+                if target_mode == "infra":
+                    tid = "infra:build-server.mjs"
+                    trev = af.sha256_file(env_du["script"])
+                    req_t = [
+                        {
+                            "target_kind": "infra",
+                            "id": tid,
+                            "rev": trev,
+                            "failure_kind": "infra_build_script_failure",
+                            "allowed_files": ["build-server.mjs"],
+                        }
+                    ]
+                else:
+                    tid = "p1"
+                    trev = af.sha256_file(env_du["patch_files"]["p1"])
+                    req_t = [{"id": tid, "rev": trev, "failure_kind": "apply_conflict"}]
+                (env_du["state_dir"] / "autofix-request.json").write_text(
+                    json.dumps(
+                        ledger_lib.build_autofix_request(
+                            target_version="0.1.18",
+                            target_commit=env_du["target_sha"],
+                            targets=req_t,
+                        )
+                    ),
+                    encoding="utf-8",
+                )
+                pf_calls = [0]
+
+                def _pf_transient_then_ok(entry, _calls=pf_calls, _err=pf_err, **kw):
+                    _calls[0] += 1
+                    if _calls[0] == 1:
+                        return (_err, {"reason": "transient"})
+                    return ("ok", {"model": "m"})
+
+                with ExitStack() as es:
+                    self._enter_hermetic_paths(es, env_du)
+                    es.enter_context(mock.patch.object(af, "_resolve_installed_target", return_value=("0.1.18", env_du["target_sha"])))
+                    es.enter_context(mock.patch.object(af, "_query_installed_pkg_version", return_value="0.1.18-1"))
+                    es.enter_context(mock.patch.object(af, "ensure_autofix_deps", return_value=None))
+                    es.enter_context(mock.patch.object(af, "_check_infra_preflight", return_value=(True, "")))
+                    es.enter_context(mock.patch.object(af, "preflight_backend_entry", side_effect=_pf_transient_then_ok))
+                    es.enter_context(
+                        mock.patch.object(
+                            af,
+                            "invoke_healer",
+                            return_value=("deferred_unstarted", None, "soft deadline reached before invoking fallback"),
+                        )
+                    )
+                    es.enter_context(mock.patch.object(af, "notify_deduped", return_value=True))
+                    with redirect_stdout(io.StringIO()):
+                        af.main(["--from-request", "--foreground", "--no-retrigger"])
+
+                led_du = ledger_lib.AutofixLedger(env_du["state_dir"] / "autofix-ledger.json", cfg_du)
+                _, ent_du = led_du._lookup_entry(env_du["target_sha"], tid, trev, target_kind=target_mode)
+                self.assertIsNotNone(ent_du, f"{target_mode}: ledger entry must record preserved {pf_err}")
+                self.assertEqual(ent_du["status"], pf_err)
+                self.assertEqual(ent_du[exp_retry_field], 1)
+                rep_du = json.loads((env_du["state_dir"] / "autofix-reports/latest.json").read_text(encoding="utf-8"))
+                self.assertEqual(rep_du["overall_status"], pf_err)
+
+            # 3. Gate I1 with 1.5s remaining strictly clamps BOTH ast_test_guard & node --check timeouts (< 10s, min_s=0.0)!
+            staging = root / "staging-i1"
+            staging.mkdir()
+            ebc = staging / "extract-build-config.mjs"
+            ebc.write_text("export const a = 1;\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(staging), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(staging), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(staging), "config", "user.name", "Test"], check=True)
+            subprocess.run(["git", "-C", str(staging), "add", "extract-build-config.mjs"], check=True)
+            subprocess.run(["git", "-C", str(staging), "commit", "-q", "-m", "base"], check=True)
+            base_sha = subprocess.check_output(["git", "-C", str(staging), "rev-parse", "HEAD"], text=True).strip()
+            ebc.write_text("export const a = 2;\n", encoding="utf-8")
+
+            orig_run = af.run_cmd
+            seen_i1_timeouts: dict[str, float] = {}
+
+            def _mock_i1_ok(cmd, **kw):
+                if any("ast_test_guard.mjs" in str(c) for c in cmd):
+                    seen_i1_timeouts["ast"] = float(kw.get("timeout", 999))
+                    return (0, '{"ok": true}', "")
+                if "--check" in cmd:
+                    seen_i1_timeouts["node_check"] = float(kw.get("timeout", 999))
+                    return (0, "", "")
+                return orig_run(cmd, **kw)
+
+            with mock.patch.object(af, "run_cmd", side_effect=_mock_i1_ok):
+                ok_i1, viols_i1, _, sum_i1 = af.gate_i1_infra_scope_and_security(
+                    staging,
+                    base_sha,
+                    allowed_files=["extract-build-config.mjs"],
+                    deadline_monotonic=time.monotonic() + 1.5,
+                )
+            self.assertTrue(ok_i1, viols_i1)
+            self.assertFalse(sum_i1.get("deadline_exceeded"))
+            self.assertIn("ast", seen_i1_timeouts)
+            self.assertIn("node_check", seen_i1_timeouts)
+            self.assertGreater(seen_i1_timeouts["ast"], 0.0)
+            self.assertLessEqual(seen_i1_timeouts["ast"], 2.0)
+            self.assertGreater(seen_i1_timeouts["node_check"], 0.0)
+            self.assertLessEqual(seen_i1_timeouts["node_check"], 2.0)
 
 
 if __name__ == "__main__":

@@ -84,7 +84,7 @@ DEFAULT_HEALER_CHAIN: list[dict[str, Any]] = [
         "provider": "opencode-go",
         "model": "deepseek-v4.1-flash",
         "effort": "max",
-        "timeout_s": 480,
+        "timeout_s": 300,
         "enabled": True,
     },
     {
@@ -92,15 +92,15 @@ DEFAULT_HEALER_CHAIN: list[dict[str, Any]] = [
         "provider_family": "google",
         "model": "gemini-4-neon-xhigh",
         "effort": "xhigh",
-        "timeout_s": 600,
+        "timeout_s": 480,
         "enabled": True,
     },
     {
         "backend": "claude",
         "provider_family": "anthropic",
-        "model": "claude-opus-5-5",
+        "model": "claude-opus-5-6",
         "effort": "xhigh",
-        "timeout_s": 600,
+        "timeout_s": 480,
         "enabled": True,
     },
     {
@@ -108,7 +108,7 @@ DEFAULT_HEALER_CHAIN: list[dict[str, Any]] = [
         "provider_family": "openai",
         "model": "gpt-6.3-astra",
         "effort": "high",
-        "timeout_s": 600,
+        "timeout_s": 480,
         "enabled": True,
     },
 ]
@@ -125,7 +125,7 @@ DEFAULT_REVIEWER_CHAIN: list[dict[str, Any]] = [
     {
         "backend": "claude",
         "provider_family": "anthropic",
-        "model": "claude-opus-5-5",
+        "model": "claude-opus-5-6",
         "effort": "xhigh",
         "timeout_s": 300,
         "enabled": True,
@@ -168,7 +168,7 @@ DEFAULT_AUTOFIX_CONFIG: dict[str, Any] = {
         "cannot_fix",
         "failed",
     ],
-    "max_healer_retries_per_backend": 1,
+    "max_healer_retries_per_backend": 0,
     "max_healer_backends_per_target": 3,
     "infra_heal": {
         "enabled": True,
@@ -177,7 +177,7 @@ DEFAULT_AUTOFIX_CONFIG: dict[str, Any] = {
         "max_changed_files": 2,
         "require_review": True,
     },
-    "soft_deadline_s": 22 * 60,
+    "soft_deadline_s": 26 * 60,
     "max_auto_runs_24h": 4,
     "max_auto_patches_24h": 12,
     "max_offline_retries": 3,
@@ -193,10 +193,10 @@ DEFAULT_AUTOFIX_CONFIG: dict[str, Any] = {
     "backend": "hermes",
     "agy_model": "gemini-4-neon-xhigh",
     "agy_effort": "xhigh",
-    "agy_print_timeout_s": 600,
-    "reviewer_model": "claude-opus-5-5",
+    "agy_print_timeout_s": 480,
+    "reviewer_model": "claude-opus-5-6",
     "reviewer_effort": "xhigh",
-    "max_healer_retries_per_patch": 1,
+    "max_healer_retries_per_patch": 0,
 }
 
 
@@ -267,6 +267,28 @@ def sanitize_for_argv(text: str) -> str:
     return cleaned
 
 
+_TERM_OSC_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c\r\n]*(?:\x07|\x1b\\|\x9c)?")
+_TERM_DCS_RE = re.compile(r"(?:\x1b[PX^_]|\x90|\x98|\x9e|\x9f)[^\x1b\x9c\r\n]*(?:\x1b\\|\x9c)?")
+_TERM_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
+_TERM_ESC_NF_RE = re.compile(r"\x1b[ -/]+[0-~]")
+_TERM_ESC2_RE = re.compile(r"\x1b[0-~]")
+_TERM_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def strip_terminal_controls(text: str) -> str:
+    """Strip ANSI CSI/OSC/DCS/ECMA-48 ESC sequences, normalize CR to LF, and drop C0/C1 control chars."""
+    if not text:
+        return ""
+    s = str(text).replace("\r\n", "\n").replace("\r", "\n")
+    s = _TERM_OSC_RE.sub("", s)
+    s = _TERM_DCS_RE.sub("", s)
+    s = _TERM_CSI_RE.sub("", s)
+    s = _TERM_ESC_NF_RE.sub("", s)
+    s = _TERM_ESC2_RE.sub("", s)
+    s = _TERM_CTRL_RE.sub("", s)
+    return s
+
+
 def safe_expanduser(raw: str | Path) -> Path:
     """Expand `~` / `~user` safely, converting RuntimeError/OSError/ValueError into ValueError."""
     try:
@@ -323,15 +345,16 @@ def sha256_file(path: Path) -> str:
 _SECRET_SCRUB_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
-            r"\bsk-(?:ant-[A-Za-z0-9_-]{8,}|proj-[A-Za-z0-9_-]{8,}|live_[A-Za-z0-9_-]{8,}|test_[A-Za-z0-9_-]{8,}|[A-Za-z0-9_-]{12,})\b"
+            r"sk-(?:ant-[A-Za-z0-9_-]{8,}|proj-[A-Za-z0-9_-]{8,}|live_[A-Za-z0-9_-]{8,}|test_[A-Za-z0-9_-]{8,})\b"
         ),
         "[REDACTED]",
     ),
-    (re.compile(r"\bpk_(?:live|test)_[A-Za-z0-9_-]{8,}\b"), "[REDACTED]"),
-    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{8,}\b"), "[REDACTED]"),
-    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{16,}\b"), "[REDACTED]"),
-    (re.compile(r"\bAIza[0-9A-Za-z_-]{16,}\b"), "[REDACTED]"),
-    (re.compile(r"\bxaat-[A-Za-z0-9_-]{8,}\b"), "[REDACTED]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"), "[REDACTED]"),
+    (re.compile(r"pk_(?:live|test)_[A-Za-z0-9_-]{8,}\b"), "[REDACTED]"),
+    (re.compile(r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{8,}\b"), "[REDACTED]"),
+    (re.compile(r"github_pat_[A-Za-z0-9_]{16,}\b"), "[REDACTED]"),
+    (re.compile(r"AIza[0-9A-Za-z_-]{16,}\b"), "[REDACTED]"),
+    (re.compile(r"xaat-[A-Za-z0-9_-]{8,}\b"), "[REDACTED]"),
     (re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1[REDACTED]"),
     (re.compile(r"""(?i)(\bx-api-key\b['"]?\s*[:=]\s*['"]?)[^\s'",;}{]{4,}(['"]?)"""), r"\1[REDACTED]\2"),
     (
@@ -350,10 +373,10 @@ _SECRET_SCRUB_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 
 
 def scrub_secret_patterns(text: str) -> str:
-    """Strip well-known API keys, tokens, and auth headers from strings before persisting."""
+    """Strip terminal controls BEFORE redacting API keys, tokens, and auth headers."""
     if not text:
         return text
-    out = text
+    out = strip_terminal_controls(text)
     for pat, repl in _SECRET_SCRUB_PATTERNS:
         out = pat.sub(repl, out)
     return out

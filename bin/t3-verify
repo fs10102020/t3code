@@ -42,6 +42,7 @@ LAST_REPORT_TXT = STATE_DIR / "last-report.txt"
 LAST_REPORT_JSON = STATE_DIR / "last-report.json"
 LAST_HARNESS_NOTIFY_FILE = STATE_DIR / "last-harness-notify.json"
 LOCK_FILE = STATE_DIR / "run.lock"
+PACMAN_DB_LOCK = Path("/var/lib/pacman/db.lck")
 
 CORE_PROVIDERS = ("antigravity", "opencode", "claudeAgent", "codex", "pi")
 QUOTA_PROVIDERS = ("antigravity", "opencode", "claudeAgent", "codex")
@@ -181,9 +182,93 @@ def _write_text_atomic(
     *,
     fsync_file: bool = True,
     mode: int | None = None,
+    refuse_symlink: bool = False,
 ) -> None:
-    """Atomically write UTF-8 text via same-directory mkstemp + fchmod + fsync + os.replace + dir fsync."""
+    """Atomically write UTF-8 text via same-directory temp file + fchmod + fsync + os.replace + dir fsync."""
     text = _sanitize_utf8_text(text)
+    if refuse_symlink:
+        try:
+            pst = os.lstat(path.parent)
+        except FileNotFoundError:
+            pst = None
+        if pst is not None and stat.S_ISLNK(pst.st_mode):
+            raise OSError(
+                errno.ELOOP,
+                "Refusing to write through symlinked parent directory",
+                str(path.parent),
+            )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        dir_fd = os.open(
+            str(path.parent),
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
+        try:
+            try:
+                st_dst = os.lstat(path.name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                st_dst = None
+            if st_dst is not None and stat.S_ISLNK(st_dst.st_mode):
+                raise OSError(errno.ELOOP, "Refusing to overwrite symlink", str(path))
+            effective_mode = mode
+            if effective_mode is None:
+                effective_mode = (
+                    stat.S_IMODE(st_dst.st_mode)
+                    if st_dst is not None and stat.S_ISREG(st_dst.st_mode)
+                    else 0o644
+                )
+            open_flags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_NOFOLLOW", 0)
+            )
+            fd: int | None = None
+            tmp_name = ""
+            for _ in range(32):
+                cand = f".{path.name}.{os.getpid()}.{os.urandom(6).hex()}.tmp"
+                try:
+                    fd = os.open(cand, open_flags, 0o600, dir_fd=dir_fd)
+                    tmp_name = cand
+                    break
+                except FileExistsError:
+                    continue
+            if fd is None:
+                raise OSError(errno.EEXIST, "Could not create unique temp file", str(path.parent))
+            try:
+                try:
+                    fh = os.fdopen(fd, "w", encoding="utf-8")
+                except BaseException:
+                    os.close(fd)
+                    raise
+                with fh:
+                    fh.write(text)
+                    fh.flush()
+                    os.fchmod(fh.fileno(), effective_mode)
+                    if fsync_file:
+                        os.fsync(fh.fileno())
+                try:
+                    st_post = os.lstat(path.name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    st_post = None
+                if st_post is not None and stat.S_ISLNK(st_post.st_mode):
+                    raise OSError(errno.ELOOP, "Refusing to overwrite symlink", str(path))
+                os.replace(tmp_name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+                raise
+            if fsync_file:
+                try:
+                    os.fsync(dir_fd)
+                except OSError as exc:
+                    if exc.errno not in _FSYNC_DIR_IGNORED_ERRNOS:
+                        raise
+        finally:
+            os.close(dir_fd)
+        return
+
     path.parent.mkdir(parents=True, exist_ok=True)
     effective_mode = mode
     if effective_mode is None:
@@ -592,14 +677,29 @@ ALL_PROBE_ENV_KEYS = (
 )
 
 PROBES_ENV_CONF = HOME / ".config/environment.d/50-t3code-probes.conf"
+DEFAULT_PROBE_ENV_TIMEOUT_MS = 60_000
+MIN_PROBE_ENV_TIMEOUT_MS = 60_000
+MAX_NODE_TIMER_TIMEOUT_MS = 2_147_483_647
+
+
+def _is_valid_probe_timeout_ms(raw_val: str) -> bool:
+    """Return True when raw_val is an ASCII integer ms timeout in [60000, 2147483647]."""
+    if not isinstance(raw_val, str) or re.fullmatch(r"[0-9]+", raw_val) is None:
+        return False
+    trimmed = raw_val.lstrip("0") or "0"
+    if len(trimmed) > 10:
+        return False
+    ms = int(trimmed)
+    return MIN_PROBE_ENV_TIMEOUT_MS <= ms <= MAX_NODE_TIMER_TIMEOUT_MS
 
 
 def read_probe_env_assignments() -> list[tuple[str, str]]:
     """Read configured T3CODE_*_TIMEOUT_MS assignments from environment.d or t3code.desktop."""
     pairs: dict[str, str] = {}
-    if PROBES_ENV_CONF.is_file():
+    env_conf = HOME / ".config/environment.d/50-t3code-probes.conf"
+    if env_conf.is_file():
         try:
-            for raw in PROBES_ENV_CONF.read_text(encoding="utf-8", errors="replace").splitlines():
+            for raw in env_conf.read_text(encoding="utf-8", errors="replace").splitlines():
                 line = raw.strip()
                 if not line or line.startswith("#") or "=" not in line:
                     continue
@@ -615,7 +715,7 @@ def read_probe_env_assignments() -> list[tuple[str, str]]:
         if local_desktop.is_file():
             try:
                 for raw in local_desktop.read_text(encoding="utf-8", errors="replace").splitlines():
-                    if raw.startswith("Exec="):
+                    if re.match(r"^\s*Exec\s*=", raw):
                         for m in re.finditer(r"\b(T3CODE_[A-Z0-9_]+_TIMEOUT_MS)=([^\s]+)", raw):
                             if m.group(1) in ALL_PROBE_ENV_KEYS:
                                 pairs[m.group(1)] = m.group(2)
@@ -623,6 +723,196 @@ def read_probe_env_assignments() -> list[tuple[str, str]]:
             except OSError:
                 pass
     return [(k, pairs[k]) for k in ALL_PROBE_ENV_KEYS if k in pairs]
+
+
+def systemd_user_has_probe_envs(expected_envs: list[tuple[str, str]]) -> bool:
+    """Return True when systemd --user session env exports every required (KEY, VAL) pair exactly."""
+    if not expected_envs:
+        return False
+    rc, out, _ = run_cmd(["systemctl", "--user", "show-environment"], timeout=5)
+    if rc != 0 or not out:
+        return False
+    env_map: dict[str, str] = {}
+    for raw in out.splitlines():
+        if "=" not in raw:
+            continue
+        k, v = raw.split("=", 1)
+        env_map[k] = v
+    return all(env_map.get(k) == v for k, v in expected_envs)
+
+
+_DESKTOP_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_DESKTOP_STALE_TIMEOUT_KEY_RE = re.compile(r"^T3CODE_[A-Z0-9_]+_TIMEOUT_MS$")
+_DESKTOP_SECTION_RE = re.compile(r"^\s*\[([^\]]+)\]\s*$")
+_DESKTOP_EXEC_LINE_RE = re.compile(r"^\s*Exec\s*=(.*)$")
+_DESKTOP_TRYEXEC_LINE_RE = re.compile(r"^\s*TryExec\s*=(.*)$")
+_ENV_CONF_CANONICAL_LINE_RE = re.compile(
+    r"^(T3CODE_[A-Z0-9_]+_TIMEOUT_MS|T3CODE_DESKTOP_LAUNCHER_PATH)=([^\s\"'\\#]+)$"
+)
+_FISH_CANONICAL_SET_RE = re.compile(
+    r"^set -gx (T3CODE_[A-Z0-9_]+_TIMEOUT_MS|T3CODE_DESKTOP_LAUNCHER_PATH) ([^\s;#\"'\\]+)$"
+)
+
+
+def _parse_desktop_exec_tokens(exec_line: str) -> list[tuple[str, bool]] | None:
+    """Strictly tokenize a FreeDesktop Desktop Entry Exec= line into (token, was_quoted) pairs (double quotes only; fail-closed)."""
+    if not exec_line.startswith("Exec="):
+        return None
+    s = exec_line[len("Exec="):].strip()
+    if not s:
+        return None
+    tokens: list[tuple[str, bool]] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        while i < n and s[i] in (" ", "\t"):
+            i += 1
+        if i >= n:
+            break
+        if s[i] == '"':
+            i += 1
+            buf: list[str] = []
+            closed = False
+            while i < n:
+                ch = s[i]
+                if ch == "\\":
+                    if i + 1 >= n:
+                        return None
+                    nxt = s[i + 1]
+                    if nxt not in ('"', "`", "$", "\\"):
+                        return None
+                    buf.append(nxt)
+                    i += 2
+                elif ch == '"':
+                    i += 1
+                    closed = True
+                    break
+                else:
+                    buf.append(ch)
+                    i += 1
+            if not closed:
+                return None
+            if i < n and s[i] not in (" ", "\t"):
+                return None
+            tokens.append(("".join(buf), True))
+        else:
+            buf = []
+            while i < n and s[i] not in (" ", "\t"):
+                ch = s[i]
+                if ch in ('"', "'", "\\"):
+                    return None
+                buf.append(ch)
+                i += 1
+            tokens.append(("".join(buf), False))
+    return tokens if tokens else None
+
+
+def _validate_desktop_exec(
+    cur_exec: str,
+    *,
+    expected_launcher: Path,
+    require_abs_launcher: bool,
+    probe_pairs: list[tuple[str, str]],
+    require_env_wrapper: bool,
+) -> str | None:
+    """Return None when Exec= strictly matches FreeDesktop grammar, token order, and exact env values; else reason."""
+    parsed = _parse_desktop_exec_tokens(cur_exec)
+    if parsed is None:
+        return "malformed Exec= quoting/syntax"
+    tokens = [tok for tok, _ in parsed]
+
+    expected_launcher_str = str(expected_launcher)
+    launcher_ref = expected_launcher_str if require_abs_launcher else expected_launcher.name
+    expected_env_map: dict[str, str] = {
+        **dict(probe_pairs),
+        "T3CODE_DESKTOP_LAUNCHER_PATH": expected_launcher_str,
+    }
+
+    has_env_wrapper = tokens[0] in ("env", "/usr/bin/env")
+    env_assignments: list[tuple[str, str]] = []
+    if has_env_wrapper:
+        idx = 1
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok.startswith("-"):
+                return f"unsupported env flag before launcher ({tok})"
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                if not _DESKTOP_ENV_KEY_RE.fullmatch(k):
+                    return f"malformed env assignment before launcher ({tok})"
+                env_assignments.append((k, v))
+                idx += 1
+            else:
+                break
+        if not env_assignments:
+            return "env wrapper has no KEY=VAL assignments before launcher"
+        if idx >= len(tokens):
+            return f"missing launcher {launcher_ref} after env assignments"
+        launcher_tok = tokens[idx]
+        trailing_entries = parsed[idx + 1:]
+    else:
+        if "=" in tokens[0]:
+            return "bare KEY=VAL assignment without leading env wrapper"
+        launcher_tok = tokens[0]
+        trailing_entries = parsed[1:]
+
+    trailing_args = [tok for tok, _ in trailing_entries]
+    misplaced = [
+        tok
+        for tok in trailing_args
+        if "=" in tok and tok.split("=", 1)[0].startswith("T3CODE_")
+    ]
+    if misplaced:
+        return f"misplaced env assignment(s) after launcher: {', '.join(misplaced)}"
+
+    valid_launchers = (
+        (expected_launcher_str,)
+        if require_abs_launcher
+        else (expected_launcher_str, expected_launcher.name)
+    )
+    if "/opt/t3code" in launcher_tok or launcher_tok not in valid_launchers:
+        return f"bypasses {launcher_ref} & APPDIR"
+
+    if trailing_entries != [("%U", False)]:
+        return f"expected exact unquoted ['%U'] trailing args after launcher, got {trailing_args!r}"
+
+    seen_t3_keys: dict[str, str] = {}
+    stale_keys: list[str] = []
+    unexpected_keys: list[str] = []
+    bad_vals: list[str] = []
+    dup_keys: list[str] = []
+    for k, v in env_assignments:
+        if _DESKTOP_STALE_TIMEOUT_KEY_RE.fullmatch(k) and k not in ALL_PROBE_ENV_KEYS:
+            stale_keys.append(k)
+            continue
+        if k not in expected_env_map:
+            unexpected_keys.append(k)
+            continue
+        if k in seen_t3_keys:
+            dup_keys.append(k)
+        seen_t3_keys[k] = v
+        if v != expected_env_map[k]:
+            bad_vals.append(f"{k}={v} (expected {expected_env_map[k]})")
+    if stale_keys:
+        return f"stale timeout env var(s): {', '.join(stale_keys)}"
+    if unexpected_keys:
+        return f"unexpected env var(s): {', '.join(unexpected_keys)}"
+    if dup_keys:
+        return f"duplicate env var(s): {', '.join(dup_keys)}"
+    if bad_vals:
+        return f"drifted env value(s): {', '.join(bad_vals)}"
+
+    if require_env_wrapper:
+        missing_probes = [k for k, _ in probe_pairs if k not in seen_t3_keys]
+        missing_launcher_env = "T3CODE_DESKTOP_LAUNCHER_PATH" not in seen_t3_keys
+        if not has_env_wrapper or missing_probes or missing_launcher_env:
+            if missing_probes and missing_launcher_env:
+                return "missing T3CODE_*_TIMEOUT_MS and T3CODE_DESKTOP_LAUNCHER_PATH env wrapper"
+            if missing_launcher_env:
+                return f"missing/drifted T3CODE_DESKTOP_LAUNCHER_PATH={expected_launcher_str} env wrapper"
+            return "missing T3CODE_*_TIMEOUT_MS probe env wrapper"
+
+    return None
 
 
 def read_runtime_probe_env(runtime: dict[str, Any] | None) -> tuple[dict[str, str], str]:
@@ -685,6 +975,7 @@ def read_server_probe_timeout_s(
     applied_patches: set[str] | None = None,
     probe_kind: str = "health",
 ) -> float:
+    max_s = 300.0
     if provider == "antigravity" and probe_kind == "usage":
         if applied_patches is None or "pr-50251" not in applied_patches:
             return default_s
@@ -693,16 +984,23 @@ def read_server_probe_timeout_s(
             {"local-opencode-cold-start", "local-cold-start-probes"} & applied_patches
         ):
             return default_s
+        # Patched v2/usageLimits.ts caps readServerUsageLimits at SERVER_USAGE_LIMITS_MAX_TIMEOUT_MS = 20_000.
+        max_s = 20.0
     key = PROVIDER_PROBE_ENV_KEYS.get(provider, f"T3CODE_{provider.upper()}_PROBE_TIMEOUT_MS")
-    runtime_env, _ = read_runtime_probe_env(runtime)
-    raw_val = runtime_env.get(key) or os.environ.get(key)
+    runtime_env, env_src = read_runtime_probe_env(runtime)
+    if env_src == "server_proc" and runtime_env is not None:
+        raw_val = runtime_env.get(key)
+    else:
+        raw_val = (runtime_env or {}).get(key) or os.environ.get(key)
     if isinstance(raw_val, str) and re.fullmatch(r"[0-9]+", raw_val):
         trimmed = raw_val.lstrip("0") or "0"
-        if len(trimmed) > 9:
-            return 300.0
+        # Match upstream snapshotProbe.ts: values > 2_147_483_647 ms (signed 32-bit Node timer max)
+        # are ignored by T3 Code and fall back to default_s (NOT clamped to max_s).
+        if len(trimmed) > 10:
+            return default_s
         ms = int(trimmed)
-        if ms > int(default_s * 1000):
-            return min(ms / 1000.0, 300.0)
+        if int(default_s * 1000) < ms <= MAX_NODE_TIMER_TIMEOUT_MS:
+            return min(ms / 1000.0, max_s)
     return default_s
 
 
@@ -769,7 +1067,10 @@ def check_providers(
                 + 20.0,
             )
             is_cold_health_timeout = (
-                p_status == "error"
+                (
+                    p_status == "error"
+                    or (name == "claudeAgent" and p_status == "warning" and auth_status == "unknown")
+                )
                 and ("timed out" in msg_lower or "did not respond" in msg_lower)
                 and within_recovery_grace
                 and started_at is not None
@@ -816,16 +1117,28 @@ def check_providers(
                 ul_ts = parse_iso_utc(ul.get("checkedAt"))
                 # Usage probes start after the initial binary/health probe (~8-15s into boot),
                 # so allow default/configured probe timeout + startup headroom before escalating.
-                # Antigravity also performs a one-shot 30s retry on initial probe failure, and
-                # OpenCode cold-starts its local server (~36s unpatched) before probing usage.
-                usage_default_s = 30.0 if name == "antigravity" else 15.0
+                # Antigravity also performs a one-shot retry on initial probe failure, and
+                # OpenCode runs versionProbe -> managed server start (DEFAULT_OPENCODE_SERVER_TIMEOUT_MS=30s,
+                # honors env) -> /api/info verify -> readServerUsageLimits (5s unpatched, min(20s, env) patched).
+                usage_default_s = (
+                    30.0 if name == "antigravity" else (5.0 if name == "opencode" else 15.0)
+                )
                 probe_timeout_s = read_server_probe_timeout_s(
                     runtime, name, usage_default_s, applied_patches=applied_patches, probe_kind="usage"
                 )
                 if name == "antigravity":
                     cold_usage_window_s = max(COLD_START_TRACE_WINDOW_S, 2.0 * probe_timeout_s + 60.0)
                 elif name == "opencode":
-                    cold_usage_window_s = max(COLD_START_TRACE_WINDOW_S, 60.0, probe_timeout_s + 20.0)
+                    version_probe_timeout_s = read_server_probe_timeout_s(
+                        runtime, name, 10.0, applied_patches=applied_patches, probe_kind="health"
+                    )
+                    server_start_timeout_s = read_server_probe_timeout_s(
+                        runtime, name, 30.0, applied_patches=applied_patches, probe_kind="health"
+                    )
+                    cold_usage_window_s = max(
+                        COLD_START_TRACE_WINDOW_S,
+                        version_probe_timeout_s + server_start_timeout_s + probe_timeout_s + 15.0,
+                    )
                 else:
                     cold_usage_window_s = max(COLD_START_TRACE_WINDOW_S, probe_timeout_s + 20.0)
                 is_cold_start = (
@@ -875,23 +1188,32 @@ def _trace_files_for_session(log_name: str, started_at: datetime) -> list[Path]:
     """Return active + rotated trace logs modified at or after started_at, oldest first."""
     started_ts = _normalize_utc(started_at).timestamp()
     rotated: list[tuple[int, Path]] = []
-    if LOGS.is_dir():
+    try:
+        logs_st = os.stat(LOGS)
+    except (FileNotFoundError, NotADirectoryError):
+        logs_st = None
+    if logs_st is not None and stat.S_ISDIR(logs_st.st_mode):
         prefix = f"{log_name}."
         for candidate in LOGS.iterdir():
-            if not candidate.is_file() or not candidate.name.startswith(prefix):
+            if not candidate.name.startswith(prefix):
                 continue
             suffix = candidate.name[len(prefix) :]
             if not re.fullmatch(r"[0-9]{1,9}", suffix):
                 continue
             try:
-                if candidate.stat().st_mtime >= started_ts - 1.0:
-                    rotated.append((int(suffix), candidate))
-            except OSError:
+                cand_st = os.stat(candidate)
+            except (FileNotFoundError, NotADirectoryError):
                 continue
+            if stat.S_ISREG(cand_st.st_mode) and cand_st.st_mtime >= started_ts - 1.0:
+                rotated.append((int(suffix), candidate))
     # Higher rotation suffix is older (.2 before .1 before active file).
     files = [p for _, p in sorted(rotated, key=lambda item: item[0], reverse=True)]
     active = LOGS / log_name
-    if active.is_file():
+    try:
+        active_st = os.stat(active)
+    except (FileNotFoundError, NotADirectoryError):
+        active_st = None
+    if active_st is not None and stat.S_ISREG(active_st.st_mode):
         files.append(active)
     return files
 
@@ -936,7 +1258,7 @@ def _open_trace_files_for_session(
                     st = os.fstat(fh.fileno())
                 except OSError:
                     fh.close()
-                    continue
+                    raise
                 if not is_active and st.st_mtime < started_ts - 1.0:
                     fh.close()
                     continue
@@ -971,8 +1293,6 @@ def _open_trace_files_for_session(
                 except FileNotFoundError:
                     has_unopened = True
                     saw_vanished = True
-                    continue
-                except OSError:
                     continue
                 if not stat.S_ISREG(st.st_mode):
                     continue
@@ -1168,6 +1488,43 @@ AGY_MCP_PARENT_CLOCK_TOLERANCE_NS = 50_000_000  # 50ms monotonic/clock tolerance
 # Live EffectOutbox.cancelUnsettled and OrchestrationEffectExecutorV2.execute spans emit no shared
 # threadId/runId attribute; tighten the window around the observed +0.873s rollback unwind to 3s.
 OUTBOX_CANCEL_INTERRUPT_WINDOW_NS = 3_000_000_000
+COLD_START_SUB_NOTICEABLE_STALL_MS = 5000
+# EventLoopMonitor skips the first 30s bootstrap sample, then logs on either early client
+# reconnect (~+30s) or the first regular 30s tick (~+60s, up to ~65s with lag/jitter).
+COLD_START_FIRST_STALL_TICK_S = 65.0
+AUTH_SESSION_RECOVERY_WINDOW_NS = 65_000_000_000
+COLD_AUTH_SESSION_ALLOWED_DESCENDANTS = frozenset(
+    {
+        "environment.auth.session",
+        "EnvironmentAuth.getSessionState",
+        "SessionStore.verify",
+        "sqlite",
+    }
+)
+
+
+def _is_cold_auth_session_499_root(
+    span_name: str, first_line: str, attrs: Any
+) -> bool:
+    """Return True for clean Interrupted HTTP 499 GET /api/auth/session server spans."""
+    if span_name != "GET":
+        return False
+    if not _is_clean_interrupt_first_line(first_line):
+        return False
+    if not isinstance(attrs, dict):
+        return False
+    if attrs.get("http.request.method") != "GET":
+        return False
+    if attrs.get("url.path") != "/api/auth/session":
+        return False
+    if "http.route" in attrs and attrs["http.route"] != "/api/auth/session":
+        return False
+    status_code = attrs.get("http.response.status_code")
+    return (
+        isinstance(status_code, int)
+        and not isinstance(status_code, bool)
+        and status_code == 499
+    )
 
 
 def _is_agy_mcp_states_401(span_name: str, first_line: str, attrs: Any) -> bool:
@@ -1296,11 +1653,14 @@ def _is_github_creds_failure(span_name: str, full_cause: str) -> bool:
     if span_name in (
         "GitHubCredentials.get",
         "GitHubCredentials.lookup",
+        "GitHubCredentials.fromActive",
         "GitHubCredentials.activeAccount",
     ):
         return True
     return span_name in ("VcsProcess.spawn", "VcsProcess.runUnbounded", "VcsProcess.run") and (
-        "GitHubCredentials.get" in full_cause or "GitHubCredentials.activeAccount" in full_cause
+        "GitHubCredentials.get" in full_cause
+        or "GitHubCredentials.fromActive" in full_cause
+        or "GitHubCredentials.activeAccount" in full_cause
     )
 
 
@@ -1330,7 +1690,11 @@ def _is_github_creds_timeout_span(
         and _VCS_GH_CREDS_GET_TIMEOUT_RE.match(fl) is not None
     ):
         return True
-    return span_name in ("GitHubCredentials.get", "GitHubCredentials.lookup") and (
+    return span_name in (
+        "GitHubCredentials.get",
+        "GitHubCredentials.lookup",
+        "GitHubCredentials.fromActive",
+    ) and (
         _VCS_GH_CREDS_GET_TIMEOUT_RE.match(fl) is not None
         or _GH_CLI_TIMEOUT_FIRST_LINE_RE.match(fl) is not None
     )
@@ -1370,6 +1734,7 @@ def _is_github_creds_timeout_cascade_cause(
     if span_name in (
         "GitHubCredentials.get",
         "GitHubCredentials.lookup",
+        "GitHubCredentials.fromActive",
         "GitHubCredentials.activeAccount",
         "VcsProcess.spawn",
         "VcsProcess.runUnbounded",
@@ -1408,18 +1773,20 @@ def _check_event_loop_stalls_since(
     started_at: datetime,
     *,
     notes: list[str] | None = None,
-) -> tuple[int, int, str, int | None]:
+) -> tuple[int, int, str, int | None, int]:
     cutoff_utc = _normalize_utc(started_at)
     count = 0
     max_delay = 0
     last_time = ""
     last_rss: int | None = None
     corrupt_lines = 0
+    uncertain_lines = 0
+    read_error_count = 0
     nul_recovered_lines = 0
     try:
         with _open_trace_files_for_session("event-loop-stalls.ndjson", started_at) as opened_files:
             if not opened_files:
-                return 0, 0, "", None
+                return 0, 0, "", None, 0
             for _path, fh in opened_files:
                 try:
                     for line in fh:
@@ -1429,24 +1796,40 @@ def _check_event_loop_stalls_since(
                         if is_corrupt or obj is None:
                             if is_corrupt:
                                 corrupt_lines += 1
+                                uncertain_lines += 1
                             continue
                         try:
                             raw_time = obj.get("time")
-                            if raw_time is not None and not isinstance(raw_time, str):
+                            if not isinstance(raw_time, str) or not raw_time.strip():
                                 corrupt_lines += 1
+                                uncertain_lines += 1
                                 continue
                             ts = parse_iso_utc(raw_time)
-                            if ts is None or _normalize_utc(ts) < cutoff_utc:
+                            if ts is None:
+                                corrupt_lines += 1
+                                uncertain_lines += 1
                                 continue
+                            if _normalize_utc(ts) < cutoff_utc:
+                                # Append-only stall log: a valid pre-session record seen before any
+                                # in-session stall proves earlier corrupt/unparseable lines also
+                                # predate this session (never reset after in-session records began).
+                                if count == 0:
+                                    uncertain_lines = 0
+                                continue
+                            if nul_rec:
+                                uncertain_lines += 1
                             count += 1
                             delay = obj.get("delayMaxMs")
                             if (
                                 isinstance(delay, (int, float))
                                 and not isinstance(delay, bool)
                                 and math.isfinite(delay)
-                                and int(delay) > max_delay
+                                and int(delay) > 0
                             ):
-                                max_delay = int(delay)
+                                if int(delay) > max_delay:
+                                    max_delay = int(delay)
+                            else:
+                                uncertain_lines += 1
                             last_time = str(raw_time or last_time)
                             rss = obj.get("rssMb")
                             if (
@@ -1457,11 +1840,14 @@ def _check_event_loop_stalls_since(
                                 last_rss = int(rss)
                         except Exception:
                             corrupt_lines += 1
+                            uncertain_lines += 1
                             continue
                 except OSError:
+                    read_error_count += 1
                     continue
     except OSError:
-        return count, max_delay, last_time, last_rss
+        read_error_count += 1
+        return count, max_delay, last_time, last_rss, uncertain_lines + read_error_count
     if notes is not None and (nul_recovered_lines or corrupt_lines):
         parts: list[str] = []
         if nul_recovered_lines:
@@ -1469,7 +1855,7 @@ def _check_event_loop_stalls_since(
         if corrupt_lines:
             parts.append(f"skipped {corrupt_lines} corrupt/malformed line(s)")
         notes.append(f"Trace hygiene note (event-loop-stalls.ndjson): {', '.join(parts)}")
-    return count, max_delay, last_time, last_rss
+    return count, max_delay, last_time, last_rss, uncertain_lines + read_error_count
 
 
 def check_traces(
@@ -1503,6 +1889,7 @@ def check_traces(
     git_cold_end_ns = max(cold_end_ns, cutoff_ns + 90 * 1_000_000_000)
     recoverable_success_spans = (
         "environment.cloud.activateManagedTunnel",
+        "environment.auth.session",
         "GitHubCredentials.get",
         "ws.rpc.pullRequests.detail",
         "gitHubGraphQlClient.capResponse",
@@ -1538,12 +1925,15 @@ def check_traces(
     for log_name in ("server.trace.ndjson", "desktop.trace.ndjson"):
         recovered_max_ns: dict[str, int] = {}
         gh_creds_successes: list[tuple[int, str]] = []
+        auth_session_success_spans_by_trace: dict[str, list[tuple[str, str, int, int]]] = {}
         github_failed_trace_ids: set[str] = set()
         non_interrupt_error_trace_ids: set[str] = set()
         interrupted_span_parents: dict[tuple[str, str], str] = {}
+        interrupted_conflicting_span_keys: set[tuple[str, str]] = set()
         interrupted_subscribe_roots: set[tuple[str, str]] = set()
         interrupted_ws_rpc_roots: set[tuple[str, str]] = set()
         interrupted_outbox_exec_roots: dict[tuple[str, str], int] = {}
+        interrupted_cold_auth_session_roots: dict[tuple[str, str], tuple[int, int]] = {}
         cold_start_interrupted_roots: set[tuple[str, str]] = set()
         failure_span_parents: dict[tuple[str, str], str] = {}
         gh_creds_compatible_failure_spans: set[tuple[str, str]] = set()
@@ -1579,7 +1969,7 @@ def check_traces(
                             else:
                                 if not line.strip():
                                     continue
-                                if '"effect-span"' not in line:
+                                if '"effect-span"' not in line and "\\u" not in line:
                                     if '"otlp-span"' in line:
                                         continue
                                     _obj, _, is_corrupt = _parse_ndjson_line(line)
@@ -1587,7 +1977,8 @@ def check_traces(
                                         corrupt_lines += 1
                                     continue
                                 if (
-                                    '"type":"effect-span"' in line
+                                    "\\u" not in line
+                                    and '"type":"effect-span"' in line
                                     and (
                                         '"exit":{"_tag":"Success"}' in line
                                         or '"exit":{"_tag":"Success",' in line
@@ -1710,6 +2101,20 @@ def check_traces(
                                             gh_creds_successes.append((end_ns, trace_id))
                                     elif (
                                         log_name == "server.trace.ndjson"
+                                        and span_name == "environment.auth.session"
+                                    ):
+                                        if (
+                                            trace_id
+                                            and span_id
+                                            and start_ns is not None
+                                            and start_ns > 0
+                                            and end_ns >= start_ns
+                                        ):
+                                            auth_session_success_spans_by_trace.setdefault(
+                                                trace_id, []
+                                            ).append((span_id, parent_span_id, start_ns, end_ns))
+                                    elif (
+                                        log_name == "server.trace.ndjson"
                                         and span_name == "waitForAntigravityProfileMcpServers"
                                     ):
                                         if (
@@ -1821,7 +2226,10 @@ def check_traces(
                                     cold_gh_creds_failure_spans.append((end_ns, trace_id, span_id))
                                 if tag == "Interrupted":
                                     if trace_id and span_id:
-                                        interrupted_span_parents[(trace_id, span_id)] = parent_span_id
+                                        key_is = (trace_id, span_id)
+                                        if key_is in interrupted_span_parents:
+                                            interrupted_conflicting_span_keys.add(key_is)
+                                        interrupted_span_parents[key_is] = parent_span_id
                                         if _is_clean_interrupt_first_line(first_line):
                                             if _is_ws_subscribe_rpc_root(span_name, obj):
                                                 interrupted_subscribe_roots.add((trace_id, span_id))
@@ -1832,6 +2240,20 @@ def check_traces(
                                                 and _is_outbox_executor_root(span_name, obj)
                                             ):
                                                 interrupted_outbox_exec_roots[(trace_id, span_id)] = end_ns
+                                            elif (
+                                                log_name == "server.trace.ndjson"
+                                                and end_ns <= cold_end_ns
+                                                and start_ns is not None
+                                                and start_ns > 0
+                                                and end_ns >= start_ns
+                                                and _is_cold_auth_session_499_root(
+                                                    span_name, first_line, attrs_for_candidate
+                                                )
+                                            ):
+                                                interrupted_cold_auth_session_roots[(trace_id, span_id)] = (
+                                                    start_ns,
+                                                    end_ns,
+                                                )
                                         if end_ns <= cold_end_ns and any(
                                             frag in span_name for frag in COLD_START_INTERRUPT_FRAGMENTS
                                         ):
@@ -1997,9 +2419,187 @@ def check_traces(
                 ):
                     cancelled_outbox_exec_roots.add(root_key)
 
+        # Match same-trace recovery from fetchEnvironmentSessionState's exponential-backoff retry:
+        # Attempt 1 (HTTP 499) and Attempt 2 (200 Success) share one outer span traceId,
+        # where Attempt 2 is NOT a descendant of the 499 root (including through any Success
+        # intermediate spans), has valid timestamps, starts strictly post-abort
+        # (rec_start_ns >= root_end_ns), and starts within the bounded cold-start recovery
+        # window (<= cold_end_ns + 65s).
+        recovered_cold_auth_session_roots: set[tuple[str, str]] = set()
+        if (
+            interrupted_cold_auth_session_roots
+            and auth_session_success_spans_by_trace
+            and corrupt_lines == 0
+        ):
+            candidate_auth_tids = {
+                root_tid
+                for root_tid, root_sid in interrupted_cold_auth_session_roots
+                if (root_tid, root_sid) not in interrupted_conflicting_span_keys
+                and root_tid not in non_interrupt_error_trace_ids
+                and root_tid in auth_session_success_spans_by_trace
+            }
+            auth_trace_all_parents: dict[tuple[str, str], set[str]] = {}
+            for k_pair, psid in interrupted_span_parents.items():
+                if psid:
+                    auth_trace_all_parents.setdefault(k_pair, set()).add(psid)
+            for k_pair, psid in failure_span_parents.items():
+                if psid:
+                    auth_trace_all_parents.setdefault(k_pair, set()).add(psid)
+            if candidate_auth_tids:
+                # Collect (traceId, spanId) -> set[parentSpanId] for ALL valid effect-spans
+                # (including fast-pathed Success intermediates and JSON \uXXXX-escaped traceIds)
+                # belonging to candidate 499 traces so a 499 root -> Success intermediate ->
+                # environment.auth.session Success chain cannot self-recover, and duplicate/non-effect
+                # spans can never overwrite an existing parent link.
+                try:
+                    with _open_trace_files_for_session(log_name, started_at) as auth_files:
+                        for _ap, afh in auth_files:
+                            try:
+                                for aline in afh:
+                                    if not aline.strip():
+                                        continue
+                                    matched_tids = [
+                                        tid for tid in candidate_auth_tids if tid in aline
+                                    ]
+                                    has_unicode_escape = "\\u" in aline
+                                    looks_malformed = (
+                                        "\x00" in aline
+                                        or not (
+                                            aline.startswith('{"')
+                                            and aline.rstrip().endswith("}")
+                                        )
+                                    )
+                                    if not (matched_tids or has_unicode_escape or looks_malformed):
+                                        continue
+                                    aobj, _, acorrupt = _parse_ndjson_line(
+                                        aline, expected_type="effect-span"
+                                    )
+                                    if acorrupt:
+                                        # Any unparseable line in server.trace.ndjson could be a
+                                        # truncated parent link (even missing traceId) -> fail closed.
+                                        candidate_auth_tids = set()
+                                        break
+                                    if aobj is None or aobj.get("type") != "effect-span":
+                                        continue
+                                    raw_atid = aobj.get("traceId")
+                                    atid_s = raw_atid.strip() if isinstance(raw_atid, str) else ""
+                                    if atid_s not in candidate_auth_tids:
+                                        continue
+                                    aexit = aobj.get("exit")
+                                    aexit_tag = (
+                                        aexit.get("_tag") if isinstance(aexit, dict) else None
+                                    )
+                                    aend_ns = _safe_int_ns(aobj.get("endTimeUnixNano"))
+                                    raw_astart = aobj.get("startTimeUnixNano")
+                                    astart_ns = (
+                                        _safe_int_ns(raw_astart) if raw_astart is not None else None
+                                    )
+                                    raw_asid = aobj.get("spanId")
+                                    asid_s = raw_asid.strip() if isinstance(raw_asid, str) else ""
+                                    raw_apsid = aobj.get("parentSpanId")
+                                    bad_apsid = raw_apsid is not None and (
+                                        not isinstance(raw_apsid, str)
+                                        or (raw_apsid != "" and not raw_apsid.strip())
+                                    )
+                                    if (
+                                        not isinstance(aexit, dict)
+                                        or not isinstance(aexit_tag, str)
+                                        or not aexit_tag.strip()
+                                        or aend_ns is None
+                                        or (
+                                            raw_astart is not None
+                                            and (
+                                                astart_ns is None
+                                                or astart_ns <= 0
+                                                or aend_ns < astart_ns
+                                            )
+                                        )
+                                        or not asid_s
+                                        or bad_apsid
+                                    ):
+                                        candidate_auth_tids.discard(atid_s)
+                                        if not candidate_auth_tids:
+                                            break
+                                        continue
+                                    apsid_s = raw_apsid.strip() if isinstance(raw_apsid, str) else ""
+                                    if apsid_s:
+                                        auth_trace_all_parents.setdefault((atid_s, asid_s), set()).add(
+                                            apsid_s
+                                        )
+                                if not candidate_auth_tids:
+                                    break
+                            except OSError:
+                                # Fail closed if any trace file cannot be read cleanly.
+                                candidate_auth_tids = set()
+                                break
+                except OSError:
+                    # Fail closed if parent chains cannot be verified.
+                    candidate_auth_tids = set()
+
+            def _auth_has_ancestor(
+                trace_id: str,
+                start_parents: set[str],
+                target_root: tuple[str, str],
+                max_depth: int = 32,
+            ) -> bool:
+                frontier = {p for p in start_parents if p}
+                visited: set[str] = set()
+                for _ in range(max_depth):
+                    if not frontier:
+                        return False
+                    next_frontier: set[str] = set()
+                    for sid in frontier:
+                        if (trace_id, sid) == target_root:
+                            return True
+                        if sid in visited:
+                            continue
+                        visited.add(sid)
+                        next_frontier.update(auth_trace_all_parents.get((trace_id, sid), ()))
+                    frontier = next_frontier - visited
+                # Fail closed if parent chain exceeds max_depth without terminating.
+                return bool(frontier)
+
+            auth_rec_cutoff_ns = cold_end_ns + AUTH_SESSION_RECOVERY_WINDOW_NS
+            for root_key, (_root_start_ns, root_end_ns) in interrupted_cold_auth_session_roots.items():
+                root_tid, root_sid = root_key
+                if (
+                    root_tid not in candidate_auth_tids
+                    or root_key in interrupted_conflicting_span_keys
+                ):
+                    continue
+                for rec_sid, rec_psid, rec_start_ns, rec_end_ns in auth_session_success_spans_by_trace.get(
+                    root_tid, ()
+                ):
+                    if rec_sid == root_sid or rec_psid == root_sid:
+                        continue
+                    if (
+                        rec_start_ns < root_end_ns
+                        or rec_end_ns < root_end_ns
+                        or rec_start_ns > auth_rec_cutoff_ns
+                    ):
+                        continue
+                    rec_parents = set(auth_trace_all_parents.get((root_tid, rec_sid), ()))
+                    if rec_psid:
+                        rec_parents.add(rec_psid)
+                    if rec_parents and _auth_has_ancestor(root_tid, rec_parents, root_key):
+                        continue
+                    recovered_cold_auth_session_roots.add(root_key)
+                    break
+
+        clean_interrupted_parents = (
+            {
+                k: v
+                for k, v in interrupted_span_parents.items()
+                if k not in interrupted_conflicting_span_keys
+            }
+            if interrupted_conflicting_span_keys
+            else interrupted_span_parents
+        )
+
         recovered_gh_creds = 0
         recovered_gh_net = 0
         recovered_oc_fallback_401 = 0
+        recovered_auth_session = 0
         agy_mcp_401_suppressed = 0
         opencode_default_model_suppressed = 0
         for (
@@ -2080,6 +2680,38 @@ def check_traces(
                         is not None
                     )
                 ):
+                    continue
+                # Cold-start client-aborted GET /api/auth/session (HTTP 499) clean-interrupt tree,
+                # ONLY when the trace has zero non-suppressed Failure/Die spans and a clean
+                # same-trace post-abort environment.auth.session Success completes within the
+                # cold-start recovery window (and is not a descendant of the 499 root).
+                if (
+                    recovered_cold_auth_session_roots
+                    and log_name == "server.trace.ndjson"
+                    and end_ns <= cold_end_ns
+                    and _is_clean_interrupt_first_line(first_line)
+                    and trace_id not in non_interrupt_error_trace_ids
+                    and (trace_id, span_id) not in interrupted_conflicting_span_keys
+                    and (
+                        (trace_id, span_id) in recovered_cold_auth_session_roots
+                        or (
+                            span_name in COLD_AUTH_SESSION_ALLOWED_DESCENDANTS
+                            and bool(parent_span_id)
+                            and (trace_id, parent_span_id) not in interrupted_conflicting_span_keys
+                            and (
+                                (trace_id, parent_span_id) in recovered_cold_auth_session_roots
+                                or _has_ancestor_in(
+                                    trace_id,
+                                    parent_span_id,
+                                    clean_interrupted_parents,
+                                    recovered_cold_auth_session_roots,
+                                )
+                                is not None
+                            )
+                        )
+                    )
+                ):
+                    recovered_auth_session += 1
                     continue
                 # Cold-start interrupted children (e.g. PiRpc.request under PiProviderStatus.* at boot)
                 if (
@@ -2260,6 +2892,10 @@ def check_traces(
             notes.append(
                 f"Transient network note: {recovered_gh_net} GitHub API transport failure span(s) subsequently recovered"
             )
+        if recovered_auth_session:
+            notes.append(
+                f"Cold-start note: {recovered_auth_session} GET /api/auth/session 499 interrupt span(s) subsequently recovered"
+            )
         if agy_mcp_401_suppressed:
             notes.append(
                 f"Antigravity note: {agy_mcp_401_suppressed} agy 401 GetMcpServerStates poll span(s) handled cleanly by waitForAntigravityProfileMcpServers"
@@ -2269,15 +2905,39 @@ def check_traces(
                 f"OpenCode note: {opencode_default_model_suppressed} GET /api/model/default timeout span(s) handled cleanly by readDefaultModel"
             )
 
-    stall_count, max_stall_ms, last_stall_ts, last_stall_rss = _check_event_loop_stalls_since(
-        started_at, notes=notes
+    stall_count, max_stall_ms, last_stall_ts, last_stall_rss, stall_uncertain_lines = (
+        _check_event_loop_stalls_since(started_at, notes=notes)
     )
     if stall_count:
         rss_note = f", rss {last_stall_rss}MiB" if last_stall_rss is not None else ""
+        stall_dt = parse_iso_utc(last_stall_ts)
+        stall_offset_s = (
+            (_normalize_utc(stall_dt) - _normalize_utc(started_at)).total_seconds()
+            if stall_dt is not None
+            else None
+        )
+        if (
+            stall_count == 1
+            and stall_uncertain_lines == 0
+            and 0 < max_stall_ms < COLD_START_SUB_NOTICEABLE_STALL_MS
+            and stall_offset_s is not None
+            and 0.0 <= stall_offset_s <= COLD_START_FIRST_STALL_TICK_S
+        ):
+            notes.append(
+                f"Cold-start note: 1 sub-noticeable event-loop stall during startup window ({max_stall_ms}ms at {last_stall_ts}{rss_note})"
+            )
+        else:
+            failure_records.append(
+                (
+                    None,
+                    f"event-loop-stalls.ndjson: {stall_count} stall(s) since startup (max {max_stall_ms}ms at {last_stall_ts}{rss_note})",
+                )
+            )
+    elif stall_uncertain_lines > 0:
         failure_records.append(
             (
                 None,
-                f"event-loop-stalls.ndjson: {stall_count} stall(s) since startup (max {max_stall_ms}ms at {last_stall_ts}{rss_note})",
+                f"event-loop-stalls.ndjson: {stall_uncertain_lines} unreadable/unparseable stall line(s)",
             )
         )
 
@@ -3150,23 +3810,321 @@ def check_integrations(do_fix: bool, pkg_name: str | None = None) -> CheckResult
                     status = "WARN"
                 details.append(f"Self-improvement hooks missing in {hook_file}")
 
-    # 3. Desktop launchers (.desktop) bypassing launcher/APPDIR or carrying stale T3CODE_*_TIMEOUT_MS vars
+    # 3. Desktop launcher env configs & .desktop entries
+    # Ensure systemd environment.d and fish conf.d export T3CODE_DESKTOP_LAUNCHER_PATH
+    # for the active channel so Electron's URL-handler registration writes /usr/bin/t3code(-nightly)
+    # instead of /opt/t3code*/t3code, without needing an `env` wrapper in com.t3tools.T3Code.desktop
+    # once systemd --user already exports all configured probe timeouts.
     url_desktop = HOME / ".local/share/applications/com.t3tools.T3Code.desktop"
     main_desktop = HOME / ".local/share/applications/t3code.desktop"
     expected_launcher = Path(
         "/usr/bin/t3code-nightly" if pkg_name != "t3code-bin" else "/usr/bin/t3code"
     )
-    probe_pairs = read_probe_env_assignments()
-    env_prefix = (
-        f"env {' '.join(f'{k}={v}' for k, v in probe_pairs)} "
-        if probe_pairs
-        else ""
+    expected_launcher_str = str(expected_launcher)
+
+    env_conf = HOME / ".config/environment.d/50-t3code-probes.conf"
+    canonical_probe_map: dict[str, str] = {
+        k: str(DEFAULT_PROBE_ENV_TIMEOUT_MS) for k in ALL_PROBE_ENV_KEYS
+    }
+    desired_env_launcher_line = f"T3CODE_DESKTOP_LAUNCHER_PATH={expected_launcher_str}"
+    if env_conf.is_symlink() and not env_conf.exists():
+        if status == "PASS":
+            status = "WARN"
+        details.append(f"Dangling symlink: {env_conf}")
+    elif not env_conf.exists():
+        if do_fix and expected_launcher.is_file():
+            new_env_lines = [
+                *(f"{k}={canonical_probe_map[k]}" for k in ALL_PROBE_ENV_KEYS),
+                desired_env_launcher_line,
+            ]
+            try:
+                _write_text_atomic(
+                    env_conf, "\n".join(new_env_lines) + "\n", refuse_symlink=True
+                )
+                fixed.append(
+                    f"Created {env_conf} with all 7 probe timeouts and {desired_env_launcher_line} (for current session without reboot: systemctl --user set-environment {desired_env_launcher_line})"
+                )
+            except OSError as exc:
+                if status == "PASS":
+                    status = "WARN"
+                details.append(f"Could not create {env_conf}: {exc}")
+        else:
+            if status == "PASS":
+                status = "WARN"
+            details.append(
+                f"Missing {env_conf} (expected all 7 T3CODE_*_TIMEOUT_MS overrides and {desired_env_launcher_line}; run: t3-verify --fix)"
+            )
+    elif not env_conf.is_file():
+        if status == "PASS":
+            status = "WARN"
+        details.append(f"Non-regular path (expected regular file): {env_conf}")
+    else:
+        try:
+            env_lines = env_conf.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError as exc:
+            if status == "PASS":
+                status = "WARN"
+            details.append(f"Could not read {env_conf}: {exc}")
+        else:
+            env_probe_matches: dict[str, list[tuple[int, str]]] = {
+                k: [] for k in ALL_PROBE_ENV_KEYS
+            }
+            launcher_matches: list[tuple[int, str]] = []
+            stale_env_indices: list[tuple[int, str]] = []
+            bad_env_lines: list[tuple[int, str]] = []
+            header_env_comments: list[str] = []
+            in_env_header = True
+            for idx, raw in enumerate(env_lines):
+                stripped = raw.strip()
+                if not stripped:
+                    continue
+                if stripped.startswith("#"):
+                    if stripped.endswith("\\"):
+                        bad_env_lines.append((idx, stripped))
+                    elif in_env_header:
+                        header_env_comments.append(raw)
+                    continue
+                in_env_header = False
+                em_conf = _ENV_CONF_CANONICAL_LINE_RE.fullmatch(stripped)
+                if em_conf is None:
+                    bad_env_lines.append((idx, stripped))
+                    continue
+                k, v_clean = em_conf.group(1), em_conf.group(2)
+                if k in env_probe_matches:
+                    env_probe_matches[k].append((idx, v_clean))
+                elif k == "T3CODE_DESKTOP_LAUNCHER_PATH":
+                    launcher_matches.append((idx, v_clean))
+                else:
+                    stale_env_indices.append((idx, k))
+
+            env_issues: list[str] = []
+            if bad_env_lines:
+                env_issues.append(
+                    f"non-canonical/unexpected line(s): {bad_env_lines[0][1][:80]}"
+                )
+            missing_env_keys: list[str] = []
+            invalid_env_keys: list[str] = []
+            dup_env_keys: list[str] = []
+            for k in ALL_PROBE_ENV_KEYS:
+                matches = env_probe_matches[k]
+                if not matches:
+                    missing_env_keys.append(k)
+                elif len(matches) > 1:
+                    dup_env_keys.append(k)
+                    valid_vals = [val for _, val in matches if _is_valid_probe_timeout_ms(val)]
+                    if valid_vals:
+                        canonical_probe_map[k] = valid_vals[-1]
+                else:
+                    val = matches[0][1]
+                    if _is_valid_probe_timeout_ms(val):
+                        canonical_probe_map[k] = val
+                    else:
+                        invalid_env_keys.append(f"{k}={val}")
+            if missing_env_keys:
+                env_issues.append(f"missing {len(missing_env_keys)}/7 probe key(s): {', '.join(missing_env_keys)}")
+            if invalid_env_keys:
+                env_issues.append(f"invalid/low timeout(s): {', '.join(invalid_env_keys)}")
+            if dup_env_keys:
+                env_issues.append(f"duplicate key(s): {', '.join(dup_env_keys)}")
+            if stale_env_indices:
+                env_issues.append(f"stale key(s): {', '.join(k for _, k in stale_env_indices)}")
+            if not (len(launcher_matches) == 1 and launcher_matches[0][1] == expected_launcher_str):
+                env_issues.append(f"missing/drifted {desired_env_launcher_line}")
+
+            if env_issues:
+                if do_fix and env_conf.is_symlink():
+                    if status == "PASS":
+                        status = "WARN"
+                    details.append(
+                        f"Refusing to overwrite symlinked {env_conf} ({'; '.join(env_issues)})"
+                    )
+                elif do_fix and expected_launcher.is_file():
+                    new_env_lines = [
+                        *header_env_comments,
+                        *(f"{k}={canonical_probe_map[k]}" for k in ALL_PROBE_ENV_KEYS),
+                        desired_env_launcher_line,
+                    ]
+                    try:
+                        _write_text_atomic(
+                            env_conf, "\n".join(new_env_lines) + "\n", refuse_symlink=True
+                        )
+                        fixed.append(
+                            f"Updated {env_conf} with all 7 probe timeouts and {desired_env_launcher_line} (for current session without reboot: systemctl --user set-environment {desired_env_launcher_line})"
+                        )
+                    except OSError as exc:
+                        if status == "PASS":
+                            status = "WARN"
+                        details.append(f"Could not update {env_conf}: {exc}")
+                else:
+                    if status == "PASS":
+                        status = "WARN"
+                    details.append(
+                        f"{env_conf} needs cleanup ({'; '.join(env_issues)}; run: t3-verify --fix)"
+                    )
+
+    fish_conf = HOME / ".config/fish/conf.d/t3code-probes.fish"
+    desired_fish_launcher_line = f"set -gx T3CODE_DESKTOP_LAUNCHER_PATH {expected_launcher_str}"
+    if fish_conf.is_symlink() and not fish_conf.exists():
+        if status == "PASS":
+            status = "WARN"
+        details.append(f"Dangling symlink: {fish_conf}")
+    elif not fish_conf.exists():
+        if do_fix and expected_launcher.is_file():
+            new_fish_lines = [
+                "# Extend T3 Code cold-start provider probe deadlines on SATA HDD.",
+                *(f"set -gx {k} {canonical_probe_map[k]}" for k in ALL_PROBE_ENV_KEYS),
+                desired_fish_launcher_line,
+            ]
+            try:
+                _write_text_atomic(
+                    fish_conf, "\n".join(new_fish_lines) + "\n", refuse_symlink=True
+                )
+                fixed.append(
+                    f"Created {fish_conf} with all 7 probe timeouts and {desired_fish_launcher_line}"
+                )
+            except OSError as exc:
+                if status == "PASS":
+                    status = "WARN"
+                details.append(f"Could not create {fish_conf}: {exc}")
+        else:
+            if status == "PASS":
+                status = "WARN"
+            details.append(
+                f"Missing {fish_conf} (expected all 7 T3CODE_*_TIMEOUT_MS overrides and {desired_fish_launcher_line}; run: t3-verify --fix)"
+            )
+    elif not fish_conf.is_file():
+        if status == "PASS":
+            status = "WARN"
+        details.append(f"Non-regular path (expected regular file): {fish_conf}")
+    else:
+        try:
+            fish_lines = fish_conf.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError as exc:
+            if status == "PASS":
+                status = "WARN"
+            details.append(f"Could not read {fish_conf}: {exc}")
+        else:
+            fish_probe_matches: dict[str, list[tuple[int, str]]] = {
+                k: [] for k in ALL_PROBE_ENV_KEYS
+            }
+            fish_launcher_matches: list[tuple[int, str]] = []
+            fish_stale_indices: list[tuple[int, str]] = []
+            fish_noncanonical_lines: list[tuple[int, str]] = []
+            header_fish_comments: list[str] = []
+            in_fish_header = True
+            for idx, raw in enumerate(fish_lines):
+                stripped = raw.strip()
+                if not stripped:
+                    continue
+                if stripped.startswith("#"):
+                    if in_fish_header and not stripped.endswith("\\"):
+                        header_fish_comments.append(raw)
+                    continue
+                in_fish_header = False
+                cm = _FISH_CANONICAL_SET_RE.fullmatch(stripped)
+                if cm is None:
+                    fish_noncanonical_lines.append((idx, stripped))
+                    continue
+                fk, fv = cm.group(1), cm.group(2)
+                if fk in fish_probe_matches:
+                    fish_probe_matches[fk].append((idx, fv))
+                elif fk == "T3CODE_DESKTOP_LAUNCHER_PATH":
+                    fish_launcher_matches.append((idx, fv))
+                else:
+                    fish_stale_indices.append((idx, fk))
+
+            fish_issues: list[str] = []
+            if fish_noncanonical_lines:
+                fish_issues.append(
+                    f"non-canonical/conflicting line(s): {fish_noncanonical_lines[0][1][:80]}"
+                )
+            missing_fish_keys: list[str] = []
+            bad_fish_keys: list[str] = []
+            dup_fish_keys: list[str] = []
+            for k in ALL_PROBE_ENV_KEYS:
+                matches = fish_probe_matches[k]
+                if not matches:
+                    missing_fish_keys.append(k)
+                elif len(matches) > 1:
+                    dup_fish_keys.append(k)
+                else:
+                    fv = matches[0][1]
+                    if not _is_valid_probe_timeout_ms(fv) or fv != canonical_probe_map[k]:
+                        bad_fish_keys.append(f"{k}={fv} (expected {canonical_probe_map[k]})")
+            if missing_fish_keys:
+                fish_issues.append(
+                    f"missing {len(missing_fish_keys)}/7 probe key(s): {', '.join(missing_fish_keys)}"
+                )
+            if bad_fish_keys:
+                fish_issues.append(f"invalid/drifted timeout(s): {', '.join(bad_fish_keys)}")
+            if dup_fish_keys:
+                fish_issues.append(f"duplicate key(s): {', '.join(dup_fish_keys)}")
+            if fish_stale_indices:
+                fish_issues.append(f"stale key(s): {', '.join(k for _, k in fish_stale_indices)}")
+            if not (
+                len(fish_launcher_matches) == 1
+                and fish_launcher_matches[0][1] == expected_launcher_str
+            ):
+                fish_issues.append(f"missing/drifted {desired_fish_launcher_line}")
+
+            if fish_issues:
+                if do_fix and fish_conf.is_symlink():
+                    if status == "PASS":
+                        status = "WARN"
+                    details.append(
+                        f"Refusing to overwrite symlinked {fish_conf} ({'; '.join(fish_issues)})"
+                    )
+                elif do_fix and expected_launcher.is_file():
+                    if not header_fish_comments:
+                        header_fish_comments = [
+                            "# Extend T3 Code cold-start provider probe deadlines on SATA HDD."
+                        ]
+                    new_fish_lines = [
+                        *header_fish_comments,
+                        *(f"set -gx {k} {canonical_probe_map[k]}" for k in ALL_PROBE_ENV_KEYS),
+                        desired_fish_launcher_line,
+                    ]
+                    try:
+                        _write_text_atomic(
+                            fish_conf, "\n".join(new_fish_lines) + "\n", refuse_symlink=True
+                        )
+                        fixed.append(
+                            f"Updated {fish_conf} with all 7 probe timeouts and {desired_fish_launcher_line}"
+                        )
+                    except OSError as exc:
+                        if status == "PASS":
+                            status = "WARN"
+                        details.append(f"Could not update {fish_conf}: {exc}")
+                else:
+                    if status == "PASS":
+                        status = "WARN"
+                    details.append(
+                        f"{fish_conf} needs cleanup ({'; '.join(fish_issues)}; run: t3-verify --fix)"
+                    )
+
+    probe_pairs = [(k, canonical_probe_map[k]) for k in ALL_PROBE_ENV_KEYS]
+    full_env_pairs = [*probe_pairs, ("T3CODE_DESKTOP_LAUNCHER_PATH", expected_launcher_str)]
+    full_env_prefix = f"env {' '.join(f'{k}={v}' for k, v in full_env_pairs)} "
+    systemd_has_required_envs = (
+        systemd_user_has_probe_envs(full_env_pairs)
+        if url_desktop.is_file()
+        else False
     )
     for desktop_file, require_abs_launcher in (
         (url_desktop, True),
         (main_desktop, False),
     ):
+        if desktop_file.is_symlink() and not desktop_file.exists():
+            if status == "PASS":
+                status = "WARN"
+            details.append(f"Dangling symlink: {desktop_file}")
+            continue
+        if not desktop_file.exists():
+            continue
         if not desktop_file.is_file():
+            if status == "PASS":
+                status = "WARN"
+            details.append(f"Non-regular path (expected regular file): {desktop_file}")
             continue
         try:
             desktop_lines = desktop_file.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -3175,41 +4133,155 @@ def check_integrations(do_fix: bool, pkg_name: str | None = None) -> CheckResult
                 status = "WARN"
             details.append(f"Could not read {desktop_file}: {exc}")
             continue
-        exec_idx = next((i for i, ln in enumerate(desktop_lines) if ln.startswith("Exec=")), None)
-        if exec_idx is None:
+
+        section_headers: list[tuple[int, str]] = []
+        for idx, ln in enumerate(desktop_lines):
+            sm = _DESKTOP_SECTION_RE.match(ln)
+            if sm is not None:
+                section_headers.append((idx, sm.group(1)))
+        de_headers = [idx for idx, sname in section_headers if sname == "Desktop Entry"]
+        if len(de_headers) != 1:
+            if status == "PASS":
+                status = "WARN"
+            sec_reason = (
+                "missing [Desktop Entry] section"
+                if len(de_headers) == 0
+                else f"duplicate [Desktop Entry] sections ({len(de_headers)})"
+            )
+            details.append(f"{desktop_file} malformed ({sec_reason})")
             continue
-        cur_exec = desktop_lines[exec_idx]
-        launcher_ref = expected_launcher if require_abs_launcher else expected_launcher.name
-        desired_exec = f"Exec={env_prefix}{expected_launcher if require_abs_launcher else expected_launcher.name} %U"
-        bypass_opt = "/opt/t3code" in cur_exec and str(expected_launcher) not in cur_exec
-        missing_launcher = (
-            str(expected_launcher) not in cur_exec
-            if require_abs_launcher
-            else (str(expected_launcher) not in cur_exec and expected_launcher.name not in cur_exec)
+        de_start = de_headers[0]
+        de_end = next(
+            (idx for idx, _ in section_headers if idx > de_start),
+            len(desktop_lines),
         )
-        missing_probe_env = any(f"{k}=" not in cur_exec for k, _ in probe_pairs)
-        extra_stale_env = [
-            m.group(1)
-            for m in re.finditer(r"\b(T3CODE_[A-Z0-9_]+_TIMEOUT_MS)=", cur_exec)
-            if m.group(1) not in ALL_PROBE_ENV_KEYS
-        ]
-        if bypass_opt or missing_launcher or missing_probe_env or extra_stale_env:
-            if do_fix and expected_launcher.is_file():
-                new_lines = list(desktop_lines)
-                new_lines[exec_idx] = desired_exec
-                _write_text_atomic(desktop_file, "\n".join(new_lines) + "\n")
-                fixed.append(f"Updated {desktop_file} {desired_exec}")
+
+        exec_entries: list[tuple[int, str, str]] = []
+        try_exec_entries: list[tuple[int, str, str]] = []
+        for idx in range(de_start + 1, de_end):
+            ln = desktop_lines[idx]
+            stripped = ln.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            em = _DESKTOP_EXEC_LINE_RE.match(ln)
+            if em is not None:
+                exec_entries.append((idx, ln, em.group(1)))
+                continue
+            tm = _DESKTOP_TRYEXEC_LINE_RE.match(ln)
+            if tm is not None:
+                try_exec_entries.append((idx, ln, tm.group(1)))
+
+        reasons: list[str] = []
+        fix_summaries: list[str] = []
+        replacements: dict[int, str] = {}
+        drop_indices: set[int] = set()
+        insert_exec_after_header = False
+
+        if require_abs_launcher:
+            desired_exec = (
+                f"Exec={expected_launcher_str} %U"
+                if systemd_has_required_envs
+                else f"Exec={full_env_prefix}{expected_launcher_str} %U"
+            )
+        else:
+            desired_exec = f"Exec={full_env_prefix}{expected_launcher.name} %U"
+
+        if len(exec_entries) == 0:
+            insert_exec_after_header = True
+            reasons.append("missing Exec= in [Desktop Entry]")
+            fix_summaries.append(desired_exec)
+        elif len(exec_entries) > 1:
+            replacements[exec_entries[0][0]] = desired_exec
+            drop_indices.update(idx for idx, _, _ in exec_entries[1:])
+            reasons.append(f"duplicate Exec= entries ({len(exec_entries)}) in [Desktop Entry]")
+            fix_summaries.append(desired_exec)
+        else:
+            exec_idx, raw_exec_ln, raw_exec_val = exec_entries[0]
+            require_env_wrapper = (
+                not systemd_has_required_envs if require_abs_launcher else True
+            )
+            exec_err = _validate_desktop_exec(
+                f"Exec={raw_exec_val.strip()}",
+                expected_launcher=expected_launcher,
+                require_abs_launcher=require_abs_launcher,
+                probe_pairs=probe_pairs,
+                require_env_wrapper=require_env_wrapper,
+            )
+            if exec_err is not None:
+                replacements[exec_idx] = desired_exec
+                reasons.append(f"Exec= ({raw_exec_ln}, {exec_err})")
+                fix_summaries.append(desired_exec)
+
+        desired_try_exec = (
+            f"TryExec={expected_launcher_str if require_abs_launcher else expected_launcher.name}"
+        )
+        valid_try_exec = (
+            (expected_launcher_str,)
+            if require_abs_launcher
+            else (expected_launcher.name, expected_launcher_str)
+        )
+        insert_try_exec_after_header = False
+        if len(try_exec_entries) == 0:
+            if not require_abs_launcher:
+                insert_try_exec_after_header = True
+                reasons.append(f"missing {desired_try_exec} in [Desktop Entry]")
+                fix_summaries.append(desired_try_exec)
+        elif len(try_exec_entries) > 1:
+            replacements[try_exec_entries[0][0]] = desired_try_exec
+            drop_indices.update(idx for idx, _, _ in try_exec_entries[1:])
+            reasons.append(
+                f"duplicate TryExec= entries ({len(try_exec_entries)}) in [Desktop Entry]"
+            )
+            fix_summaries.append(desired_try_exec)
+        elif len(try_exec_entries) == 1:
+            try_idx, _raw_try_ln, raw_try_val = try_exec_entries[0]
+            cur_try_exec = raw_try_val.strip()
+            if cur_try_exec not in valid_try_exec:
+                replacements[try_idx] = desired_try_exec
+                reasons.append(
+                    f"TryExec={cur_try_exec} (expected {expected_launcher_str if require_abs_launcher else expected_launcher.name})"
+                )
+                fix_summaries.append(desired_try_exec)
+
+        if reasons:
+            if do_fix and desktop_file.is_symlink():
+                if status == "PASS":
+                    status = "WARN"
+                details.append(
+                    f"Refusing to overwrite symlinked {desktop_file} ({'; '.join(reasons)})"
+                )
+            elif do_fix and expected_launcher.is_file():
+                rebuilt: list[str] = []
+                for idx, ln in enumerate(desktop_lines):
+                    if idx in drop_indices:
+                        continue
+                    rebuilt.append(replacements.get(idx, ln))
+                    if idx == de_start:
+                        if insert_exec_after_header:
+                            rebuilt.append(desired_exec)
+                        if insert_try_exec_after_header:
+                            rebuilt.append(desired_try_exec)
+                try:
+                    _write_text_atomic(
+                        desktop_file, "\n".join(rebuilt) + "\n", refuse_symlink=True
+                    )
+                    fixed.append(f"Updated {desktop_file} {' / '.join(fix_summaries)}")
+                except OSError as exc:
+                    if status == "PASS":
+                        status = "WARN"
+                    details.append(f"Could not update {desktop_file}: {exc}")
             else:
                 if status == "PASS":
                     status = "WARN"
-                if bypass_opt or missing_launcher:
-                    reason = f"bypasses {launcher_ref} & APPDIR"
-                elif extra_stale_env:
-                    reason = f"stale timeout env var(s): {', '.join(extra_stale_env)}"
-                else:
-                    reason = "missing T3CODE_*_TIMEOUT_MS probe env wrapper"
+                reload_hint = ""
+                if (
+                    require_abs_launcher
+                    and not systemd_has_required_envs
+                    and any("T3CODE_DESKTOP_LAUNCHER_PATH" in r for r in reasons)
+                ):
+                    reload_hint = f"; or export to live systemd session: systemctl --user set-environment T3CODE_DESKTOP_LAUNCHER_PATH={expected_launcher_str}"
                 details.append(
-                    f"{desktop_file} Exec= needs cleanup ({cur_exec}, {reason}; run: t3-verify --fix)"
+                    f"{desktop_file} needs cleanup ({'; '.join(reasons)}; run: t3-verify --fix{reload_hint})"
                 )
 
     summary = "T3 Antigravity & 5-harness self-improvement wiring intact"
@@ -4071,7 +5143,7 @@ def main() -> int:
     try:
         if args.on_update:
             # If triggered by pacman extracting app.asar, wait for the pacman transaction to finish.
-            pac_lock = Path("/var/lib/pacman/db.lck")
+            pac_lock = PACMAN_DB_LOCK
             waited = 0
             while pac_lock.exists() and waited < 30:
                 time.sleep(1)
@@ -4085,9 +5157,6 @@ def main() -> int:
         runtime = get_server_runtime()
         server_ver = (runtime or {}).get("serverVersion")
         started_at = (runtime or {}).get("startedAt")
-
-        patches_status = fetch_patches_status()
-        applied_patches = extract_applied_patch_ids(patches_status[1])
 
         if args.on_update:
             # Defer automatic verification until the updated T3 Code server is actually running.
@@ -4122,7 +5191,7 @@ def main() -> int:
             if args.wait_startup is None:
                 max_probe_s = max(
                     read_server_probe_timeout_s(
-                        runtime, p, 30.0, applied_patches=applied_patches, probe_kind="health"
+                        runtime, p, 30.0, applied_patches=None, probe_kind="health"
                     )
                     for p in CORE_PROVIDERS
                 )
@@ -4130,6 +5199,9 @@ def main() -> int:
             else:
                 wait_s = args.wait_startup
             runtime = maybe_wait_for_startup(runtime, wait_s)
+            pkgs = get_installed_packages()
+            pkg_name, raw_ver = next(iter(pkgs.items())) if len(pkgs) == 1 else (None, None)
+            pkg_ver = normalize_pkg_version(raw_ver) if raw_ver else None
             server_ver = (runtime or {}).get("serverVersion")
             started_at = (runtime or {}).get("startedAt")
             if (
@@ -4140,7 +5212,13 @@ def main() -> int:
                 return 0
         elif args.wait_startup:
             runtime = maybe_wait_for_startup(runtime, args.wait_startup)
+            pkgs = get_installed_packages()
+            pkg_name, raw_ver = next(iter(pkgs.items())) if len(pkgs) == 1 else (None, None)
+            pkg_ver = normalize_pkg_version(raw_ver) if raw_ver else None
+            server_ver = (runtime or {}).get("serverVersion")
+            started_at = (runtime or {}).get("startedAt")
 
+        patches_status = fetch_patches_status()
         server_alive = is_server_running(runtime)
         results: list[CheckResult] = []
         pkg_res, pkg_name, pkg_ver = check_package()
@@ -4149,6 +5227,18 @@ def main() -> int:
         server_res = check_server(runtime, pkg_ver, pkg_name=pkg_name, raw_ver=raw_ver)
         results.append(server_res)
         server_healthy = server_res.status != "FAIL"
+        # Do not credit newly installed on-disk patches to a stopped, version-mismatched,
+        # or predating server process when computing provider/trace cold-start windows.
+        server_matches_pkg = (
+            server_alive
+            and bool(pkg_ver and server_ver and server_ver == pkg_ver)
+            and not is_server_predating_package(runtime, pkg_name, raw_ver)
+        )
+        applied_patches = (
+            extract_applied_patch_ids(patches_status[1])
+            if server_matches_pkg
+            else None
+        )
         results.append(check_database(server_alive=server_alive))
         results.append(check_settings())
         results.append(check_providers(runtime, server_alive=server_alive, applied_patches=applied_patches))

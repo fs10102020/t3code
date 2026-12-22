@@ -18,6 +18,7 @@ import {
   redactBuildConfig,
   scrubPublicConfigEnv,
   stripJsComments,
+  UNRESOLVED_DEFINE_RE,
 } from "./extract-build-config.mjs";
 import { loadAsar } from "./resolve-asar.mjs";
 
@@ -240,7 +241,9 @@ if (
   throw new Error(`Built ${mainCjsPath} is missing expected connectConfig clerkJwtTemplate`);
 }
 
-const leakedDefines = builtTxt.match(/\b__T3CODE_(?:BUILD|TELEMETRY)_[A-Z0-9_]+__\b/g);
+const leakedDefines = builtTxt.match(
+  new RegExp(UNRESOLVED_DEFINE_RE.source, UNRESOLVED_DEFINE_RE.flags),
+);
 if (leakedDefines) {
   throw new Error(
     `Built ${mainCjsPath} contains unresolved build define(s): ${[...new Set(leakedDefines)].join(", ")}`,

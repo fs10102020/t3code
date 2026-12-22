@@ -81,7 +81,7 @@ index db1e296e01..ff2194af72 100644
          appendTruncationMarker: true,
        }),
 diff --git a/packages/source-control-github/src/server/GitHubCredentials.ts b/packages/source-control-github/src/server/GitHubCredentials.ts
-index 41203126cb..56f308adae 100644
+index 09ff139c60..ab4c6679d5 100644
 --- a/packages/source-control-github/src/server/GitHubCredentials.ts
 +++ b/packages/source-control-github/src/server/GitHubCredentials.ts
 @@ -1,3 +1,4 @@
@@ -89,7 +89,7 @@ index 41203126cb..56f308adae 100644
  import { normalizeHost } from "@t3tools/source-control-core/server/pullRequestUtils";
  import * as Cache from "effect/Cache";
  import * as Context from "effect/Context";
-@@ -221,7 +222,7 @@ export const make = Effect.gen(function* () {
+@@ -232,7 +233,7 @@ export const make = Effect.gen(function* () {
            GH_ENTERPRISE_TOKEN: "",
            GITHUB_ENTERPRISE_TOKEN: "",
          },
@@ -98,7 +98,7 @@ index 41203126cb..56f308adae 100644
          concurrency: GH_PROCESS_CONCURRENCY,
        })
        .pipe(
-@@ -253,7 +254,7 @@ export const make = Effect.gen(function* () {
+@@ -264,7 +265,7 @@ export const make = Effect.gen(function* () {
          args: ["config", "get", "user", "--host", host],
          cwd: workingDirectory,
          env: { GH_DEBUG: "", GH_PROMPT_DISABLED: "1" },
@@ -136,10 +136,10 @@ index 03e1ba0860..98b68069b7 100644
        .pipe(
 diff --git a/packages/source-control-github/src/server/gitHubColdStart.local.test.ts b/packages/source-control-github/src/server/gitHubColdStart.local.test.ts
 new file mode 100644
-index 0000000000..f198556dbf
+index 0000000000..757d1f3c2a
 --- /dev/null
 +++ b/packages/source-control-github/src/server/gitHubColdStart.local.test.ts
-@@ -0,0 +1,259 @@
+@@ -0,0 +1,339 @@
 +import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 +import { afterEach, assert, beforeEach, describe, expect, it, vi } from "@effect/vitest";
 +import { DEFAULT_SERVER_SETTINGS, SourceControlProviderKind } from "@t3tools/contracts";
@@ -148,6 +148,7 @@ index 0000000000..f198556dbf
 +import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 +import {
 +  probeSourceControlProvider,
++  refineUnknownRemoteProvider,
 +  resolveSourceControlProbeTimeoutMs,
 +  type SourceControlCliDiscoverySpec,
 +} from "@t3tools/source-control-core/server/discovery";
@@ -157,6 +158,7 @@ index 0000000000..f198556dbf
 +import * as FileSystem from "effect/FileSystem";
 +import * as Layer from "effect/Layer";
 +import * as Option from "effect/Option";
++import * as Redacted from "effect/Redacted";
 +import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 +import { ChildProcessSpawner } from "effect/process";
 +
@@ -321,6 +323,81 @@ index 0000000000..f198556dbf
 +  );
 +
 +  it.effect.each([
++    { label: "default", env: {}, expectedTimeoutMs: 5_000 },
++    {
++      label: "extended",
++      env: { T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS: "60000" },
++      expectedTimeoutMs: 60_000,
++    },
++    {
++      label: "non-shortening",
++      env: { T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS: "2000" },
++      expectedTimeoutMs: 5_000,
++    },
++  ] as const)(
++    "propagates uncapped T3CODE_SOURCE_CONTROL_PROBE_TIMEOUT_MS to unknown-remote refinement probes ($label)",
++    ({ env, expectedTimeoutMs }) =>
++      Effect.gen(function* () {
++        const recorded: Array<{
++          readonly operation: string;
++          readonly timeoutMs: number | undefined;
++        }> = [];
++        const claimed = {
++          kind: SourceControlProviderKind.make("github"),
++          name: "GitHub Self-Hosted",
++          baseUrl: "https://code.example.test",
++        };
++        const spec: SourceControlCliDiscoverySpec = {
++          type: "cli",
++          kind: SourceControlProviderKind.make("github"),
++          label: "GitHub",
++          installHint: "install gh",
++          executable: "gh",
++          versionArgs: ["--version"],
++          authArgs: ["auth", "status"],
++          parseAuth: () => ({
++            status: "authenticated",
++            account: Option.none(),
++            host: Option.none(),
++            detail: Option.none(),
++          }),
++          refineUnknownRemote: () => claimed,
++        };
++        const process: SourceControlHost.SourceControlHost["Service"]["process"] = {
++          run: (input) =>
++            Effect.sync(() => {
++              recorded.push({ operation: input.operation, timeoutMs: input.timeoutMs });
++              return TestSourceControlHost.processOutput("Logged in to code.example.test\n");
++            }),
++        };
++        const verdict = yield* refineUnknownRemoteProvider({
++          specs: [spec],
++          process,
++          cwd: "/repo",
++          context: {
++            provider: {
++              kind: SourceControlProviderKind.make("unknown"),
++              name: "Unknown",
++              baseUrl: "https://code.example.test",
++            },
++            remoteName: "origin",
++            remoteUrl: "git@code.example.test:team/project.git",
++          },
++        }).pipe(
++          Effect.provideService(HostProcess.Environment, env),
++          Effect.provideService(SpawnExecutableResolution, () => "/usr/bin/gh"),
++        );
++        expect(verdict).toEqual({ provider: claimed, settled: true });
++        expect(recorded).toEqual([
++          {
++            operation: "source-control.discovery.refine-unknown-remote",
++            timeoutMs: expectedTimeoutMs,
++          },
++        ]);
++      }),
++  );
++
++  it.effect.each([
 +    {
 +      label: "default",
 +      environment: {},
@@ -345,10 +422,13 @@ index 0000000000..f198556dbf
 +      const { layer, timeouts } = credentialsHarness(environment);
 +      return Effect.gen(function* () {
 +        const credentials = yield* GitHubCredentials.GitHubCredentials;
-+        yield* credentials.get("github.com");
++        const credential = yield* credentials.get("github.com");
++        expect(Redacted.value(credential.token)).toBe("active-token");
++        expect(credential.account).toBe("personal");
 +        expect(timeouts).toEqual([
 +          { operation: "GitHubCredentials.activeAccount", timeoutMs: expectedActiveTimeoutMs },
 +          { operation: "GitHubCredentials.get", timeoutMs: expectedGetTimeoutMs },
++          { operation: "GitHubCredentials.activeAccount", timeoutMs: expectedActiveTimeoutMs },
 +        ]);
 +      }).pipe(Effect.provide(layer));
 +    },

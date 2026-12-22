@@ -3,12 +3,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import importlib.machinery
 import importlib.util
 import io
 import json
 import os
+import shutil
+import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -2275,6 +2279,1030 @@ class TestCheckTraces(unittest.TestCase):
         self.assertIn("3 non-success/warning span(s)", res_badp.summary, f"Unexpected: {res_badp}")
         self.assertFalse(any("OpenCode note:" in d for d in res_badp.details))
 
+    def test_cold_start_github_credentials_from_active_timeout_recovery_and_fail_closed(self) -> None:
+        get_to = "VcsProcessTimeoutError: VCS process timed out in GitHubCredentials.get: gh (/home/frontstreet) after 10000ms"
+        gh_msg = "GitHubCliTimeoutError: The GitHub CLI did not hand over a credential for github.com within 10 seconds."
+
+        # 1. Positive (#51986 stack): VcsProcess.run -> GitHubCredentials.fromActive -> lookup -> get -> caller cascade
+        #    with later clean GitHubCredentials.get Success -> PASS + recovered note.
+        self._write_trace(
+            "server.trace.ndjson",
+            [
+                _make_span("VcsProcess.run", tag="Failure", cause=get_to, trace_id="tid-fa-ok", span_id="v1", parent_span_id="fa1", end_ns=self._ns(20.0)),
+                _make_span("GitHubCredentials.fromActive", tag="Failure", cause=gh_msg, trace_id="tid-fa-ok", span_id="fa1", parent_span_id="lk1", end_ns=self._ns(20.05)),
+                _make_span("GitHubCredentials.lookup", tag="Failure", cause=gh_msg, trace_id="tid-fa-ok", span_id="lk1", parent_span_id="get1", end_ns=self._ns(20.1)),
+                _make_span("GitHubCredentials.get", tag="Failure", cause=gh_msg, trace_id="tid-fa-ok", span_id="get1", parent_span_id="pr1", end_ns=self._ns(20.15)),
+                _make_span("PullRequestService.withRoutingCredential", tag="Failure", cause="GitHubFailure:", trace_id="tid-fa-ok", span_id="pr1", parent_span_id=None, end_ns=self._ns(20.2)),
+                _make_span("GitHubCredentials.get", tag="Success", trace_id="tid-fa-rec", span_id="ok1", end_ns=self._ns(90.0)),
+            ],
+        )
+        res_ok = self._run_check_traces()
+        self.assertEqual(res_ok.status, "PASS", f"Expected PASS, got {res_ok}")
+        self.assertTrue(
+            any("5 GitHubCredentials.get timeout span(s) subsequently recovered" in d for d in res_ok.details),
+            f"Unexpected details: {res_ok.details}",
+        )
+
+        # 2. Negative: Unrecovered fromActive timeout + same-trace GitHubCredentials.get Success
+        #    MUST be tainted by _is_github_creds_failure -> WARN.
+        self._write_trace(
+            "server.trace.ndjson",
+            [
+                _make_span("GitHubCredentials.fromActive", tag="Failure", cause=gh_msg, trace_id="tid-fa-norec", span_id="fa-nr", end_ns=self._ns(20.0)),
+                _make_span("GitHubCredentials.get", tag="Success", trace_id="tid-fa-norec", span_id="same-ok", end_ns=self._ns(25.0)),
+            ],
+        )
+        res_norec = self._run_check_traces()
+        self.assertEqual(res_norec.status, "WARN")
+        self.assertIn("1 non-success/warning span(s)", res_norec.summary, f"Unexpected: {res_norec}")
+        self.assertFalse(any("subsequently recovered" in d for d in res_norec.details))
+
+        # 3. Negative: Post-cold-start fromActive timeout (even with later recovery) -> WARN.
+        self._write_trace(
+            "server.trace.ndjson",
+            [
+                _make_span("GitHubCredentials.fromActive", tag="Failure", cause=gh_msg, trace_id="tid-fa-late", span_id="fa-late", end_ns=self._ns(120.0)),
+                _make_span("GitHubCredentials.get", tag="Success", trace_id="tid-fa-late-rec", span_id="ok-late", end_ns=self._ns(200.0)),
+            ],
+        )
+        res_late = self._run_check_traces(max_probe_s=60.0)
+        self.assertEqual(res_late.status, "WARN")
+        self.assertIn("1 non-success/warning span(s)", res_late.summary, f"Unexpected: {res_late}")
+
+        # 4. Negative: Non-timeout fromActive failure (GitHubNotSignedInError / bare GitHubFailure)
+        #    even with child VcsProcess.run timeout and later clean recovery -> MUST NOT suppress fromActive or ancestors!
+        self._write_trace(
+            "server.trace.ndjson",
+            [
+                _make_span("VcsProcess.run", tag="Failure", cause=get_to, trace_id="tid-fa-nsi", span_id="v-nsi", parent_span_id="fa-nsi", end_ns=self._ns(20.0)),
+                _make_span("GitHubCredentials.fromActive", tag="Failure", cause="GitHubNotSignedInError: not signed in", trace_id="tid-fa-nsi", span_id="fa-nsi", parent_span_id="lk-nsi", end_ns=self._ns(20.1)),
+                _make_span("GitHubCredentials.lookup", tag="Failure", cause="GitHubNotSignedInError: not signed in", trace_id="tid-fa-nsi", span_id="lk-nsi", parent_span_id=None, end_ns=self._ns(20.2)),
+                _make_span("GitHubCredentials.fromActive", tag="Failure", cause="GitHubFailure:", trace_id="tid-fa-bare", span_id="fa-bare", end_ns=self._ns(21.0)),
+                _make_span("GitHubCredentials.get", tag="Success", trace_id="tid-fa-rec2", span_id="ok2", end_ns=self._ns(90.0)),
+            ],
+        )
+        res_neg = self._run_check_traces()
+        self.assertEqual(res_neg.status, "WARN")
+        # Only VcsProcess.run timeout is suppressed; fromActive (NotSignedIn), lookup (NotSignedIn), fromActive (bare) all WARN.
+        self.assertIn("3 non-success/warning span(s)", res_neg.summary, f"Unexpected: {res_neg}")
+        joined = "\n".join(res_neg.details)
+        self.assertIn("Failure GitHubCredentials.fromActive", joined)
+        self.assertIn("Failure GitHubCredentials.lookup", joined)
+
+    def test_cold_start_auth_session_499_interrupt_tree_recovery_and_fail_closed(self) -> None:
+        clean_cause = "InterruptError: All fibers interrupted without error\n    at sqlite"
+        valid_attrs = {
+            "http.request.method": "GET",
+            "url.path": "/api/auth/session",
+            "http.route": "/api/auth/session",
+            "http.response.status_code": 499,
+        }
+
+        def _auth_tree(
+            tid: str,
+            offset_s: float,
+            *,
+            attrs: dict[str, Any] | None = None,
+            root_cause: str = clean_cause,
+            child_cause: str = clean_cause,
+            extra_spans: list[str] | None = None,
+        ) -> list[str]:
+            spans = [
+                _make_span("sqlite", tag="Interrupted", cause=child_cause, trace_id=tid, span_id="s-sql", parent_span_id="s-ver", end_ns=self._ns(offset_s)),
+                _make_span("SessionStore.verify", tag="Interrupted", cause=child_cause, trace_id=tid, span_id="s-ver", parent_span_id="s-get", end_ns=self._ns(offset_s + 0.001)),
+                _make_span("EnvironmentAuth.getSessionState", tag="Interrupted", cause=child_cause, trace_id=tid, span_id="s-get", parent_span_id="s-sess", end_ns=self._ns(offset_s + 0.002)),
+                _make_span("environment.auth.session", tag="Interrupted", cause=child_cause, trace_id=tid, span_id="s-sess", parent_span_id="s-http", end_ns=self._ns(offset_s + 0.003)),
+                # Non-empty parentSpanId propagated from renderer OTLP traceparent (live observed pattern).
+                _make_span("GET", tag="Interrupted", cause=root_cause, trace_id=tid, span_id="s-http", parent_span_id="db1923bf2567dcf8", end_ns=self._ns(offset_s + 0.004), attributes=valid_attrs if attrs is None else attrs),
+            ]
+            if extra_spans:
+                spans.extend(extra_spans)
+            return spans
+
+        # 1. Positive (across rotated .1 + active server.trace.ndjson): exact 5-span cold-start 499 tree
+        #    with non-empty renderer parentSpanId + same-trace post-abort clean environment.auth.session Success
+        #    on a sibling HTTP attempt (fetchEnvironmentSessionState retry shares traceId) -> PASS + note.
+        tree_lines = _auth_tree("tid-auth-ok", 30.25)
+        self._write_trace("server.trace.ndjson.1", tree_lines[:3], mtime_offset_s=31.0)
+        self._write_trace(
+            "server.trace.ndjson",
+            [
+                *tree_lines[3:],
+                _make_span(
+                    "environment.auth.session",
+                    tag="Success",
+                    trace_id="tid-auth-ok",
+                    span_id="ok-sess",
+                    parent_span_id="s-http-retry-2",
+                    end_ns=self._ns(30.93),
+                    duration_ms=675.0,
+                ),
+            ],
+            mtime_offset_s=35.0,
+        )
+        res_ok = self._run_check_traces(max_probe_s=60.0)
+        self.assertEqual(res_ok.status, "PASS", f"Expected PASS, got {res_ok}")
+        self.assertTrue(
+            any("Cold-start note: 5 GET /api/auth/session 499 interrupt span(s) subsequently recovered" in d for d in res_ok.details),
+            f"Unexpected details: {res_ok.details}",
+        )
+        (self.logs_dir / "server.trace.ndjson.1").unlink()
+
+        # 1b. Positive boundary: recovery starting at exact cold_end_ns + 65s (75 + 65 = 140.0s) -> PASS.
+        self._write_trace(
+            "server.trace.ndjson",
+            [
+                *_auth_tree("tid-auth-edge", 30.25),
+                _make_span(
+                    "environment.auth.session",
+                    tag="Success",
+                    trace_id="tid-auth-edge",
+                    span_id="ok-edge",
+                    parent_span_id="s-http-retry-edge",
+                    end_ns=self._ns(140.05),
+                    duration_ms=50.0,
+                ),
+            ],
+        )
+        res_rec_edge = self._run_check_traces(max_probe_s=60.0)
+        self.assertEqual(res_rec_edge.status, "PASS", f"Expected PASS at exact cold_end_ns+65s, got {res_rec_edge}")
+
+        # 2. Negative: Unrecovered (no subsequent environment.auth.session Success) -> all 5 WARN.
+        self._write_trace("server.trace.ndjson", _auth_tree("tid-auth-norec", 30.25))
+        res_norec = self._run_check_traces()
+        self.assertEqual(res_norec.status, "WARN")
+        self.assertIn("5 non-success/warning span(s)", res_norec.summary, f"Unexpected: {res_norec}")
+
+        # 2b. Negative: Later environment.auth.session Success in a DIFFERENT traceId (unrelated client)
+        #     MUST NOT suppress an unrecovered 499 in another trace -> all 5 WARN.
+        self._write_trace(
+            "server.trace.ndjson",
+            [
+                *_auth_tree("tid-auth-other-1", 30.25),
+                _make_span("environment.auth.session", tag="Success", trace_id="tid-auth-other-2", span_id="ok-other", parent_span_id="other-http", end_ns=self._ns(30.93)),
+            ],
+        )
+        res_diff_tid = self._run_check_traces()
+        self.assertEqual(res_diff_tid.status, "WARN")
+        self.assertIn("5 non-success/warning span(s)", res_diff_tid.summary, f"Unexpected: {res_diff_tid}")
+
+        # 2c. Negative: Same-trace Success that is a DIRECT CHILD or MULTI-HOP DESCENDANT of the 499 root
+        #     (including through a fast-pathed Success intermediate span, same file or rotated .1)
+        #     MUST NOT self-recover -> all 5 WARN.
+        for label, psid in (("direct-child", "s-http"), ("multi-hop-descendant", "s-sess")):
+            self._write_trace(
+                "server.trace.ndjson",
+                [
+                    *_auth_tree(f"tid-self-{label}", 30.25),
+                    _make_span(
+                        "environment.auth.session",
+                        tag="Success",
+                        trace_id=f"tid-self-{label}",
+                        span_id="ok-desc",
+                        parent_span_id=psid,
+                        end_ns=self._ns(30.93),
+                        duration_ms=50.0,
+                    ),
+                ],
+            )
+            res_desc = self._run_check_traces()
+            self.assertEqual(res_desc.status, "WARN", f"Expected WARN for {label} self-recovery, got {res_desc}")
+            self.assertIn("5 non-success/warning span(s)", res_desc.summary)
+
+        # 2c-ii. Negative: 499 root -> fast-pathed Success intermediate -> environment.auth.session Success
+        #        (both same file and split across rotated .1 -> active) MUST NOT self-recover -> all 5 WARN.
+        mid_span_same = _make_span(
+            "Middleware.wrap",
+            tag="Success",
+            trace_id="tid-self-mid-same",
+            span_id="s-mid",
+            parent_span_id="s-http",
+            end_ns=self._ns(30.95),
+            duration_ms=680.0,
+        )
+        ok_under_mid_same = _make_span(
+            "environment.auth.session",
+            tag="Success",
+            trace_id="tid-self-mid-same",
+            span_id="ok-under-mid",
+            parent_span_id="s-mid",
+            end_ns=self._ns(30.93),
+            duration_ms=50.0,
+        )
+        self._write_trace(
+            "server.trace.ndjson",
+            [*_auth_tree("tid-self-mid-same", 30.25), mid_span_same, ok_under_mid_same],
+        )
+        res_mid_same = self._run_check_traces()
+        self.assertEqual(res_mid_same.status, "WARN", f"Success-intermediate descendant must WARN, got {res_mid_same}")
+        self.assertIn("5 non-success/warning span(s)", res_mid_same.summary)
+
+        mid_span_rot = _make_span(
+            "Middleware.wrap",
+            tag="Success",
+            trace_id="tid-self-mid-rot",
+            span_id="s-mid-rot",
+            parent_span_id="s-http",
+            end_ns=self._ns(30.95),
+            duration_ms=680.0,
+        )
+        ok_under_mid_rot = _make_span(
+            "environment.auth.session",
+            tag="Success",
+            trace_id="tid-self-mid-rot",
+            span_id="ok-under-mid-rot",
+            parent_span_id="s-mid-rot",
+            end_ns=self._ns(30.93),
+            duration_ms=50.0,
+        )
+        self._write_trace(
+            "server.trace.ndjson.1",
+            [*_auth_tree("tid-self-mid-rot", 30.25), mid_span_rot],
+            mtime_offset_s=31.0,
+        )
+        self._write_trace("server.trace.ndjson", [ok_under_mid_rot], mtime_offset_s=35.0)
+        res_mid_rot = self._run_check_traces()
+        self.assertEqual(res_mid_rot.status, "WARN", f"Rotated Success-intermediate descendant must WARN, got {res_mid_rot}")
+        self.assertIn("5 non-success/warning span(s)", res_mid_rot.summary)
+        (self.logs_dir / "server.trace.ndjson.1").unlink()
+
+        # 2c-iii. Negative: Corrupt line referencing candidate 499 traceId (literal OR JSON \uXXXX-escaped),
+        #         JSON \uXXXX-escaped Success intermediate, duplicate spanId parent overwrite attempt
+        #         (both otlp-span and duplicate effect-span), and semantically corrupt effect-span
+        #         (exit: "Success" / non-numeric endTimeUnixNano) ALL fail closed -> all 5 WARN.
+        self._write_trace(
+            "server.trace.ndjson",
+            [
+                *_auth_tree("tid-self-corrupt", 30.25),
+                '{"type":"effect-span","traceId":"tid-self-corrupt","truncated',
+                _make_span(
+                    "environment.auth.session",
+                    tag="Success",
+                    trace_id="tid-self-corrupt",
+                    span_id="ok-corrupt",
+                    parent_span_id="s-http-2",
+                    end_ns=self._ns(30.93),
+                    duration_ms=50.0,
+                ),
+            ],
+        )
+        res_corrupt_auth = self._run_check_traces()
+        self.assertEqual(res_corrupt_auth.status, "WARN", f"Corrupt line in 499 trace must fail closed, got {res_corrupt_auth}")
+        self.assertIn("5 non-success/warning span(s)", res_corrupt_auth.summary)
+
+        # JSON-escaped traceId (\u0074 = 't') on Success intermediate span must still be resolved as descendant -> WARN.
+        esc_mid = _make_span(
+            "Middleware.wrap",
+            tag="Success",
+            trace_id="tid-self-esc-mid",
+            span_id="s-mid-esc",
+            parent_span_id="s-http",
+            end_ns=self._ns(30.95),
+            duration_ms=680.0,
+        ).replace('"tid-self-esc-mid"', '"\\u0074id-self-esc-mid"')
+        self._write_trace(
+            "server.trace.ndjson",
+            [
+                *_auth_tree("tid-self-esc-mid", 30.25),
+                esc_mid,
+                _make_span(
+                    "environment.auth.session",
+                    tag="Success",
+                    trace_id="tid-self-esc-mid",
+                    span_id="ok-esc-mid",
+                    parent_span_id="s-mid-esc",
+                    end_ns=self._ns(30.93),
+                    duration_ms=50.0,
+                ),
+            ],
+        )
+        res_esc_mid = self._run_check_traces()
+        self.assertEqual(res_esc_mid.status, "WARN", f"JSON-escaped traceId intermediate must WARN, got {res_esc_mid}")
+        self.assertIn("5 non-success/warning span(s)", res_esc_mid.summary)
+
+        # Truncated corrupt line with JSON-escaped traceId must fail closed -> WARN.
+        self._write_trace(
+            "server.trace.ndjson",
+            [
+                *_auth_tree("tid-self-esc-corrupt", 30.25),
+                '{"type":"effect-span","traceId":"\\u0074id-self-esc-corrupt","truncated',
+                _make_span(
+                    "environment.auth.session",
+                    tag="Success",
+                    trace_id="tid-self-esc-corrupt",
+                    span_id="ok-esc-corrupt",
+                    parent_span_id="s-http-2",
+                    end_ns=self._ns(30.93),
+                    duration_ms=50.0,
+                ),
+            ],
+        )
+        res_esc_corrupt = self._run_check_traces()
+        self.assertEqual(res_esc_corrupt.status, "WARN", f"Escaped corrupt line must fail closed, got {res_esc_corrupt}")
+        self.assertIn("5 non-success/warning span(s)", res_esc_corrupt.summary)
+
+        # Duplicate spanId from otlp-span OR second effect-span CANNOT overwrite real parent link -> WARN.
+        for dup_label, dup_line in (
+            (
+                "otlp-span",
+                json.dumps(
+                    {
+                        "type": "otlp-span",
+                        "name": "Middleware.wrap",
+                        "traceId": "tid-self-dup-otlp-span",
+                        "spanId": "s-mid-dup",
+                        "parentSpanId": "unrelated-parent",
+                        "startTimeUnixNano": str(self._ns(30.27)),
+                        "endTimeUnixNano": str(self._ns(30.95)),
+                    },
+                    separators=(",", ":"),
+                ),
+            ),
+            (
+                "effect-span",
+                _make_span(
+                    "Middleware.wrap",
+                    tag="Success",
+                    trace_id="tid-self-dup-effect-span",
+                    span_id="s-mid-dup",
+                    parent_span_id="unrelated-parent",
+                    end_ns=self._ns(30.95),
+                    duration_ms=680.0,
+                ),
+            ),
+        ):
+            tid_dup = f"tid-self-dup-{dup_label}"
+            self._write_trace(
+                "server.trace.ndjson",
+                [
+                    *_auth_tree(tid_dup, 30.25),
+                    _make_span(
+                        "Middleware.wrap",
+                        tag="Success",
+                        trace_id=tid_dup,
+                        span_id="s-mid-dup",
+                        parent_span_id="s-http",
+                        end_ns=self._ns(30.95),
+                        duration_ms=680.0,
+                    ),
+                    dup_line,
+                    _make_span(
+                        "environment.auth.session",
+                        tag="Success",
+                        trace_id=tid_dup,
+                        span_id="ok-dup",
+                        parent_span_id="s-mid-dup",
+                        end_ns=self._ns(30.93),
+                        duration_ms=50.0,
+                    ),
+                ],
+            )
+            res_dup = self._run_check_traces()
+            self.assertEqual(res_dup.status, "WARN", f"Duplicate {dup_label} spanId must not overwrite parent link, got {res_dup}")
+            self.assertIn("5 non-success/warning span(s)", res_dup.summary)
+
+        # Semantically corrupt effect-span in candidate trace (exit: "Success", exit: {}, exit._tag: 123,
+        # non-numeric endTimeUnixNano, whitespace-only parentSpanId: "   ") -> fail closed WARN.
+        for sem_idx, bad_sem_obj in enumerate(
+            (
+                {
+                    "type": "effect-span",
+                    "name": "Middleware.wrap",
+                    "traceId": "tid-self-sem-0",
+                    "spanId": "s-sem",
+                    "parentSpanId": "s-http-2",
+                    "startTimeUnixNano": str(self._ns(30.27)),
+                    "endTimeUnixNano": str(self._ns(30.95)),
+                    "exit": "Success",
+                },
+                {
+                    "type": "effect-span",
+                    "name": "Middleware.wrap",
+                    "traceId": "tid-self-sem-1",
+                    "spanId": "s-sem",
+                    "parentSpanId": "s-http-2",
+                    "startTimeUnixNano": str(self._ns(30.27)),
+                    "endTimeUnixNano": "not-a-number",
+                    "exit": {"_tag": "Success"},
+                },
+                {
+                    "type": "effect-span",
+                    "name": "Middleware.wrap",
+                    "traceId": "tid-self-sem-2",
+                    "spanId": "s-sem",
+                    "parentSpanId": "s-http-2",
+                    "startTimeUnixNano": str(self._ns(30.27)),
+                    "endTimeUnixNano": str(self._ns(30.95)),
+                    "exit": {},
+                },
+                {
+                    "type": "effect-span",
+                    "name": "Middleware.wrap",
+                    "traceId": "tid-self-sem-3",
+                    "spanId": "s-sem",
+                    "parentSpanId": "s-http-2",
+                    "startTimeUnixNano": str(self._ns(30.27)),
+                    "endTimeUnixNano": str(self._ns(30.95)),
+                    "exit": {"_tag": 123},
+                },
+                {
+                    "type": "effect-span",
+                    "name": "Middleware.wrap",
+                    "traceId": "tid-self-sem-4",
+                    "spanId": "s-sem",
+                    "parentSpanId": "   ",
+                    "startTimeUnixNano": str(self._ns(30.27)),
+                    "endTimeUnixNano": str(self._ns(30.95)),
+                    "exit": {"_tag": "Success"},
+                },
+            )
+        ):
+            tid_sem = f"tid-self-sem-{sem_idx}"
+            self._write_trace(
+                "server.trace.ndjson",
+                [
+                    *_auth_tree(tid_sem, 30.25),
+                    json.dumps(bad_sem_obj, separators=(",", ":")),
+                    _make_span(
+                        "environment.auth.session",
+                        tag="Success",
+                        trace_id=tid_sem,
+                        span_id="ok-sem",
+                        parent_span_id="s-http-2",
+                        end_ns=self._ns(30.93),
+                        duration_ms=50.0,
+                    ),
+                ],
+            )
+            res_sem = self._run_check_traces()
+            self.assertEqual(res_sem.status, "WARN", f"Semantically corrupt case {sem_idx} must fail closed, got {res_sem}")
+            expected_warns = 6 if sem_idx == 3 else 5
+            self.assertIn(f"{expected_warns} non-success/warning span(s)", res_sem.summary)
+
+        # Unattributable truncated corrupt line (missing traceId entirely) MUST fail closed -> all 5 WARN.
+        self._write_trace(
+            "server.trace.ndjson",
+            [
+                *_auth_tree("tid-self-trunc-notid", 30.25),
+                '{"type":"effect-span","name":"Mid',
+                _make_span(
+                    "environment.auth.session",
+                    tag="Success",
+                    trace_id="tid-self-trunc-notid",
+                    span_id="ok-trunc-notid",
+                    parent_span_id="s-http-2",
+                    end_ns=self._ns(30.93),
+                    duration_ms=50.0,
+                ),
+            ],
+        )
+        res_trunc_notid = self._run_check_traces()
+        self.assertEqual(res_trunc_notid.status, "WARN", f"Truncated line missing traceId must fail closed, got {res_trunc_notid}")
+        self.assertIn("5 non-success/warning span(s)", res_trunc_notid.summary)
+
+        # Conflicting duplicate spanId in interrupted_span_parents MUST NOT hijack descendant suppression!
+        # Case A (leaf conflict): unrelated sqlite with spanId="s-sql" and parentSpanId="unrelated-root"
+        # alongside the 499 tree's sqlite (spanId="s-sql", parentSpanId="s-ver") -> neither conflicting s-sql suppressed (2 WARN).
+        self._write_trace(
+            "server.trace.ndjson",
+            [
+                _make_span("sqlite", tag="Interrupted", cause=clean_cause, trace_id="tid-dup-int-leaf", span_id="s-sql", parent_span_id="unrelated-root", end_ns=self._ns(30.249)),
+                *_auth_tree("tid-dup-int-leaf", 30.25),
+                _make_span("environment.auth.session", tag="Success", trace_id="tid-dup-int-leaf", span_id="ok-dup-leaf", parent_span_id="s-http-2", end_ns=self._ns(30.93), duration_ms=50.0),
+            ],
+        )
+        res_dup_leaf = self._run_check_traces()
+        self.assertEqual(res_dup_leaf.status, "WARN", f"Conflicting duplicate leaf spanId must WARN, got {res_dup_leaf}")
+        self.assertIn("2 non-success/warning span(s)", res_dup_leaf.summary, f"Unexpected: {res_dup_leaf}")
+
+        # Case B (intermediate conflict): duplicate s-ver with conflicting parent blocks both s-ver spans AND child s-sql (3 WARN).
+        self._write_trace(
+            "server.trace.ndjson",
+            [
+                _make_span("SessionStore.verify", tag="Interrupted", cause=clean_cause, trace_id="tid-dup-int-mid", span_id="s-ver", parent_span_id="unrelated-root", end_ns=self._ns(30.249)),
+                *_auth_tree("tid-dup-int-mid", 30.25),
+                _make_span("environment.auth.session", tag="Success", trace_id="tid-dup-int-mid", span_id="ok-dup-mid", parent_span_id="s-http-2", end_ns=self._ns(30.93), duration_ms=50.0),
+            ],
+        )
+        res_dup_mid = self._run_check_traces()
+        self.assertEqual(res_dup_mid.status, "WARN", f"Conflicting duplicate intermediate spanId must WARN, got {res_dup_mid}")
+        self.assertIn("3 non-success/warning span(s)", res_dup_mid.summary, f"Unexpected: {res_dup_mid}")
+
+        # Case C (same-parent duplicate root spanId): HTTP 500 interrupt sharing 499 root's exact spanId AND parentSpanId
+        # MUST mark root_key conflicting and fail closed -> all 6 WARN!
+        self._write_trace(
+            "server.trace.ndjson",
+            [
+                *_auth_tree("tid-dup-same-parent", 30.25),
+                _make_span(
+                    "GET",
+                    tag="Interrupted",
+                    cause=clean_cause,
+                    trace_id="tid-dup-same-parent",
+                    span_id="s-http",
+                    parent_span_id="db1923bf2567dcf8",
+                    end_ns=self._ns(30.2545),
+                    attributes={**valid_attrs, "http.response.status_code": 500},
+                ),
+                _make_span("environment.auth.session", tag="Success", trace_id="tid-dup-same-parent", span_id="ok-dup-sp", parent_span_id="s-http-2", end_ns=self._ns(30.93), duration_ms=50.0),
+            ],
+        )
+        res_dup_sp = self._run_check_traces()
+        self.assertEqual(res_dup_sp.status, "WARN", f"Same-parent duplicate root spanId must fail closed, got {res_dup_sp}")
+        self.assertIn("6 non-success/warning span(s)", res_dup_sp.summary, f"Unexpected: {res_dup_sp}")
+
+        # Case D (JSON-escaped "type":"\u0065ffect-span" Failure in Pass 1 — even mentioning "otlp-span" in cause!):
+        # Pass 1 MUST NOT fast-skip lines with \u; must parse & taint the trace -> all 6 WARN!
+        esc_fail = _make_span(
+            "SessionStore.verify",
+            tag="Failure",
+            cause="SqlError: locked (not an otlp-span)",
+            trace_id="tid-esc-type-fail",
+            span_id="s-esc-fail",
+            parent_span_id="s-get",
+            end_ns=self._ns(30.2505),
+        ).replace('"effect-span"', '"\\u0065ffect-span"')
+        self._write_trace(
+            "server.trace.ndjson",
+            [
+                *_auth_tree("tid-esc-type-fail", 30.25),
+                esc_fail,
+                _make_span("environment.auth.session", tag="Success", trace_id="tid-esc-type-fail", span_id="ok-esc-fail", parent_span_id="s-http-2", end_ns=self._ns(30.93), duration_ms=50.0),
+            ],
+        )
+        res_esc_fail = self._run_check_traces()
+        self.assertEqual(res_esc_fail.status, "WARN", f"Escaped effect-span Failure must taint trace, got {res_esc_fail}")
+        self.assertIn("6 non-success/warning span(s)", res_esc_fail.summary, f"Unexpected: {res_esc_fail}")
+
+        # 2d. Negative: Same-trace Success with missing/zero/inverted startTimeUnixNano, OR finishing before
+        #     the 499 ends (rec_end_ns < root_end_ns), OR starting before root_end_ns (both before root_start_ns
+        #     and overlapping root_start_ns < rec_start_ns < root_end_ns), OR starting past cold_end_ns + 65s (+140.5s) -> ALL 5 WARN.
+        bad_rec_spans = [
+            json.dumps(
+                {
+                    "type": "effect-span",
+                    "name": "environment.auth.session",
+                    "traceId": "tid-bad-rec-0",
+                    "spanId": "ok-nostart",
+                    "parentSpanId": "s-http-2",
+                    "endTimeUnixNano": str(self._ns(31.0)),
+                    "exit": {"_tag": "Success"},
+                },
+                separators=(",", ":"),
+            ),
+            json.dumps(
+                {
+                    "type": "effect-span",
+                    "name": "environment.auth.session",
+                    "traceId": "tid-bad-rec-1",
+                    "spanId": "ok-inv",
+                    "parentSpanId": "s-http-2",
+                    "startTimeUnixNano": str(self._ns(32.0)),
+                    "endTimeUnixNano": str(self._ns(31.0)),
+                    "exit": {"_tag": "Success"},
+                },
+                separators=(",", ":"),
+            ),
+            # Finishes before 499 root ends (+30.253 < +30.254)
+            _make_span(
+                "environment.auth.session",
+                tag="Success",
+                trace_id="tid-bad-rec-2",
+                span_id="ok-early-end",
+                parent_span_id="s-http-2",
+                end_ns=self._ns(30.253),
+                duration_ms=2.0,
+            ),
+            # Started before 499 root started (+30.200 < +30.242) even though ended after
+            _make_span(
+                "environment.auth.session",
+                tag="Success",
+                trace_id="tid-bad-rec-3",
+                span_id="ok-early-start",
+                parent_span_id="s-http-2",
+                end_ns=self._ns(31.0),
+                duration_ms=800.0,
+            ),
+            # Overlapping retry start: root_start (+30.242) < rec_start (+30.250) < root_end (+30.254) < rec_end (+30.930)
+            _make_span(
+                "environment.auth.session",
+                tag="Success",
+                trace_id="tid-bad-rec-4",
+                span_id="ok-overlap-start",
+                parent_span_id="s-http-2",
+                end_ns=self._ns(30.93),
+                duration_ms=680.0,
+            ),
+            # Starts past cold_end_ns + 65s (+140.5s > 75 + 65 = 140s)
+            _make_span(
+                "environment.auth.session",
+                tag="Success",
+                trace_id="tid-bad-rec-5",
+                span_id="ok-way-late",
+                parent_span_id="s-http-2",
+                end_ns=self._ns(141.0),
+                duration_ms=500.0,
+            ),
+        ]
+        for idx, bad_rec in enumerate(bad_rec_spans):
+            self._write_trace(
+                "server.trace.ndjson",
+                [*_auth_tree(f"tid-bad-rec-{idx}", 30.25), bad_rec],
+            )
+            res_brec = self._run_check_traces(max_probe_s=60.0)
+            self.assertEqual(res_brec.status, "WARN", f"Expected WARN for bad recovery case {idx}, got {res_brec}")
+            self.assertIn("5 non-success/warning span(s)", res_brec.summary)
+
+        # 3. Negative: Same-trace Success finishing BEFORE the 499 root started -> all 5 WARN.
+        self._write_trace(
+            "server.trace.ndjson",
+            [
+                _make_span("environment.auth.session", tag="Success", trace_id="tid-auth-early-only", span_id="ok-early", parent_span_id="s-http-early", end_ns=self._ns(10.0)),
+                *_auth_tree("tid-auth-early-only", 30.25),
+            ],
+        )
+        res_bad_rec = self._run_check_traces()
+        self.assertEqual(res_bad_rec.status, "WARN")
+        self.assertIn("5 non-success/warning span(s)", res_bad_rec.summary, f"Unexpected: {res_bad_rec}")
+
+        # 4. Negative: Post-cold-start (+120s > cold_window 75s) even WITH same-trace recovery -> all 5 WARN.
+        self._write_trace(
+            "server.trace.ndjson",
+            [
+                *_auth_tree("tid-auth-late", 120.0),
+                _make_span("environment.auth.session", tag="Success", trace_id="tid-auth-late", span_id="ok-late", parent_span_id="s-http-late2", end_ns=self._ns(125.0)),
+            ],
+        )
+        res_late = self._run_check_traces(max_probe_s=60.0)
+        self.assertEqual(res_late.status, "WARN")
+        self.assertIn("5 non-success/warning span(s)", res_late.summary, f"Unexpected: {res_late}")
+
+        # 5. Negative: Bad HTTP attrs (status != 499, bool status, missing status, wrong path/route/method) -> all 5 WARN.
+        bad_attr_cases = [
+            {**valid_attrs, "http.response.status_code": 500},
+            {**valid_attrs, "http.response.status_code": True},
+            {"http.request.method": "GET", "url.path": "/api/auth/session"},
+            {**valid_attrs, "url.path": "/api/auth/login", "http.route": "/api/auth/login"},
+            {**valid_attrs, "http.route": "/api/other"},
+            {**valid_attrs, "http.request.method": "POST"},
+        ]
+        for idx, bad_attrs in enumerate(bad_attr_cases):
+            self._write_trace(
+                "server.trace.ndjson",
+                [
+                    *_auth_tree(f"tid-bad-attr-{idx}", 30.25, attrs=bad_attrs),
+                    _make_span("environment.auth.session", tag="Success", trace_id=f"tid-bad-attr-{idx}", span_id="ok", parent_span_id="s-http-2", end_ns=self._ns(35.0)),
+                ],
+            )
+            res_attr = self._run_check_traces()
+            self.assertEqual(res_attr.status, "WARN", f"Expected WARN for attrs={bad_attrs!r}, got {res_attr}")
+            self.assertIn("5 non-success/warning span(s)", res_attr.summary, f"attrs={bad_attrs!r}: {res_attr}")
+
+        # 6. Negative: Failure/Die in same trace taints all 5 spans even with same-trace Success -> 6 WARN (5 + Failure).
+        self._write_trace(
+            "server.trace.ndjson",
+            [
+                *_auth_tree(
+                    "tid-auth-tainted",
+                    30.25,
+                    extra_spans=[
+                        _make_span("SessionStore.verify", tag="Failure", cause="SqlError: locked", trace_id="tid-auth-tainted", span_id="s-fail", parent_span_id="s-get", end_ns=self._ns(30.2505)),
+                    ],
+                ),
+                _make_span("environment.auth.session", tag="Success", trace_id="tid-auth-tainted", span_id="ok", parent_span_id="s-http-2", end_ns=self._ns(35.0)),
+            ],
+        )
+        res_taint = self._run_check_traces()
+        self.assertEqual(res_taint.status, "WARN")
+        self.assertIn("6 non-success/warning span(s)", res_taint.summary, f"Unexpected: {res_taint}")
+
+        # 7. Negative: Non-clean interrupt cause, orphan sqlite, unexpected descendant name -> WARN.
+        self._write_trace(
+            "server.trace.ndjson",
+            [
+                *_auth_tree(
+                    "tid-auth-extra",
+                    30.25,
+                    extra_spans=[
+                        _make_span("UnexpectedHandler.write", tag="Interrupted", cause=clean_cause, trace_id="tid-auth-extra", span_id="s-unexp", parent_span_id="s-sess", end_ns=self._ns(30.251)),
+                    ],
+                ),
+                _make_span("environment.auth.session", tag="Success", trace_id="tid-auth-extra", span_id="ok", parent_span_id="s-http-2", end_ns=self._ns(35.0)),
+                _make_span("sqlite", tag="Interrupted", cause=clean_cause, trace_id="tid-orphan-sql", span_id="s-orph", parent_span_id=None, end_ns=self._ns(30.25)),
+                _make_span("GET", tag="Interrupted", cause="InterruptError: Fiber #9 interrupted with error", trace_id="tid-nonclean", span_id="s-nc", end_ns=self._ns(30.25), attributes=valid_attrs),
+                _make_span("environment.auth.session", tag="Success", trace_id="tid-nonclean", span_id="ok-nc", parent_span_id="s-http-2", end_ns=self._ns(35.0)),
+            ],
+        )
+        res_extra = self._run_check_traces()
+        self.assertEqual(res_extra.status, "WARN")
+        # 5 valid auth spans suppressed; 3 remain: UnexpectedHandler.write + orphan sqlite + non-clean GET
+        self.assertIn("3 non-success/warning span(s)", res_extra.summary, f"Unexpected: {res_extra}")
+        joined_extra = "\n".join(res_extra.details)
+        self.assertIn("UnexpectedHandler.write", joined_extra)
+        self.assertIn("Interrupted sqlite", joined_extra)
+        self.assertIn("Interrupted GET", joined_extra)
+
+        # 8. Negative: Same 5-span tree in desktop.trace.ndjson MUST NOT be suppressed -> 5 WARN.
+        (self.logs_dir / "server.trace.ndjson").unlink()
+        self._write_trace(
+            "desktop.trace.ndjson",
+            [
+                *_auth_tree("tid-desk-499", 30.25),
+                _make_span("environment.auth.session", tag="Success", trace_id="tid-desk-499", span_id="ok", parent_span_id="s-http-2", end_ns=self._ns(35.0)),
+            ],
+        )
+        res_desk = self._run_check_traces()
+        self.assertEqual(res_desk.status, "WARN")
+        self.assertIn("5 non-success/warning span(s)", res_desk.summary, f"Unexpected: {res_desk}")
+
+    def test_first_tick_sub_noticeable_event_loop_stall_downgraded_and_fails_closed(self) -> None:
+        def _stall_line(offset_s: float, delay_ms: int, rss_mb: int = 343) -> str:
+            ts = (self.started_at + timedelta(seconds=offset_s)).isoformat().replace("+00:00", "Z")
+            return json.dumps(
+                {"time": ts, "delayMaxMs": delay_ms, "rssMb": rss_mb},
+                separators=(",", ":"),
+            )
+
+        # Keep server.trace.ndjson clean with 1 Success span so check_traces exercises stall logic cleanly.
+        self._write_trace(
+            "server.trace.ndjson",
+            [_make_span("health.ping", tag="Success", trace_id="tid-ok", span_id="s1", end_ns=self._ns(5.0))],
+        )
+
+        # 1. Positive: Live observed 2349ms single stall at +30.241s, regular first tick at +60.5s,
+        #    and exact upper boundary 4999ms at +65.0s -> PASS + Cold-start note.
+        for offset_s, delay_ms in ((30.241, 2349), (60.5, 2800), (65.0, 4999)):
+            self._write_trace("event-loop-stalls.ndjson", [_stall_line(offset_s, delay_ms, 343)], mtime_offset_s=offset_s + 1.0)
+            res_ok = self._run_check_traces()
+            self.assertEqual(res_ok.status, "PASS", f"Expected PASS at +{offset_s}s/{delay_ms}ms, got {res_ok}")
+            self.assertTrue(
+                any(f"Cold-start note: 1 sub-noticeable event-loop stall during startup window ({delay_ms}ms" in d for d in res_ok.details),
+                f"Unexpected details: {res_ok.details}",
+            )
+
+        # 2. Negative: Exact 5000ms (noticeable threshold) at +30.0s -> WARN.
+        self._write_trace("event-loop-stalls.ndjson", [_stall_line(30.0, 5000, 343)], mtime_offset_s=31.0)
+        res_5k = self._run_check_traces()
+        self.assertEqual(res_5k.status, "WARN", f"Expected WARN at 5000ms, got {res_5k}")
+        self.assertTrue(any("event-loop-stalls.ndjson: 1 stall(s)" in d for d in res_5k.details))
+
+        # 3. Negative: Missing / zero delayMaxMs at +30.0s -> WARN (fail closed).
+        self._write_trace("event-loop-stalls.ndjson", [_stall_line(30.0, 0, 343)], mtime_offset_s=31.0)
+        res_zero = self._run_check_traces()
+        self.assertEqual(res_zero.status, "WARN", f"Expected WARN for 0ms stall, got {res_zero}")
+
+        # 4. Negative: 2 stalls both < 5000ms within +65.0s -> WARN.
+        self._write_trace(
+            "event-loop-stalls.ndjson",
+            [_stall_line(30.2, 1200, 310), _stall_line(60.2, 2100, 343)],
+            mtime_offset_s=61.0,
+        )
+        res_two = self._run_check_traces()
+        self.assertEqual(res_two.status, "WARN", f"Expected WARN for 2 stalls, got {res_two}")
+        self.assertTrue(any("event-loop-stalls.ndjson: 2 stall(s)" in d for d in res_two.details))
+
+        # 5. Negative: Single stall < 5000ms AFTER +65.0s (+65.5s) -> WARN.
+        self._write_trace("event-loop-stalls.ndjson", [_stall_line(65.5, 2349, 343)], mtime_offset_s=66.0)
+        res_late = self._run_check_traces()
+        self.assertEqual(res_late.status, "WARN", f"Expected WARN at +65.5s, got {res_late}")
+        self.assertTrue(any("event-loop-stalls.ndjson: 1 stall(s)" in d for d in res_late.details))
+
+        # 6. Negative: Damaged/corrupt/unparseable-time sibling line (uncertain_lines > 0) MUST prevent
+        #    downgrading even a sub-noticeable startup stall -> WARN!
+        for bad_sibling in (
+            "{corrupt-json-line",
+            json.dumps({"time": "not-an-iso-timestamp", "delayMaxMs": 9500}),
+            json.dumps({"delayMaxMs": 9500}),
+            json.dumps({"time": 123456, "delayMaxMs": 9500}),
+        ):
+            self._write_trace(
+                "event-loop-stalls.ndjson",
+                [_stall_line(30.241, 2349, 343), bad_sibling],
+                mtime_offset_s=31.0,
+            )
+            res_uncertain = self._run_check_traces()
+            self.assertEqual(
+                res_uncertain.status,
+                "WARN",
+                f"Expected WARN when damaged sibling {bad_sibling!r} present, got {res_uncertain}",
+            )
+            self.assertTrue(any("event-loop-stalls.ndjson: 1 stall(s)" in d for d in res_uncertain.details))
+            self.assertTrue(any("Trace hygiene note (event-loop-stalls.ndjson):" in d for d in res_uncertain.details))
+
+        # 7. Negative: NUL-recovered single sub-noticeable startup stall MUST NOT downgrade to cold-start note -> WARN!
+        self._write_trace(
+            "event-loop-stalls.ndjson",
+            ["\x00\x00\x00" + _stall_line(30.241, 2349, 343)],
+            mtime_offset_s=31.0,
+        )
+        res_nul = self._run_check_traces()
+        self.assertEqual(res_nul.status, "WARN", f"NUL-recovered stall must WARN, got {res_nul}")
+        self.assertTrue(any("event-loop-stalls.ndjson: 1 stall(s)" in d for d in res_nul.details))
+        self.assertTrue(any("recovered 1 NUL-prefixed line(s)" in d for d in res_nul.details))
+
+        # 8. Negative: Corrupt-only event-loop-stalls.ndjson (stall_count == 0, uncertain_lines > 0) -> WARN (never PASS)!
+        for corrupt_only in (
+            "{corrupt-json-only",
+            json.dumps({"time": "bad-ts", "delayMaxMs": 9500}),
+        ):
+            self._write_trace("event-loop-stalls.ndjson", [corrupt_only], mtime_offset_s=31.0)
+            res_corrupt_only = self._run_check_traces()
+            self.assertEqual(res_corrupt_only.status, "WARN", f"Corrupt-only stalls must WARN, got {res_corrupt_only}")
+            self.assertTrue(
+                any("event-loop-stalls.ndjson: 1 unreadable/unparseable stall line(s)" in d for d in res_corrupt_only.details),
+                f"Unexpected details: {res_corrupt_only.details}",
+            )
+
+        # 9. Negative: Unreadable event-loop-stalls.ndjson (chmod 0o000) -> WARN (never PASS)!
+        stall_path = self._write_trace("event-loop-stalls.ndjson", [_stall_line(30.241, 2349, 343)], mtime_offset_s=31.0)
+        os.chmod(stall_path, 0o000)
+        try:
+            res_unreadable = self._run_check_traces()
+        finally:
+            os.chmod(stall_path, 0o644)
+        self.assertEqual(res_unreadable.status, "WARN", f"Unreadable stalls file must WARN, got {res_unreadable}")
+        self.assertTrue(
+            any("event-loop-stalls.ndjson: 1 unreadable/unparseable stall line(s)" in d for d in res_unreadable.details),
+            f"Unexpected details: {res_unreadable.details}",
+        )
+
+        # 10. Positive: Pre-session corrupt line followed by a valid pre-session record (ts < started_at)
+        #     resets uncertain_lines so a clean startup stall still downgrades cleanly -> PASS + Cold-start note.
+        self._write_trace(
+            "event-loop-stalls.ndjson",
+            [
+                "{corrupt-from-old-session",
+                _stall_line(-120.0, 9500, 300),
+                _stall_line(30.241, 2349, 343),
+            ],
+            mtime_offset_s=31.0,
+        )
+        res_presess_reset = self._run_check_traces()
+        self.assertEqual(res_presess_reset.status, "PASS", f"Pre-session corrupt line before valid pre-session record should reset: {res_presess_reset}")
+        self.assertTrue(
+            any("Cold-start note: 1 sub-noticeable event-loop stall during startup window (2349ms" in d for d in res_presess_reset.details),
+            f"Unexpected details: {res_presess_reset.details}",
+        )
+
+        # 10b. Positive: Pre-session NUL-recovered stall (ts < started_at) does NOT taint current session -> PASS + Cold-start note.
+        self._write_trace(
+            "event-loop-stalls.ndjson",
+            [
+                "\x00\x00\x00" + _stall_line(-60.0, 8800, 290),
+                _stall_line(30.241, 2349, 343),
+            ],
+            mtime_offset_s=31.0,
+        )
+        res_presess_nul = self._run_check_traces()
+        self.assertEqual(res_presess_nul.status, "PASS", f"Pre-session NUL-recovered stall should not taint current session: {res_presess_nul}")
+        self.assertTrue(
+            any("Cold-start note: 1 sub-noticeable event-loop stall during startup window (2349ms" in d for d in res_presess_nul.details),
+            f"Unexpected details: {res_presess_nul.details}",
+        )
+
+        # 10c. Negative: Post-session corrupt line (AFTER valid pre-session record) still fails closed -> WARN!
+        self._write_trace(
+            "event-loop-stalls.ndjson",
+            [
+                _stall_line(-120.0, 9500, 300),
+                "{corrupt-after-pre-session-record",
+                _stall_line(30.241, 2349, 343),
+            ],
+            mtime_offset_s=31.0,
+        )
+        res_postsess_corrupt = self._run_check_traces()
+        self.assertEqual(res_postsess_corrupt.status, "WARN", f"Post-session corrupt line must WARN: {res_postsess_corrupt}")
+        self.assertTrue(any("event-loop-stalls.ndjson: 1 stall(s)" in d for d in res_postsess_corrupt.details))
+
+        # 10d. Negative: Out-of-order pre-session timestamp appearing AFTER an in-session stall and post-session
+        #      corrupt line MUST NOT clear post-session uncertain_lines -> WARN!
+        self._write_trace(
+            "event-loop-stalls.ndjson",
+            [
+                _stall_line(30.241, 2349, 343),
+                "{corrupt-in-session",
+                _stall_line(-10.0, 9500, 300),
+            ],
+            mtime_offset_s=31.0,
+        )
+        res_ooo_presess = self._run_check_traces()
+        self.assertEqual(res_ooo_presess.status, "WARN", f"Out-of-order pre-session line after in-session stall must not clear uncertainty: {res_ooo_presess}")
+        self.assertTrue(any("event-loop-stalls.ndjson: 1 stall(s)" in d for d in res_ooo_presess.details))
+
+        # 10e. Negative: Unreadable rotated event-loop-stalls.ndjson.1 (open OSError) -> WARN!
+        rot_stall = self._write_trace("event-loop-stalls.ndjson.1", [_stall_line(-200.0, 4000, 280)], mtime_offset_s=5.0)
+        self._write_trace(
+            "event-loop-stalls.ndjson",
+            [_stall_line(-60.0, 4000, 290), _stall_line(30.241, 2349, 343)],
+            mtime_offset_s=31.0,
+        )
+        os.chmod(rot_stall, 0o000)
+        try:
+            res_rot_unreadable = self._run_check_traces()
+        finally:
+            os.chmod(rot_stall, 0o644)
+            rot_stall.unlink()
+        self.assertEqual(res_rot_unreadable.status, "WARN", f"Unreadable rotated stall log must WARN: {res_rot_unreadable}")
+        self.assertTrue(
+            any("event-loop-stalls.ndjson: 1 unreadable/unparseable stall line(s)" in d for d in res_rot_unreadable.details),
+            f"Unexpected details: {res_rot_unreadable.details}",
+        )
+
+        # 10f. Negative: Mid-read OSError on rotated .1 followed by a valid pre-session record + startup stall
+        #      in the active file MUST NOT clear read_error_count -> WARN!
+        class _FailingReader:
+            def __iter__(self):
+                raise OSError(errno.EIO, "simulated EIO on rotated stall file")
+
+        active_payload = _stall_line(-60.0, 4000, 290) + "\n" + _stall_line(30.241, 2349, 343) + "\n"
+
+        @contextlib.contextmanager
+        def _fake_open_stalls(log_name: str, started_at: datetime):
+            if log_name == "event-loop-stalls.ndjson":
+                yield [
+                    (self.logs_dir / "event-loop-stalls.ndjson.1", _FailingReader()),
+                    (self.logs_dir / "event-loop-stalls.ndjson", io.StringIO(active_payload)),
+                ]
+            else:
+                with real_open_traces(log_name, started_at) as handles:
+                    yield handles
+
+        real_open_traces = t3v._open_trace_files_for_session
+        with mock.patch.object(t3v, "_open_trace_files_for_session", side_effect=_fake_open_stalls):
+            res_mid_eio = self._run_check_traces()
+        self.assertEqual(res_mid_eio.status, "WARN", f"Mid-read EIO must never be cleared by pre-session record: {res_mid_eio}")
+        self.assertTrue(
+            any("event-loop-stalls.ndjson: 1 stall(s)" in d for d in res_mid_eio.details),
+            f"Unexpected details: {res_mid_eio.details}",
+        )
+
+        # 10g. Negative: os.fstat EIO on event-loop-stalls.ndjson MUST fail closed with WARN (never silently PASS)!
+        stall_fstat_path = self._write_trace("event-loop-stalls.ndjson", [_stall_line(30.241, 2349, 343)], mtime_offset_s=31.0)
+        real_fstat = os.fstat
+        target_ino = stall_fstat_path.stat().st_ino
+
+        def _fstat_eio_on_stall(fd: int):
+            st = real_fstat(fd)
+            if st.st_ino == target_ino:
+                raise OSError(errno.EIO, "simulated fstat EIO on stall log")
+            return st
+
+        with mock.patch("os.fstat", side_effect=_fstat_eio_on_stall):
+            res_fstat_eio = self._run_check_traces()
+        self.assertEqual(res_fstat_eio.status, "WARN", f"fstat EIO on stall log must WARN, got {res_fstat_eio}")
+        self.assertTrue(
+            any("event-loop-stalls.ndjson: 1 unreadable/unparseable stall line(s)" in d for d in res_fstat_eio.details),
+            f"Unexpected details: {res_fstat_eio.details}",
+        )
+
+        # 10h. Negative: Path.stat EIO during verify pass on event-loop-stalls.ndjson MUST fail closed with WARN!
+        real_path_stat = Path.stat
+        stall_stat_calls = 0
+
+        def _stat_eio_on_verify(path_self: Path, *args: Any, **kwargs: Any):
+            nonlocal stall_stat_calls
+            if path_self.name == "event-loop-stalls.ndjson":
+                stall_stat_calls += 1
+                raise OSError(errno.EIO, "simulated verify stat EIO on stall log")
+            return real_path_stat(path_self, *args, **kwargs)
+
+        with mock.patch.object(Path, "stat", _stat_eio_on_verify):
+            res_stat_eio = self._run_check_traces()
+        self.assertGreaterEqual(stall_stat_calls, 1)
+        self.assertEqual(res_stat_eio.status, "WARN", f"verify stat EIO on stall log must WARN, got {res_stat_eio}")
+        self.assertTrue(
+            any("event-loop-stalls.ndjson: 1 unreadable/unparseable stall line(s)" in d for d in res_stat_eio.details),
+            f"Unexpected details: {res_stat_eio.details}",
+        )
+
+        # 10i & 10j. Negative: os.stat EIO during discovery in _trace_files_for_session on BOTH active
+        #            event-loop-stalls.ndjson and rotated event-loop-stalls.ndjson.1 MUST propagate (never
+        #            be swallowed by Python 3.14 Path.is_file()) and return WARN!
+        rot_disc = self._write_trace("event-loop-stalls.ndjson.1", [_stall_line(10.0, 6000, 300)], mtime_offset_s=15.0)
+        self._write_trace("event-loop-stalls.ndjson", [_stall_line(30.241, 2349, 343)], mtime_offset_s=31.0)
+        real_os_stat = os.stat
+        try:
+            for target_name in ("event-loop-stalls.ndjson", "event-loop-stalls.ndjson.1"):
+                disc_hits = 0
+
+                def _os_stat_eio(path_arg: Any, *args: Any, _tname: str = target_name, **kwargs: Any):
+                    nonlocal disc_hits
+                    if Path(os.fspath(path_arg)).name == _tname:
+                        disc_hits += 1
+                        raise OSError(errno.EIO, f"simulated discovery os.stat EIO on {_tname}")
+                    return real_os_stat(path_arg, *args, **kwargs)
+
+                with mock.patch("os.stat", side_effect=_os_stat_eio):
+                    res_disc_eio = self._run_check_traces()
+                self.assertGreaterEqual(disc_hits, 1, f"Expected os.stat EIO to trigger on {target_name}")
+                self.assertEqual(res_disc_eio.status, "WARN", f"Discovery os.stat EIO on {target_name} must WARN, got {res_disc_eio}")
+                self.assertTrue(
+                    any("event-loop-stalls.ndjson: 1 unreadable/unparseable stall line(s)" in d for d in res_disc_eio.details),
+                    f"Unexpected details for {target_name}: {res_disc_eio.details}",
+                )
+        finally:
+            rot_disc.unlink(missing_ok=True)
+
 
 class TestCheckProviders(unittest.TestCase):
     def setUp(self) -> None:
@@ -2353,55 +3381,57 @@ class TestCheckProviders(unittest.TestCase):
             )
 
     def test_opencode_cold_usage_window_headroom_boundaries(self) -> None:
-        # 1. Unpatched OpenCode (applied_patches=set(), probe_timeout_s=15s -> cold_usage_window_s=60s):
-        #    Live unpatched cold boot (~36s server start + 5s probe -> +42.2s) degrades to WARN, not FAIL.
-        self._write_caches(target_provider="opencode", checked_offset_s=42.2)
-        res_boot = self._run_check_providers(
-            now_offset_s=125.0,
-            applied_patches=set(),
-            runtime_env={"T3CODE_OPENCODE_PROBE_TIMEOUT_MS": "60000"},
-        )
-        self.assertEqual(res_boot.status, "WARN", f"Expected cold-start WARN at +42.2s, got {res_boot}")
-        self.assertTrue(
-            any("opencode: cold-start usage probe timed out at boot" in d for d in res_boot.details)
-        )
+        # 1. Unpatched OpenCode with T3CODE_OPENCODE_PROBE_TIMEOUT_MS=60000:
+        #    version_probe_timeout_s=60s + server_start_timeout_s=60s + probe_timeout_s=5s (unpatched) + 15s
+        #    -> cold_usage_window_s = 140.0s (covers cold SATA boots: +42.2s, +70.6s, or 51s version probe + 36s start).
+        for boot_offset in (42.2, 70.6, 107.0, 140.0):
+            self._write_caches(target_provider="opencode", checked_offset_s=boot_offset)
+            res_boot = self._run_check_providers(
+                now_offset_s=180.0,
+                applied_patches=set(),
+                runtime_env={"T3CODE_OPENCODE_PROBE_TIMEOUT_MS": "60000"},
+            )
+            self.assertEqual(res_boot.status, "WARN", f"Expected cold-start WARN at +{boot_offset}s, got {res_boot}")
+            self.assertTrue(
+                any("opencode: cold-start usage probe timed out at boot" in d for d in res_boot.details)
+            )
 
-        # Exact 60.0s boundary (with 60000ms env override present) -> still cold-start WARN.
-        self._write_caches(target_provider="opencode", checked_offset_s=60.0)
-        res_edge = self._run_check_providers(
-            now_offset_s=125.0,
-            applied_patches=set(),
-            runtime_env={"T3CODE_OPENCODE_PROBE_TIMEOUT_MS": "60000"},
-        )
-        self.assertEqual(res_edge.status, "WARN", f"Expected WARN at exact 60.0s boundary, got {res_edge}")
-
-        # Outside 60s boot window (+60.5s) even WITH T3CODE_OPENCODE_PROBE_TIMEOUT_MS=60000 -> FAIL cleanly.
-        self._write_caches(target_provider="opencode", checked_offset_s=60.5)
+        # Outside unpatched 140s boot window (+140.5s) -> FAIL cleanly.
+        self._write_caches(target_provider="opencode", checked_offset_s=140.5)
         res_past = self._run_check_providers(
-            now_offset_s=125.0,
+            now_offset_s=180.0,
             applied_patches=set(),
             runtime_env={"T3CODE_OPENCODE_PROBE_TIMEOUT_MS": "60000"},
         )
-        self.assertEqual(res_past.status, "FAIL", f"Expected FAIL past 60s window, got {res_past}")
+        self.assertEqual(res_past.status, "FAIL", f"Expected FAIL past 140s window, got {res_past}")
         self.assertTrue(any("opencode: usageLimits unavailable (probeFailed:" in d for d in res_past.details))
 
-        # Unknown patch state (applied_patches=None) with T3CODE_OPENCODE_PROBE_TIMEOUT_MS=60000
-        # MUST fail closed to the unpatched 60s window (not widen to 80s): +60s WARN, +70s FAIL.
+        # Default (no env override): 10s version probe + 30s server start + 5s usage + 15s = 60.0s window.
         self._write_caches(target_provider="opencode", checked_offset_s=60.0)
-        res_unknown_edge = self._run_check_providers(
-            now_offset_s=125.0,
-            applied_patches=None,
-            runtime_env={"T3CODE_OPENCODE_PROBE_TIMEOUT_MS": "60000"},
-        )
-        self.assertEqual(res_unknown_edge.status, "WARN", f"Expected WARN at +60s when applied_patches=None, got {res_unknown_edge}")
+        res_default_edge = self._run_check_providers(now_offset_s=125.0, applied_patches=set())
+        self.assertEqual(res_default_edge.status, "WARN", f"Expected WARN at 60.0s default edge, got {res_default_edge}")
 
-        self._write_caches(target_provider="opencode", checked_offset_s=70.0)
-        res_unknown_fail = self._run_check_providers(
-            now_offset_s=125.0,
+        self._write_caches(target_provider="opencode", checked_offset_s=60.5)
+        res_default_fail = self._run_check_providers(now_offset_s=125.0, applied_patches=set())
+        self.assertEqual(res_default_fail.status, "FAIL", f"Expected FAIL at 60.5s default edge, got {res_default_fail}")
+
+        # Unknown patch state (applied_patches=None) with T3CODE_OPENCODE_PROBE_TIMEOUT_MS=60000
+        # MUST fail closed to the unpatched 140s window (not widen to patched 155s): +140s WARN, +140.5s FAIL.
+        self._write_caches(target_provider="opencode", checked_offset_s=140.0)
+        res_unknown_edge = self._run_check_providers(
+            now_offset_s=180.0,
             applied_patches=None,
             runtime_env={"T3CODE_OPENCODE_PROBE_TIMEOUT_MS": "60000"},
         )
-        self.assertEqual(res_unknown_fail.status, "FAIL", f"Expected FAIL at +70s when applied_patches=None, got {res_unknown_fail}")
+        self.assertEqual(res_unknown_edge.status, "WARN", f"Expected WARN at +140s when applied_patches=None, got {res_unknown_edge}")
+
+        self._write_caches(target_provider="opencode", checked_offset_s=140.5)
+        res_unknown_fail = self._run_check_providers(
+            now_offset_s=180.0,
+            applied_patches=None,
+            runtime_env={"T3CODE_OPENCODE_PROBE_TIMEOUT_MS": "60000"},
+        )
+        self.assertEqual(res_unknown_fail.status, "FAIL", f"Expected FAIL at +140.5s when applied_patches=None, got {res_unknown_fail}")
 
         # Negative -5s lower bound: -5.0s inclusive -> WARN; -5.5s (stale pre-boot) -> FAIL.
         self._write_caches(target_provider="opencode", checked_offset_s=-5.0)
@@ -2433,29 +3463,30 @@ class TestCheckProviders(unittest.TestCase):
         res_grace = self._run_check_providers(now_offset_s=400.0, applied_patches=set())
         self.assertEqual(res_grace.status, "FAIL", f"Expected FAIL past recovery grace, got {res_grace}")
 
-        # Non-probeFailed reason inside 60s window -> FAIL cleanly.
+        # Non-probeFailed reason inside window -> FAIL cleanly.
         self._write_caches(target_provider="opencode", checked_offset_s=42.2, reason="unauthorized")
         res_auth = self._run_check_providers(now_offset_s=125.0, applied_patches=set())
         self.assertEqual(res_auth.status, "FAIL", f"Expected FAIL for non-probeFailed reason, got {res_auth}")
 
-        # 2. Patched OpenCode with T3CODE_OPENCODE_PROBE_TIMEOUT_MS=60000 -> window = max(60, 60+20) = 80s
+        # 2. Patched OpenCode with T3CODE_OPENCODE_PROBE_TIMEOUT_MS=60000 ->
+        #    usage capped at SERVER_USAGE_LIMITS_MAX_TIMEOUT_MS=20s -> window = 60 + 60 + 20 + 15 = 155.0s
         #    for both local-opencode-cold-start and legacy local-cold-start-probes patch IDs.
         for patch_id in ("local-opencode-cold-start", "local-cold-start-probes"):
-            self._write_caches(target_provider="opencode", checked_offset_s=75.0)
+            self._write_caches(target_provider="opencode", checked_offset_s=155.0)
             res_patched_ok = self._run_check_providers(
-                now_offset_s=125.0,
+                now_offset_s=180.0,
                 applied_patches={patch_id},
                 runtime_env={"T3CODE_OPENCODE_PROBE_TIMEOUT_MS": "60000"},
             )
-            self.assertEqual(res_patched_ok.status, "WARN", f"Expected WARN at +75s patched ({patch_id}), got {res_patched_ok}")
+            self.assertEqual(res_patched_ok.status, "WARN", f"Expected WARN at +155s patched ({patch_id}), got {res_patched_ok}")
 
-            self._write_caches(target_provider="opencode", checked_offset_s=80.5)
+            self._write_caches(target_provider="opencode", checked_offset_s=155.5)
             res_patched_fail = self._run_check_providers(
-                now_offset_s=125.0,
+                now_offset_s=180.0,
                 applied_patches={patch_id},
                 runtime_env={"T3CODE_OPENCODE_PROBE_TIMEOUT_MS": "60000"},
             )
-            self.assertEqual(res_patched_fail.status, "FAIL", f"Expected FAIL at +80.5s patched ({patch_id}), got {res_patched_fail}")
+            self.assertEqual(res_patched_fail.status, "FAIL", f"Expected FAIL at +155.5s patched ({patch_id}), got {res_patched_fail}")
 
         # 3. Non-OpenCode quota provider (codex) keeps 35s unpatched window (not widened to 60s).
         self._write_caches(target_provider="codex", checked_offset_s=35.0)
@@ -2465,6 +3496,76 @@ class TestCheckProviders(unittest.TestCase):
         self._write_caches(target_provider="codex", checked_offset_s=42.2)
         res_codex_fail = self._run_check_providers(now_offset_s=125.0, applied_patches=set())
         self.assertEqual(res_codex_fail.status, "FAIL", f"Expected codex FAIL at +42.2s, got {res_codex_fail}")
+
+    def test_claude_agent_warning_cold_start_timeout_degrades_to_warn_and_fails_closed(self) -> None:
+        claude_env = {"T3CODE_CLAUDE_PROBE_TIMEOUT_MS": "60000"}
+
+        def _set_provider_probe(
+            provider: str = "claudeAgent",
+            *,
+            p_status: str = "warning",
+            auth_status: str = "unknown",
+            msg: str = "Timed out after 60s while checking Claude account status.",
+            checked_offset_s: float = 60.0,
+        ) -> None:
+            self._write_caches(target_provider="")
+            payload = {
+                "status": p_status,
+                "auth": {"status": auth_status},
+                "version": "2.1.354",
+                "message": msg,
+                "checkedAt": self._iso_at(checked_offset_s),
+            }
+            (self.caches_dir / f"{provider}.json").write_text(json.dumps(payload), encoding="utf-8")
+
+        # 1. Positive: claudeAgent status="warning" + auth="unknown" cold-start timeout within 60+20=80s -> WARN.
+        for offset in (60.0, 80.0):
+            _set_provider_probe(checked_offset_s=offset)
+            res = self._run_check_providers(now_offset_s=125.0, applied_patches=set(), runtime_env=claude_env)
+            self.assertEqual(res.status, "WARN", f"Expected WARN at +{offset}s, got {res}")
+            self.assertTrue(
+                any("claudeAgent: cold-start health probe timed out at boot" in d for d in res.details),
+                f"Unexpected details: {res.details}",
+            )
+
+        # 2. Negative: status="warning" with non-timeout message -> FAIL.
+        _set_provider_probe(msg="Claude CLI is not authenticated.", checked_offset_s=20.0)
+        res_non_to = self._run_check_providers(now_offset_s=125.0, applied_patches=set(), runtime_env=claude_env)
+        self.assertEqual(res_non_to.status, "FAIL", f"Expected FAIL for non-timeout warning, got {res_non_to}")
+
+        # 3. Negative: status="warning" timeout PAST cold_health_window_s (+80.5s) -> FAIL.
+        _set_provider_probe(checked_offset_s=80.5)
+        res_past_win = self._run_check_providers(now_offset_s=125.0, applied_patches=set(), runtime_env=claude_env)
+        self.assertEqual(res_past_win.status, "FAIL", f"Expected FAIL past cold health window, got {res_past_win}")
+
+        # 4. Negative: status="warning" timeout PAST recovery grace (uptime 400s >= 360s) -> FAIL.
+        _set_provider_probe(checked_offset_s=60.0)
+        res_past_grace = self._run_check_providers(now_offset_s=400.0, applied_patches=set(), runtime_env=claude_env)
+        self.assertEqual(res_past_grace.status, "FAIL", f"Expected FAIL past recovery grace, got {res_past_grace}")
+
+        # 5. Negative: claudeAgent status="warning" with auth != "unknown" (e.g. "unauthenticated"),
+        #    status="disabled", or status="ready"/auth="unauthenticated" -> FAIL.
+        for bad_status, bad_auth in (
+            ("warning", "unauthenticated"),
+            ("warning", "authenticated"),
+            ("disabled", "unknown"),
+            ("ready", "unauthenticated"),
+        ):
+            _set_provider_probe(p_status=bad_status, auth_status=bad_auth, checked_offset_s=20.0)
+            res_bad = self._run_check_providers(now_offset_s=125.0, applied_patches=set(), runtime_env=claude_env)
+            self.assertEqual(res_bad.status, "FAIL", f"Expected FAIL for claudeAgent {bad_status}/{bad_auth}, got {res_bad}")
+
+        # 6. Negative: Non-claudeAgent providers with status="warning" + auth="unknown" + timeout msg -> FAIL.
+        for other_prov in ("antigravity", "opencode", "codex", "pi"):
+            _set_provider_probe(
+                provider=other_prov,
+                p_status="warning",
+                auth_status="unknown",
+                msg="Timed out after 30s while checking status.",
+                checked_offset_s=20.0,
+            )
+            res_other = self._run_check_providers(now_offset_s=125.0, applied_patches=set())
+            self.assertEqual(res_other.status, "FAIL", f"Expected FAIL for {other_prov} warning timeout, got {res_other}")
 
     def test_check_providers_malformed_usage_fields_naive_iso_and_non_ascii_digits(self) -> None:
         # 1. Non-dict usageLimits (list, str, int, bool) MUST fail cleanly without AttributeError.
@@ -2552,24 +3653,127 @@ class TestCheckProviders(unittest.TestCase):
                 )
             self.assertEqual(got, 15.0, f"Expected default 15.0 for non-ASCII/invalid {bad_timeout!r}, got {got}")
 
-        # Huge ASCII digit string must cap safely at 300.0 without hitting Python int-string limit
+        # Upstream snapshotProbe.ts ignores values > 2_147_483_647 ms (signed 32-bit Node timer max),
+        # falling back to default_s rather than clamping to max_s; values == 2_147_483_647 cap to max_s.
+        for over_max in ("2147483648", "9" * 5000):
+            with (
+                mock.patch.object(
+                    t3v,
+                    "read_runtime_probe_env",
+                    return_value=({"T3CODE_OPENCODE_PROBE_TIMEOUT_MS": over_max}, "server_proc"),
+                ),
+                mock.patch.dict(os.environ, {}, clear=False),
+            ):
+                os.environ.pop("T3CODE_OPENCODE_PROBE_TIMEOUT_MS", None)
+                got_over_usage = t3v.read_server_probe_timeout_s(
+                    self.runtime,
+                    "opencode",
+                    5.0,
+                    applied_patches={"local-opencode-cold-start"},
+                    probe_kind="usage",
+                )
+                got_over_health = t3v.read_server_probe_timeout_s(
+                    self.runtime,
+                    "opencode",
+                    30.0,
+                    applied_patches={"local-opencode-cold-start"},
+                    probe_kind="health",
+                )
+            self.assertEqual(got_over_usage, 5.0, f"Expected default 5.0 for >int32 {over_max[:16]!r}")
+            self.assertEqual(got_over_health, 30.0, f"Expected default 30.0 for >int32 {over_max[:16]!r}")
+
         with (
             mock.patch.object(
                 t3v,
                 "read_runtime_probe_env",
-                return_value=({"T3CODE_OPENCODE_PROBE_TIMEOUT_MS": "9" * 5000}, "server_proc"),
+                return_value=({"T3CODE_OPENCODE_PROBE_TIMEOUT_MS": "2147483647"}, "server_proc"),
             ),
             mock.patch.dict(os.environ, {}, clear=False),
         ):
             os.environ.pop("T3CODE_OPENCODE_PROBE_TIMEOUT_MS", None)
-            got_huge = t3v.read_server_probe_timeout_s(
-                self.runtime,
-                "opencode",
-                15.0,
-                applied_patches={"local-opencode-cold-start"},
-                probe_kind="usage",
+            self.assertEqual(
+                t3v.read_server_probe_timeout_s(
+                    self.runtime,
+                    "opencode",
+                    5.0,
+                    applied_patches={"local-opencode-cold-start"},
+                    probe_kind="usage",
+                ),
+                20.0,
             )
-        self.assertEqual(got_huge, 300.0)
+            self.assertEqual(
+                t3v.read_server_probe_timeout_s(
+                    self.runtime,
+                    "opencode",
+                    30.0,
+                    applied_patches={"local-opencode-cold-start"},
+                    probe_kind="health",
+                ),
+                300.0,
+            )
+
+        # Patched opencode usage honors intermediate overrides (e.g. 12000ms -> 12.0s) and caps 60000ms at 20.0s.
+        for raw_ms, expected_s in (("12000", 12.0), ("60000", 20.0)):
+            with (
+                mock.patch.object(
+                    t3v,
+                    "read_runtime_probe_env",
+                    return_value=({"T3CODE_OPENCODE_PROBE_TIMEOUT_MS": raw_ms}, "server_proc"),
+                ),
+                mock.patch.dict(os.environ, {}, clear=False),
+            ):
+                os.environ.pop("T3CODE_OPENCODE_PROBE_TIMEOUT_MS", None)
+                got_oc = t3v.read_server_probe_timeout_s(
+                    self.runtime,
+                    "opencode",
+                    5.0,
+                    applied_patches={"local-opencode-cold-start"},
+                    probe_kind="usage",
+                )
+            self.assertEqual(got_oc, expected_s)
+
+        # Authoritative running server env ({}, "server_proc") MUST NOT fall back to verifier's os.environ!
+        # Non-authoritative fallback ({}, "env_config") DOES fall back to os.environ.
+        with mock.patch.dict(
+            os.environ,
+            {
+                "T3CODE_CLAUDE_PROBE_TIMEOUT_MS": "60000",
+                "T3CODE_OPENCODE_PROBE_TIMEOUT_MS": "60000",
+            },
+            clear=False,
+        ):
+            with mock.patch.object(t3v, "read_runtime_probe_env", return_value=({}, "server_proc")):
+                self.assertEqual(
+                    t3v.read_server_probe_timeout_s(self.runtime, "claudeAgent", 30.0, probe_kind="health"),
+                    30.0,
+                    "Authoritative server_proc env without key must ignore verifier os.environ",
+                )
+                self.assertEqual(
+                    t3v.read_server_probe_timeout_s(
+                        self.runtime,
+                        "opencode",
+                        5.0,
+                        applied_patches={"local-opencode-cold-start"},
+                        probe_kind="usage",
+                    ),
+                    5.0,
+                )
+            with mock.patch.object(t3v, "read_runtime_probe_env", return_value=({}, "env_config")):
+                self.assertEqual(
+                    t3v.read_server_probe_timeout_s(self.runtime, "claudeAgent", 30.0, probe_kind="health"),
+                    60.0,
+                    "Non-authoritative env_config fallback should still consult os.environ",
+                )
+                self.assertEqual(
+                    t3v.read_server_probe_timeout_s(
+                        self.runtime,
+                        "opencode",
+                        5.0,
+                        applied_patches={"local-opencode-cold-start"},
+                        probe_kind="usage",
+                    ),
+                    20.0,
+                )
 
 
 class TestCheckPatches(unittest.TestCase):
@@ -3213,6 +4417,20 @@ class TestCheckIntegrationsSkillsMigration(unittest.TestCase):
         hook_stub = '{"hooks": ["hook_claude_codex_session_start.py", "hook_claude_codex_stop_review.py"]}\n'
         (self.home / ".claude/settings.json").write_text(hook_stub, encoding="utf-8")
         (self.home / ".codex/hooks.json").write_text(hook_stub, encoding="utf-8")
+        env_conf = self.home / ".config/environment.d/50-t3code-probes.conf"
+        env_conf.parent.mkdir(parents=True, exist_ok=True)
+        env_conf.write_text(
+            "\n".join(f"{k}=60000" for k in t3v.ALL_PROBE_ENV_KEYS)
+            + "\nT3CODE_DESKTOP_LAUNCHER_PATH=/usr/bin/t3code-nightly\n",
+            encoding="utf-8",
+        )
+        fish_conf = self.home / ".config/fish/conf.d/t3code-probes.fish"
+        fish_conf.parent.mkdir(parents=True, exist_ok=True)
+        fish_conf.write_text(
+            "\n".join(f"set -gx {k} 60000" for k in t3v.ALL_PROBE_ENV_KEYS)
+            + "\nset -gx T3CODE_DESKTOP_LAUNCHER_PATH /usr/bin/t3code-nightly\n",
+            encoding="utf-8",
+        )
 
         # Antigravity profile with healthy non-skills links + enabled plugin
         self.prof = self.userdata / "providers/antigravity/profhash1234"
@@ -3674,6 +4892,881 @@ class TestCheckIntegrationsSkillsMigration(unittest.TestCase):
         self.assertEqual(res_fail_kept.status, "FAIL", f"Missing hook config must not downgrade FAIL to WARN: {res_fail_kept}")
         self.assertTrue(any("Missing harness plugin" in d for d in res_fail_kept.details))
         self.assertTrue(any("Missing hook config" in d for d in res_fail_kept.details))
+
+
+class TestCheckIntegrationsDesktopAndLauncherEnv(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self._tmp.name)
+        self.userdata = self.home / ".t3/userdata"
+        self.gemini_cfg = self.home / ".gemini/config"
+        self.plugin_dir = self.gemini_cfg / "plugins/hermes-self-improvement"
+        self.skills_target = self.gemini_cfg / "skills"
+
+        self.skills_target.mkdir(parents=True)
+        (self.plugin_dir / "rules").mkdir(parents=True)
+        (self.plugin_dir / "rules/AGENTS.md").write_text("# rules\n", encoding="utf-8")
+        (self.gemini_cfg / "hooks.json").write_text("{}\n", encoding="utf-8")
+        (self.gemini_cfg / "mcp_config.json").write_text("{}\n", encoding="utf-8")
+
+        rules_target = self.plugin_dir / "rules/AGENTS.md"
+        for rel in (
+            ".claude/CLAUDE.md",
+            ".codex/AGENTS.md",
+            ".config/opencode/AGENTS.md",
+            ".pi/agent/AGENTS.md",
+        ):
+            p = self.home / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.symlink_to(rules_target)
+        for rel in (
+            ".config/opencode/plugins/hermes-self-improvement.js",
+            ".pi/agent/extensions/hermes-self-improvement.ts",
+        ):
+            p = self.home / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("// ok\n", encoding="utf-8")
+        hook_stub = '{"hooks": ["hook_claude_codex_session_start.py", "hook_claude_codex_stop_review.py"]}\n'
+        (self.home / ".claude/settings.json").write_text(hook_stub, encoding="utf-8")
+        (self.home / ".codex/hooks.json").write_text(hook_stub, encoding="utf-8")
+
+        self.apps_dir = self.home / ".local/share/applications"
+        self.apps_dir.mkdir(parents=True)
+        self.env_conf = self.home / ".config/environment.d/50-t3code-probes.conf"
+        self.env_conf.parent.mkdir(parents=True)
+        self.fish_conf = self.home / ".config/fish/conf.d/t3code-probes.fish"
+        self.fish_conf.parent.mkdir(parents=True)
+
+        self.probe_pairs = [(k, "60000") for k in t3v.ALL_PROBE_ENV_KEYS]
+        self._write_valid_env_and_fish()
+
+    def _write_valid_env_and_fish(
+        self, *, launcher: str = "/usr/bin/t3code-nightly", val: str = "60000"
+    ) -> None:
+        self.env_conf.write_text(
+            "\n".join(f"{k}={val}" for k in t3v.ALL_PROBE_ENV_KEYS)
+            + f"\nT3CODE_DESKTOP_LAUNCHER_PATH={launcher}\n",
+            encoding="utf-8",
+        )
+        self.fish_conf.write_text(
+            "# comment\n"
+            + "\n".join(f"set -gx {k} {val}" for k in t3v.ALL_PROBE_ENV_KEYS)
+            + f"\nset -gx T3CODE_DESKTOP_LAUNCHER_PATH {launcher}\n",
+            encoding="utf-8",
+        )
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _run_check(
+        self,
+        *,
+        do_fix: bool = False,
+        pkg_name: str = "t3code-nightly-bin",
+        systemd_has_probes: bool = True,
+        fake_existing_launchers: set[str] | None = None,
+    ) -> Any:
+        real_is_file = Path.is_file
+
+        def _patched_is_file(path_self: Path) -> bool:
+            if fake_existing_launchers is not None and str(path_self) in (
+                "/usr/bin/t3code-nightly",
+                "/usr/bin/t3code",
+            ):
+                return str(path_self) in fake_existing_launchers
+            return real_is_file(path_self)
+
+        # Parse REAL temp 50-t3code-probes.conf and t3code-probes.fish (no read_probe_env_assignments mock).
+        with (
+            mock.patch.object(t3v, "HOME", self.home),
+            mock.patch.object(t3v, "USERDATA", self.userdata),
+            mock.patch.object(t3v, "CACHES", self.home / ".t3/caches"),
+            mock.patch.object(t3v, "GEMINI_CONFIG", self.gemini_cfg),
+            mock.patch.object(t3v, "PLUGIN_DIR", self.plugin_dir),
+            mock.patch.object(t3v, "systemd_user_has_probe_envs", return_value=systemd_has_probes),
+            mock.patch.object(Path, "is_file", _patched_is_file),
+        ):
+            return t3v.check_integrations(do_fix=do_fix, pkg_name=pkg_name)
+
+    def test_systemd_user_has_probe_envs_parsing_and_launcher_requirement(self) -> None:
+        pairs = [
+            ("T3CODE_A_PROBE_TIMEOUT_MS", "60000"),
+            ("T3CODE_DESKTOP_LAUNCHER_PATH", "/usr/bin/t3code-nightly"),
+        ]
+        self.assertFalse(t3v.systemd_user_has_probe_envs([]))
+        with mock.patch.object(
+            t3v,
+            "run_cmd",
+            return_value=(
+                0,
+                "PATH=/usr/bin\nT3CODE_A_PROBE_TIMEOUT_MS=60000\nT3CODE_DESKTOP_LAUNCHER_PATH=/usr/bin/t3code-nightly\n",
+                "",
+            ),
+        ):
+            self.assertTrue(t3v.systemd_user_has_probe_envs(pairs))
+        # Missing T3CODE_DESKTOP_LAUNCHER_PATH or wrong channel -> False.
+        for bad_out in (
+            "T3CODE_A_PROBE_TIMEOUT_MS=60000\n",
+            "T3CODE_A_PROBE_TIMEOUT_MS=60000\nT3CODE_DESKTOP_LAUNCHER_PATH=/usr/bin/t3code\n",
+            "T3CODE_A_PROBE_TIMEOUT_MS=30000\nT3CODE_DESKTOP_LAUNCHER_PATH=/usr/bin/t3code-nightly\n",
+        ):
+            with mock.patch.object(t3v, "run_cmd", return_value=(0, bad_out, "")):
+                self.assertFalse(t3v.systemd_user_has_probe_envs(pairs))
+        with mock.patch.object(t3v, "run_cmd", return_value=(1, "", "no dbus")):
+            self.assertFalse(t3v.systemd_user_has_probe_envs(pairs))
+
+        # Verify check_integrations ALWAYS passes ALL 7 timeouts AND exact T3CODE_DESKTOP_LAUNCHER_PATH
+        # to systemd_user_has_probe_envs — even when 50-t3code-probes.conf is missing or has 1 of 7 keys!
+        url_desktop = self.apps_dir / "com.t3tools.T3Code.desktop"
+        url_desktop.write_text("[Desktop Entry]\nExec=/usr/bin/t3code-nightly %U\n", encoding="utf-8")
+        for conf_state in ("valid", "missing", "one-of-seven"):
+            if conf_state == "valid":
+                self._write_valid_env_and_fish()
+            elif conf_state == "missing":
+                self.env_conf.unlink(missing_ok=True)
+            else:
+                self.env_conf.write_text(
+                    "T3CODE_CLAUDE_PROBE_TIMEOUT_MS=60000\nT3CODE_DESKTOP_LAUNCHER_PATH=/usr/bin/t3code-nightly\n",
+                    encoding="utf-8",
+                )
+            captured: list[list[tuple[str, str]]] = []
+
+            def _spy_sd(expected: list[tuple[str, str]], cap: list[list[tuple[str, str]]] = captured) -> bool:
+                cap.append(list(expected))
+                return True
+
+            with (
+                mock.patch.object(t3v, "HOME", self.home),
+                mock.patch.object(t3v, "USERDATA", self.userdata),
+                mock.patch.object(t3v, "CACHES", self.home / ".t3/caches"),
+                mock.patch.object(t3v, "GEMINI_CONFIG", self.gemini_cfg),
+                mock.patch.object(t3v, "PLUGIN_DIR", self.plugin_dir),
+                mock.patch.object(t3v, "systemd_user_has_probe_envs", side_effect=_spy_sd),
+            ):
+                res = t3v.check_integrations(do_fix=False, pkg_name="t3code-nightly-bin")
+            self.assertEqual(
+                captured,
+                [[*self.probe_pairs, ("T3CODE_DESKTOP_LAUNCHER_PATH", "/usr/bin/t3code-nightly")]],
+                f"systemd check must always require all 7 keys + launcher (state={conf_state})",
+            )
+            if conf_state == "valid":
+                self.assertEqual(res.status, "PASS")
+            else:
+                self.assertEqual(res.status, "WARN", f"state={conf_state} must WARN, got {res}")
+
+    def test_env_conf_and_fish_conf_all_7_keys_low_values_missing_and_long_fish_opts(self) -> None:
+        launchers = {"/usr/bin/t3code-nightly", "/usr/bin/t3code"}
+
+        # 1. Missing 50-t3code-probes.conf and missing t3code-probes.fish -> WARN without --fix; created by --fix!
+        self.env_conf.unlink()
+        self.fish_conf.unlink()
+        res_missing = self._run_check(do_fix=False, fake_existing_launchers=launchers)
+        self.assertEqual(res_missing.status, "WARN")
+        self.assertTrue(any("Missing" in d and "50-t3code-probes.conf" in d for d in res_missing.details))
+        self.assertTrue(any("Missing" in d and "t3code-probes.fish" in d for d in res_missing.details))
+
+        res_created = self._run_check(do_fix=True, fake_existing_launchers=launchers)
+        self.assertEqual(res_created.status, "PASS", f"Expected PASS after creation, got {res_created}")
+        self.assertTrue(self.env_conf.is_file() and self.fish_conf.is_file())
+        self.assertTrue(
+            any("systemctl --user set-environment T3CODE_DESKTOP_LAUNCHER_PATH=/usr/bin/t3code-nightly" in f for f in res_created.fixed),
+            f"Expected live-session hint in fixed: {res_created.fixed}",
+        )
+        self.assertEqual(self._run_check(do_fix=False, fake_existing_launchers=launchers).status, "PASS")
+
+        # 2. 1-of-7 keys in 50-t3code-probes.conf AND 1-of-7 in t3code.desktop MUST NOT silently pass!
+        self.env_conf.write_text(
+            "T3CODE_CLAUDE_PROBE_TIMEOUT_MS=60000\nT3CODE_DESKTOP_LAUNCHER_PATH=/usr/bin/t3code-nightly\n",
+            encoding="utf-8",
+        )
+        main_desktop = self.apps_dir / "t3code.desktop"
+        main_desktop.write_text(
+            "[Desktop Entry]\nExec=env T3CODE_CLAUDE_PROBE_TIMEOUT_MS=60000 T3CODE_DESKTOP_LAUNCHER_PATH=/usr/bin/t3code-nightly t3code-nightly %U\n",
+            encoding="utf-8",
+        )
+        res_one = self._run_check(do_fix=False, fake_existing_launchers=launchers)
+        self.assertEqual(res_one.status, "WARN")
+        self.assertTrue(any("missing 6/7 probe key(s)" in d for d in res_one.details), f"Got {res_one.details}")
+        self.assertTrue(any("t3code.desktop" in d for d in res_one.details), f"t3code.desktop must also fail on 1/7 keys: {res_one.details}")
+
+        res_one_fix = self._run_check(do_fix=True, fake_existing_launchers=launchers)
+        self.assertEqual(res_one_fix.status, "PASS", f"Expected PASS after fix, got {res_one_fix}")
+        env_lines = self.env_conf.read_text(encoding="utf-8").splitlines()
+        for k in t3v.ALL_PROBE_ENV_KEYS:
+            self.assertIn(f"{k}=60000", env_lines)
+        self.assertIn("TryExec=t3code-nightly", main_desktop.read_text(encoding="utf-8").splitlines())
+        main_desktop.unlink()
+
+        # 3. Low / invalid timeout values (5, 30000, 2147483648) -> WARN without --fix, restored to 60000 by --fix.
+        for bad_val in ("5", "30000", "2147483648", "notanumber"):
+            self.env_conf.write_text(
+                "\n".join(
+                    f"{k}={bad_val if k == 'T3CODE_CLAUDE_PROBE_TIMEOUT_MS' else '60000'}"
+                    for k in t3v.ALL_PROBE_ENV_KEYS
+                )
+                + "\nT3CODE_DESKTOP_LAUNCHER_PATH=/usr/bin/t3code-nightly\n",
+                encoding="utf-8",
+            )
+            res_low = self._run_check(do_fix=False, fake_existing_launchers=launchers)
+            self.assertEqual(res_low.status, "WARN", f"Low/bad value {bad_val!r} must WARN, got {res_low}")
+            self.assertTrue(any(f"T3CODE_CLAUDE_PROBE_TIMEOUT_MS={bad_val}" in d for d in res_low.details))
+            res_low_fix = self._run_check(do_fix=True, fake_existing_launchers=launchers)
+            self.assertEqual(res_low_fix.status, "PASS", f"Expected PASS after fix for {bad_val!r}, got {res_low_fix}")
+            self.assertIn("T3CODE_CLAUDE_PROBE_TIMEOUT_MS=60000", self.env_conf.read_text(encoding="utf-8").splitlines())
+
+        # 3b. Strict canonical 50-t3code-probes.conf: reject backslash line continuations (both assignment and
+        #     comment lines), unbalanced/mixed quotes, and arbitrary extra lines; regenerate cleanly under --fix.
+        env_valid_body = (
+            "# Header comment\n"
+            + "\n".join(f"{k}=60000" for k in t3v.ALL_PROBE_ENV_KEYS)
+            + "\nT3CODE_DESKTOP_LAUNCHER_PATH=/usr/bin/t3code-nightly\n"
+        )
+        bad_env_contents = (
+            env_valid_body.replace(
+                "T3CODE_CLAUDE_PROBE_TIMEOUT_MS=60000",
+                "T3CODE_CLAUDE_PROBE_TIMEOUT_MS=60000 \\",
+            ),
+            "# broken header \\\n" + env_valid_body,
+            env_valid_body.replace(
+                "T3CODE_CLAUDE_PROBE_TIMEOUT_MS=60000",
+                "T3CODE_CLAUDE_PROBE_TIMEOUT_MS='60000",
+            ),
+            env_valid_body.replace(
+                "T3CODE_CLAUDE_PROBE_TIMEOUT_MS=60000",
+                "T3CODE_CLAUDE_PROBE_TIMEOUT_MS='60000\"",
+            ),
+            env_valid_body + "FOO=bar\n",
+        )
+        for bad_env_txt in bad_env_contents:
+            self.env_conf.write_text(bad_env_txt, encoding="utf-8")
+            res_be = self._run_check(do_fix=False, fake_existing_launchers=launchers)
+            self.assertEqual(res_be.status, "WARN", f"Malformed env.conf must WARN ({bad_env_txt!r}), got {res_be}")
+            self.assertTrue(any("non-canonical/unexpected" in d for d in res_be.details), f"Got {res_be.details}")
+            res_be_fix = self._run_check(do_fix=True, fake_existing_launchers=launchers)
+            self.assertEqual(res_be_fix.status, "PASS", f"Expected PASS after env.conf fix, got {res_be_fix}")
+            self.assertEqual(
+                self.env_conf.read_text(encoding="utf-8").splitlines(),
+                env_valid_body.splitlines(),
+            )
+
+        # 4. Fish long options / conflicting / erase / universal / chained / fragmented var name /
+        #    backslash continuation / if...end blocks MUST be caught & cleanly regenerated with zero orphans!
+        fish_valid_body = (
+            "# comment\n"
+            + "\n".join(f"set -gx {k} 60000" for k in t3v.ALL_PROBE_ENV_KEYS)
+            + "\nset -gx T3CODE_DESKTOP_LAUNCHER_PATH /usr/bin/t3code-nightly\n"
+        )
+        for bad_fish_extra in (
+            "set --global --export T3CODE_DESKTOP_LAUNCHER_PATH /usr/bin/t3code\n",
+            "set --global --export T3CODE_DESKTOP_LAUNCHER_PATH /usr/bin/t3code-nightly\n",
+            "set --erase T3CODE_DESKTOP_LAUNCHER_PATH\n",
+            "set --universal T3CODE_DESKTOP_LAUNCHER_PATH /usr/bin/t3code-nightly\n",
+            "set -U T3CODE_CLAUDE_PROBE_TIMEOUT_MS 5\n",
+            "set -gx FOO 1; set -gx T3CODE_DESKTOP_LAUNCHER_PATH /bad\n",
+            "set T3CODE_DESKTOP_LAUNCHER_PATH /usr/bin/t3code-nightly\n",
+            'set -gx T3CODE_DESKTOP_LAUNCHER_"PATH" /bad\n',
+            "set -gx T3CODE_CLAUDE_PROBE_TIMEOUT_MS 60000 \\\n",
+            "if status is-interactive\n    set -gx T3CODE_CLAUDE_PROBE_TIMEOUT_MS 5000\nend\n",
+        ):
+            self.fish_conf.write_text(fish_valid_body + bad_fish_extra, encoding="utf-8")
+            res_bf = self._run_check(do_fix=False, fake_existing_launchers=launchers)
+            self.assertEqual(res_bf.status, "WARN", f"Fish override {bad_fish_extra!r} must WARN, got {res_bf}")
+            self.assertTrue(any("non-canonical/conflicting" in d for d in res_bf.details), f"Got {res_bf.details}")
+            res_bf_fix = self._run_check(do_fix=True, fake_existing_launchers=launchers)
+            self.assertEqual(res_bf_fix.status, "PASS", f"Expected PASS after fish fix, got {res_bf_fix}")
+            self.assertEqual(
+                self.fish_conf.read_text(encoding="utf-8").splitlines(),
+                fish_valid_body.splitlines(),
+            )
+        fish_bin = shutil.which("fish")
+        if fish_bin:
+            chk = subprocess.run(
+                [fish_bin, "--no-execute", str(self.fish_conf)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(chk.returncode, 0, f"fish --no-execute failed: {chk.stderr}")
+
+        # 5. Channel switch to stable (t3code-bin) updates both conf and fish cleanly.
+        res_stable_warn = self._run_check(do_fix=False, pkg_name="t3code-bin", fake_existing_launchers=launchers)
+        self.assertEqual(res_stable_warn.status, "WARN")
+        res_stable_fix = self._run_check(do_fix=True, pkg_name="t3code-bin", fake_existing_launchers=launchers)
+        self.assertEqual(res_stable_fix.status, "PASS", f"Expected PASS, got {res_stable_fix}")
+        self.assertIn("T3CODE_DESKTOP_LAUNCHER_PATH=/usr/bin/t3code", self.env_conf.read_text(encoding="utf-8").splitlines())
+        self.assertNotIn("T3CODE_DESKTOP_LAUNCHER_PATH=/usr/bin/t3code-nightly", self.env_conf.read_text(encoding="utf-8").splitlines())
+        self.assertIn("set -gx T3CODE_DESKTOP_LAUNCHER_PATH /usr/bin/t3code", self.fish_conf.read_text(encoding="utf-8").splitlines())
+
+    def test_url_desktop_and_main_desktop_strict_exec_grammar_ini_tryexec_and_values(self) -> None:
+        launchers = {"/usr/bin/t3code-nightly", "/usr/bin/t3code"}
+        url_desktop = self.apps_dir / "com.t3tools.T3Code.desktop"
+        main_desktop = self.apps_dir / "t3code.desktop"
+        probe_env_str = " ".join(f"{k}={v}" for k, v in self.probe_pairs)
+        full_env_str = f"{probe_env_str} T3CODE_DESKTOP_LAUNCHER_PATH=/usr/bin/t3code-nightly"
+
+        # 1. com.t3tools.T3Code.desktop without env wrapper PASSES when systemd exports all 7 timeouts + launcher,
+        #    and WARNs when systemd lacks them (fixing with ALL 7 timeouts + T3CODE_DESKTOP_LAUNCHER_PATH).
+        url_desktop.write_text("[Desktop Entry]\nExec=/usr/bin/t3code-nightly %U\n", encoding="utf-8")
+        res_sd_ok = self._run_check(do_fix=False, systemd_has_probes=True, fake_existing_launchers=launchers)
+        self.assertEqual(res_sd_ok.status, "PASS", f"Expected PASS when systemd has all envs, got {res_sd_ok}")
+
+        # FreeDesktop optional spaces around '=' with valid value -> PASS.
+        url_desktop.write_text("[Desktop Entry]\nExec = /usr/bin/t3code-nightly %U\n", encoding="utf-8")
+        self.assertEqual(
+            self._run_check(do_fix=False, systemd_has_probes=True, fake_existing_launchers=launchers).status,
+            "PASS",
+        )
+        url_desktop.write_text("[Desktop Entry]\nExec=/usr/bin/t3code-nightly %U\n", encoding="utf-8")
+
+        res_nosd_warn = self._run_check(do_fix=False, systemd_has_probes=False, fake_existing_launchers=launchers)
+        self.assertEqual(res_nosd_warn.status, "WARN", f"Expected WARN without systemd envs, got {res_nosd_warn}")
+        self.assertTrue(
+            any("systemctl --user set-environment T3CODE_DESKTOP_LAUNCHER_PATH=/usr/bin/t3code-nightly" in d for d in res_nosd_warn.details),
+            f"Expected live-session export hint, got {res_nosd_warn.details}",
+        )
+        res_nosd_fix = self._run_check(do_fix=True, systemd_has_probes=False, fake_existing_launchers=launchers)
+        self.assertEqual(res_nosd_fix.status, "PASS")
+        self.assertEqual(
+            url_desktop.read_text(encoding="utf-8"),
+            f"[Desktop Entry]\nExec=env {full_env_str} /usr/bin/t3code-nightly %U\n",
+        )
+
+        # Existing valid env-wrapped com.t3tools.T3Code.desktop (including /usr/bin/env and double-quoted args)
+        # PASSES without churn when systemd has required envs.
+        res_wrapped_ok = self._run_check(do_fix=True, systemd_has_probes=True, fake_existing_launchers=launchers)
+        self.assertEqual(res_wrapped_ok.status, "PASS")
+        self.assertEqual(res_wrapped_ok.fixed, [])
+
+        url_desktop.write_text(
+            '[Desktop Entry]\nExec=/usr/bin/env "T3CODE_CLAUDE_PROBE_TIMEOUT_MS=60000" "/usr/bin/t3code-nightly" %U\n',
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            self._run_check(do_fix=False, systemd_has_probes=True, fake_existing_launchers=launchers).status,
+            "PASS",
+        )
+
+        # 2. Strict grammar, token order, exact values, exact ['%U'] trailing args, stale vars, /opt bypass,
+        #    and spaced bad overrides ALL fail closed EVEN when systemd_has_probes=True!
+        bad_url_execs = (
+            "Exec=/opt/t3code-nightly/t3code %U",
+            "Exec = /opt/t3code-nightly/t3code %U",
+            "Exec=/usr/bin/t3code-nightly",
+            "Exec=/usr/bin/t3code-nightly %F",
+            "Exec=/usr/bin/t3code-nightly --foo %U",
+            "Exec=/usr/bin/t3code-nightly %U %U",
+            "Exec=/usr/bin/t3code-nightly %Z; rm x",
+            'Exec=/usr/bin/t3code-nightly "%Z; rm x"',
+            'Exec=/usr/bin/t3code-nightly "%U"',
+            "Exec=env PATH=/evil /usr/bin/t3code-nightly %U",
+            "Exec=env LD_PRELOAD=/evil.so /usr/bin/t3code-nightly %U",
+            "Exec=env FOO=bar /usr/bin/t3code-nightly %U",
+            "Exec=env T3CODE_LEGACY_TIMEOUT_MS=5000 /usr/bin/t3code-nightly %U",
+            "Exec=env T3CODE_CLAUDE_PROBE_TIMEOUT_MS=5000 /usr/bin/t3code-nightly %U",
+            "Exec=env T3CODE_DESKTOP_LAUNCHER_PATH=/opt/t3code-nightly/t3code /usr/bin/t3code-nightly %U",
+            "Exec=env T3CODE_DESKTOP_LAUNCHER_PATH=/usr/bin/t3code /usr/bin/t3code-nightly %U",
+            "Exec=env /usr/bin/t3code-nightly T3CODE_DESKTOP_LAUNCHER_PATH=/usr/bin/t3code-nightly %U",
+            "Exec=T3CODE_CLAUDE_PROBE_TIMEOUT_MS=60000 /usr/bin/t3code-nightly %U",
+            "Exec=env T3CODE_CLAUDE_PROBE_TIMEOUT_MS='60000' /usr/bin/t3code-nightly %U",
+            'Exec=env "T3CODE_CLAUDE_PROBE_TIMEOUT_MS=60000 /usr/bin/t3code-nightly %U',
+            'Exec=env T3CODE_CLAUDE_PROBE_TIMEOUT_MS="60000" /usr/bin/t3code-nightly %U',
+            'Exec=env "T3CODE_CLAUDE_PROBE_TIMEOUT_MS=60000\\x" /usr/bin/t3code-nightly %U',
+            "Exec=env -u T3CODE_CLAUDE_PROBE_TIMEOUT_MS /usr/bin/t3code-nightly %U",
+            "Exec=env /usr/bin/t3code-nightly %U",
+            "Exec=env T3CODE_CLAUDE_PROBE_TIMEOUT_MS=60000 T3CODE_CLAUDE_PROBE_TIMEOUT_MS=60000 /usr/bin/t3code-nightly %U",
+        )
+        for bad_exec in bad_url_execs:
+            url_desktop.write_text(f"[Desktop Entry]\n{bad_exec}\n", encoding="utf-8")
+            res_bad = self._run_check(do_fix=False, systemd_has_probes=True, fake_existing_launchers=launchers)
+            self.assertEqual(res_bad.status, "WARN", f"Expected WARN for {bad_exec!r}, got {res_bad}")
+            res_fixed = self._run_check(do_fix=True, systemd_has_probes=True, fake_existing_launchers=launchers)
+            self.assertEqual(res_fixed.status, "PASS", f"Expected PASS after fix for {bad_exec!r}, got {res_fixed}")
+            self.assertEqual(
+                url_desktop.read_text(encoding="utf-8"),
+                "[Desktop Entry]\nExec=/usr/bin/t3code-nightly %U\n",
+            )
+
+        # 2b. INI section scoping: missing Exec=, duplicate Exec=/TryExec=, and untouched [Desktop Action].
+        action_block = "[Desktop Action new-window]\nName=New Window\nExec=/usr/bin/t3code-nightly --new-window\n"
+        # Missing Exec= inside [Desktop Entry] (even though [Desktop Action] has Exec=!) -> WARN, inserted under [Desktop Entry].
+        url_desktop.write_text(f"[Desktop Entry]\nName=T3 Code\n{action_block}", encoding="utf-8")
+        res_no_exec = self._run_check(do_fix=False, systemd_has_probes=True, fake_existing_launchers=launchers)
+        self.assertEqual(res_no_exec.status, "WARN")
+        self.assertTrue(any("missing Exec= in [Desktop Entry]" in d for d in res_no_exec.details))
+        res_ins = self._run_check(do_fix=True, systemd_has_probes=True, fake_existing_launchers=launchers)
+        self.assertEqual(res_ins.status, "PASS", f"Expected PASS after insert, got {res_ins}")
+        self.assertEqual(
+            url_desktop.read_text(encoding="utf-8"),
+            f"[Desktop Entry]\nExec=/usr/bin/t3code-nightly %U\nName=T3 Code\n{action_block}",
+        )
+
+        # Duplicate Exec= (spaced second override) + duplicate TryExec= -> WARN, deduplicated under --fix while keeping [Desktop Action].
+        url_desktop.write_text(
+            f"[Desktop Entry]\nExec=/usr/bin/t3code-nightly %U\nExec = /opt/evil %U\nTryExec=/usr/bin/t3code-nightly\nTryExec = /opt/evil\n{action_block}",
+            encoding="utf-8",
+        )
+        res_dup = self._run_check(do_fix=False, systemd_has_probes=True, fake_existing_launchers=launchers)
+        self.assertEqual(res_dup.status, "WARN")
+        self.assertTrue(any("duplicate Exec= entries" in d for d in res_dup.details))
+        self.assertTrue(any("duplicate TryExec= entries" in d for d in res_dup.details))
+        res_dedup = self._run_check(do_fix=True, systemd_has_probes=True, fake_existing_launchers=launchers)
+        self.assertEqual(res_dedup.status, "PASS", f"Expected PASS after dedup, got {res_dedup}")
+        self.assertEqual(
+            url_desktop.read_text(encoding="utf-8"),
+            f"[Desktop Entry]\nExec=/usr/bin/t3code-nightly %U\nTryExec=/usr/bin/t3code-nightly\n{action_block}",
+        )
+
+        # Missing [Desktop Entry] section or duplicate [Desktop Entry] section -> WARN fail closed even under --fix.
+        for bad_ini in (
+            "Name=NoSection\nExec=/usr/bin/t3code-nightly %U\n",
+            "[Desktop Entry]\nExec=/usr/bin/t3code-nightly %U\n[Desktop Entry]\nExec=/opt/evil %U\n",
+        ):
+            url_desktop.write_text(bad_ini, encoding="utf-8")
+            self.assertEqual(
+                self._run_check(do_fix=True, systemd_has_probes=True, fake_existing_launchers=launchers).status,
+                "WARN",
+            )
+
+        # 3. Channel switch to stable (t3code-bin): /usr/bin/t3code-nightly MUST NOT substring-match /usr/bin/t3code!
+        self._write_valid_env_and_fish(launcher="/usr/bin/t3code")
+        url_desktop.write_text("[Desktop Entry]\nExec=/usr/bin/t3code-nightly %U\n", encoding="utf-8")
+        res_sw_warn = self._run_check(
+            do_fix=False, pkg_name="t3code-bin", systemd_has_probes=True, fake_existing_launchers=launchers
+        )
+        self.assertEqual(res_sw_warn.status, "WARN", f"Nightly launcher must WARN on t3code-bin: {res_sw_warn}")
+        res_sw_fix = self._run_check(
+            do_fix=True, pkg_name="t3code-bin", systemd_has_probes=True, fake_existing_launchers=launchers
+        )
+        self.assertEqual(res_sw_fix.status, "PASS")
+        self.assertEqual(
+            url_desktop.read_text(encoding="utf-8"),
+            "[Desktop Entry]\nExec=/usr/bin/t3code %U\n",
+        )
+        url_desktop.unlink()
+
+        # 4. t3code.desktop enforces strict grammar, exact values, exact ['%U'], AND TryExec= channel sync.
+        self._write_valid_env_and_fish(launcher="/usr/bin/t3code-nightly")
+        expected_main_exec = f"Exec=env {full_env_str} t3code-nightly %U"
+        bad_main_execs = (
+            f"Exec=env {probe_env_str} t3code-nightly %U",
+            "Exec=t3code-nightly %U",
+            f"Exec=env {full_env_str} t3code-nightly",
+            f"Exec=env {full_env_str} t3code-nightly %F",
+            f'Exec=env {full_env_str} t3code-nightly "%U"',
+            f"Exec=env PATH=/evil {full_env_str} t3code-nightly %U",
+            f"Exec=env LD_PRELOAD=/evil.so {full_env_str} t3code-nightly %U",
+            f"Exec=env {probe_env_str} T3CODE_DESKTOP_LAUNCHER_PATH=/usr/bin/t3code t3code-nightly %U",
+            f"Exec=env {probe_env_str.replace('T3CODE_CLAUDE_PROBE_TIMEOUT_MS=60000', 'T3CODE_CLAUDE_PROBE_TIMEOUT_MS=5000')} T3CODE_DESKTOP_LAUNCHER_PATH=/usr/bin/t3code-nightly t3code-nightly %U",
+            f"Exec=env t3code-nightly {full_env_str} %U",
+            f"Exec={full_env_str} t3code-nightly %U",
+            f"Exec=env {full_env_str.replace('60000', chr(39) + '60000' + chr(39), 1)} t3code-nightly %U",
+            f'Exec=env "{full_env_str} t3code-nightly %U',
+        )
+        for bad_exec in bad_main_execs:
+            main_desktop.write_text(
+                f"[Desktop Entry]\n{bad_exec}\nTryExec=t3code-nightly\n",
+                encoding="utf-8",
+            )
+            res_mw = self._run_check(do_fix=False, systemd_has_probes=True, fake_existing_launchers=launchers)
+            self.assertEqual(res_mw.status, "WARN", f"Expected WARN on t3code.desktop for {bad_exec!r}, got {res_mw}")
+            res_mf = self._run_check(do_fix=True, systemd_has_probes=True, fake_existing_launchers=launchers)
+            self.assertEqual(res_mf.status, "PASS", f"Expected PASS after fix for {bad_exec!r}, got {res_mf}")
+            self.assertEqual(
+                main_desktop.read_text(encoding="utf-8"),
+                f"[Desktop Entry]\n{expected_main_exec}\nTryExec=t3code-nightly\n",
+            )
+
+        # Missing TryExec= on t3code.desktop MUST WARN and be inserted under [Desktop Entry] by --fix.
+        main_desktop.write_text(f"[Desktop Entry]\n{expected_main_exec}\nName=T3 Code\n", encoding="utf-8")
+        res_missing_try = self._run_check(do_fix=False, systemd_has_probes=True, fake_existing_launchers=launchers)
+        self.assertEqual(res_missing_try.status, "WARN", f"Missing TryExec= on t3code.desktop must WARN, got {res_missing_try}")
+        self.assertTrue(any("missing TryExec=t3code-nightly in [Desktop Entry]" in d for d in res_missing_try.details))
+        res_missing_try_fix = self._run_check(do_fix=True, systemd_has_probes=True, fake_existing_launchers=launchers)
+        self.assertEqual(res_missing_try_fix.status, "PASS", f"Expected PASS after TryExec insert, got {res_missing_try_fix}")
+        self.assertEqual(
+            main_desktop.read_text(encoding="utf-8"),
+            f"[Desktop Entry]\nTryExec=t3code-nightly\n{expected_main_exec}\nName=T3 Code\n",
+        )
+
+        # TryExec= channel switch drift on t3code.desktop (nightly -> stable) is detected & fixed alongside Exec=.
+        self._write_valid_env_and_fish(launcher="/usr/bin/t3code")
+        res_try_warn = self._run_check(
+            do_fix=False, pkg_name="t3code-bin", systemd_has_probes=True, fake_existing_launchers=launchers
+        )
+        self.assertEqual(res_try_warn.status, "WARN")
+        self.assertTrue(any("TryExec=t3code-nightly" in d for d in res_try_warn.details))
+        res_try_fix = self._run_check(
+            do_fix=True, pkg_name="t3code-bin", systemd_has_probes=True, fake_existing_launchers=launchers
+        )
+        self.assertEqual(res_try_fix.status, "PASS", f"Expected PASS, got {res_try_fix}")
+        expected_stable_exec = (
+            f"Exec=env {probe_env_str} T3CODE_DESKTOP_LAUNCHER_PATH=/usr/bin/t3code t3code %U"
+        )
+        self.assertEqual(
+            main_desktop.read_text(encoding="utf-8"),
+            f"[Desktop Entry]\nTryExec=t3code\n{expected_stable_exec}\nName=T3 Code\n",
+        )
+
+    def test_symlink_safety_refuses_overwrite_under_fix_and_atomic_write(self) -> None:
+        launchers = {"/usr/bin/t3code-nightly", "/usr/bin/t3code"}
+        ext_dir = self.home / "dotfiles"
+        ext_dir.mkdir()
+
+        # Direct _write_text_atomic(refuse_symlink=True) raises ELOOP on symlinked file AND symlinked parent dir.
+        real_target = ext_dir / "target.conf"
+        real_target.write_text("original\n", encoding="utf-8")
+        sym_path = self.home / "sym.conf"
+        sym_path.symlink_to(real_target)
+        with self.assertRaises(OSError) as cm:
+            t3v._write_text_atomic(sym_path, "overwritten\n", refuse_symlink=True)
+        self.assertEqual(cm.exception.errno, errno.ELOOP)
+        self.assertTrue(sym_path.is_symlink())
+        self.assertEqual(real_target.read_text(encoding="utf-8"), "original\n")
+
+        sym_parent = self.home / "sym-parent"
+        sym_parent.symlink_to(ext_dir)
+        with self.assertRaises(OSError) as cm_parent:
+            t3v._write_text_atomic(sym_parent / "new.conf", "via-symlink-dir\n", refuse_symlink=True)
+        self.assertEqual(cm_parent.errno if hasattr(cm_parent, "errno") else cm_parent.exception.errno, errno.ELOOP)
+        self.assertFalse((ext_dir / "new.conf").exists())
+
+        # Dir-fd pinned _write_text_atomic(refuse_symlink=True): keeps validated parent dir_fd pinned
+        # across temp creation, lstat, os.replace(src_dir_fd=dir_fd, dst_dir_fd=dir_fd), and fsync(dir_fd).
+        # Even if path.parent is swapped for a symlink mid-write, the write lands ONLY in the original dir inode!
+        pinned_dir = self.home / "pinned-dir"
+        pinned_dir.mkdir()
+        pinned_target = pinned_dir / "safe.conf"
+        pinned_target.write_text("before\n", encoding="utf-8")
+        os.chmod(pinned_target, 0o600)
+        moved_dir = self.home / "pinned-dir-moved"
+        decoy_dir = self.home / "decoy-dir"
+        decoy_dir.mkdir()
+        seen_dir_fds: list[tuple[int | None, int | None]] = []
+        real_replace = os.replace
+
+        def _racy_replace(src: Any, dst: Any, *, src_dir_fd: int | None = None, dst_dir_fd: int | None = None) -> None:
+            seen_dir_fds.append((src_dir_fd, dst_dir_fd))
+            # Simulate attacker swapping path.parent -> symlink to decoy_dir right before os.replace!
+            if pinned_dir.exists() and not pinned_dir.is_symlink():
+                pinned_dir.rename(moved_dir)
+                pinned_dir.symlink_to(decoy_dir)
+            real_replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+        with mock.patch("os.replace", side_effect=_racy_replace):
+            t3v._write_text_atomic(pinned_target, "after-pinned\n", refuse_symlink=True)
+        self.assertEqual(len(seen_dir_fds), 1)
+        self.assertIsInstance(seen_dir_fds[0][0], int)
+        self.assertEqual(seen_dir_fds[0][0], seen_dir_fds[0][1])
+        self.assertEqual((moved_dir / "safe.conf").read_text(encoding="utf-8"), "after-pinned\n")
+        self.assertEqual(stat.S_IMODE(os.stat(moved_dir / "safe.conf").st_mode), 0o600)
+        self.assertFalse((decoy_dir / "safe.conf").exists())
+
+        # Symlinked drifted env_conf, fish_conf, url_desktop, and main_desktop MUST NOT be overwritten under --fix!
+        self.env_conf.unlink()
+        self.fish_conf.unlink()
+        ext_env = ext_dir / "50-t3code-probes.conf"
+        ext_env.write_text("T3CODE_CLAUDE_PROBE_TIMEOUT_MS=60000\n", encoding="utf-8")
+        self.env_conf.symlink_to(ext_env)
+
+        ext_fish = ext_dir / "t3code-probes.fish"
+        ext_fish.write_text("set -gx T3CODE_CLAUDE_PROBE_TIMEOUT_MS 60000\n", encoding="utf-8")
+        self.fish_conf.symlink_to(ext_fish)
+
+        ext_url = ext_dir / "com.t3tools.T3Code.desktop"
+        ext_url.write_text("[Desktop Entry]\nExec=/opt/t3code-nightly/t3code %U\n", encoding="utf-8")
+        url_desktop = self.apps_dir / "com.t3tools.T3Code.desktop"
+        url_desktop.symlink_to(ext_url)
+
+        ext_main = ext_dir / "t3code.desktop"
+        ext_main.write_text("[Desktop Entry]\nExec=t3code-nightly %U\nTryExec=t3code\n", encoding="utf-8")
+        main_desktop = self.apps_dir / "t3code.desktop"
+        main_desktop.symlink_to(ext_main)
+
+        res_sym = self._run_check(do_fix=True, systemd_has_probes=True, fake_existing_launchers=launchers)
+        self.assertEqual(res_sym.status, "WARN", f"Symlinked configs must WARN under --fix, got {res_sym}")
+        self.assertEqual(res_sym.fixed, [], f"Symlinked configs must NEVER be written: {res_sym.fixed}")
+        for sym, target, orig in (
+            (self.env_conf, ext_env, "T3CODE_CLAUDE_PROBE_TIMEOUT_MS=60000\n"),
+            (self.fish_conf, ext_fish, "set -gx T3CODE_CLAUDE_PROBE_TIMEOUT_MS 60000\n"),
+            (url_desktop, ext_url, "[Desktop Entry]\nExec=/opt/t3code-nightly/t3code %U\n"),
+            (main_desktop, ext_main, "[Desktop Entry]\nExec=t3code-nightly %U\nTryExec=t3code\n"),
+        ):
+            self.assertTrue(sym.is_symlink(), f"{sym} must remain a symlink")
+            self.assertEqual(target.read_text(encoding="utf-8"), orig)
+            self.assertTrue(
+                any(f"Refusing to overwrite symlinked {sym}" in d for d in res_sym.details),
+                f"Expected refusal detail for {sym}, got {res_sym.details}",
+            )
+
+        # Dangling symlink -> WARN (not silently ignored or replaced).
+        ext_env.unlink()
+        ext_fish.unlink()
+        ext_url.unlink()
+        ext_main.unlink()
+        res_dang = self._run_check(do_fix=True, systemd_has_probes=True, fake_existing_launchers=launchers)
+        self.assertEqual(res_dang.status, "WARN")
+        self.assertTrue(any("Dangling symlink:" in d for d in res_dang.details))
+
+        # Non-regular paths (real directory, symlink-to-directory, AND FIFO) at all 4 config/desktop paths
+        # MUST fail closed with WARN and NEVER be skipped, hung on, or overwritten under --fix!
+        for p in (self.env_conf, self.fish_conf, url_desktop, main_desktop):
+            p.unlink(missing_ok=True)
+        for kind in ("real-dir", "symlink-to-dir", "fifo"):
+            for idx, p in enumerate((self.env_conf, self.fish_conf, url_desktop, main_desktop)):
+                if kind == "real-dir":
+                    p.mkdir()
+                elif kind == "symlink-to-dir":
+                    target_dir = ext_dir / f"dir-target-{idx}"
+                    target_dir.mkdir(exist_ok=True)
+                    p.symlink_to(target_dir)
+                else:
+                    os.mkfifo(p)
+            res_nonreg = self._run_check(do_fix=True, systemd_has_probes=True, fake_existing_launchers=launchers)
+            self.assertEqual(res_nonreg.status, "WARN", f"{kind} must WARN, got {res_nonreg}")
+            self.assertEqual(res_nonreg.fixed, [], f"{kind} must NEVER be overwritten: {res_nonreg.fixed}")
+            for p in (self.env_conf, self.fish_conf, url_desktop, main_desktop):
+                self.assertTrue(
+                    any(f"Non-regular path (expected regular file): {p}" in d for d in res_nonreg.details),
+                    f"Missing Non-regular WARN for {p} ({kind}): {res_nonreg.details}",
+                )
+                if kind == "real-dir":
+                    self.assertTrue(p.is_dir() and not p.is_symlink())
+                    p.rmdir()
+                elif kind == "symlink-to-dir":
+                    self.assertTrue(p.is_symlink())
+                    p.unlink()
+                else:
+                    self.assertTrue(stat.S_ISFIFO(os.lstat(p).st_mode))
+                    p.unlink()
+
+
+class TestMainPostStartupPatchesRefresh(unittest.TestCase):
+    def _run_main(
+        self,
+        argv: list[str],
+        *,
+        server_running: bool | list[bool] = True,
+        predating: bool | list[bool] = False,
+        packages_seq: list[dict[str, str]] | None = None,
+        runtime_initial: dict[str, Any] | None = None,
+        runtime_after_wait: dict[str, Any] | None = None,
+        last_checked: dict[str, Any] | None = None,
+        check_package_ver_override: str | None = "__DEFAULT__",
+    ) -> tuple[int, dict[str, Any]]:
+        post_wait_payload = {
+            "package": "0.1.18_nightly.20261222.6600-1",
+            "upstream_version": "0.1.18-nightly.20261222.6600",
+            "active_sync": None,
+            "patches": [{"id": "pr-50251", "enabled": True, "applied": True}],
+        }
+        rt_init = runtime_initial if runtime_initial is not None else {
+            "pid": 4082,
+            "startedAt": "2026-12-22T01:46:27.206Z",
+            "serverVersion": "0.1.18-nightly.20261222.6600",
+        }
+        rt_post = runtime_after_wait if runtime_after_wait is not None else rt_init
+        pkgs_iter = iter(
+            packages_seq
+            if packages_seq is not None
+            else [{"t3code-nightly-bin": "0.1.18_nightly.20261222.6600-1"}] * 4
+        )
+        running_iter = iter(server_running) if isinstance(server_running, list) else None
+        predating_iter = iter(predating) if isinstance(predating, list) else None
+        seen: dict[str, Any] = {"events": []}
+
+        def _fake_pkgs() -> dict[str, str]:
+            try:
+                val = next(pkgs_iter)
+            except StopIteration:
+                val = (packages_seq or [{"t3code-nightly-bin": "0.1.18_nightly.20261222.6600-1"}])[-1]
+            seen["last_pkgs"] = val
+            return val
+
+        def _fake_running(_rt: Any) -> bool:
+            if running_iter is None:
+                return bool(server_running)
+            try:
+                return next(running_iter)
+            except StopIteration:
+                return server_running[-1]
+
+        def _fake_predating(_rt: Any, pkg_name: Any, raw_ver: Any) -> bool:
+            seen.setdefault("predating_calls", []).append((pkg_name, raw_ver))
+            if predating_iter is None:
+                return bool(predating)
+            try:
+                return next(predating_iter)
+            except StopIteration:
+                return predating[-1]
+
+        def _fake_fetch() -> tuple[int, dict[str, Any], str]:
+            seen["events"].append("fetch")
+            return (0, post_wait_payload, "")
+
+        def _fake_wait(rt: dict[str, Any] | None, wait_s: float) -> dict[str, Any] | None:
+            seen["events"].append("wait")
+            seen["wait_s"] = wait_s
+            return rt_post
+
+        def _fake_providers(rt: Any, *, server_alive: bool = True, applied_patches: set[str] | None = None) -> Any:
+            seen["providers_applied"] = applied_patches
+            return t3v.CheckResult("providers", "PASS", "ok")
+
+        def _fake_traces(
+            rt: Any,
+            *,
+            server_alive: bool = True,
+            server_healthy: bool = True,
+            applied_patches: set[str] | None = None,
+        ) -> Any:
+            seen["traces_applied"] = applied_patches
+            return t3v.CheckResult("traces", "PASS", "ok")
+
+        def _fake_patches(*, patches_status: Any = None, runtime: Any = None) -> Any:
+            seen["patches_status"] = patches_status
+            return t3v.CheckResult("patches", "PASS", "ok")
+
+        def _fake_check_package() -> tuple[Any, str | None, str | None]:
+            if check_package_ver_override != "__DEFAULT__":
+                return (t3v.CheckResult("package", "WARN", "ambiguous"), None, check_package_ver_override)
+            pkgs = seen.get("last_pkgs") or {"t3code-nightly-bin": "0.1.18_nightly.20261222.6600-1"}
+            pname, rver = next(iter(pkgs.items()))
+            return (
+                t3v.CheckResult("package", "PASS", "ok"),
+                pname,
+                t3v.normalize_pkg_version(rver),
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = Path(td)
+            state_dir = fake_home / "state"
+            state_dir.mkdir()
+            last_checked_path = state_dir / "last-checked.json"
+            if last_checked is not None:
+                last_checked_path.write_text(json.dumps(last_checked), encoding="utf-8")
+            stdout_buf = io.StringIO()
+            patches = [
+                mock.patch.object(sys, "argv", argv),
+                mock.patch.object(sys, "stdout", stdout_buf),
+                mock.patch.object(t3v, "HOME", fake_home),
+                mock.patch.object(t3v, "STATE_DIR", state_dir),
+                mock.patch.object(t3v, "LOCK_FILE", state_dir / "run.lock"),
+                mock.patch.object(t3v, "PACMAN_DB_LOCK", fake_home / "db.lck"),
+                mock.patch.object(t3v, "LAST_CHECKED_FILE", last_checked_path),
+                mock.patch.object(t3v, "LAST_REPORT_TXT", state_dir / "last-report.txt"),
+                mock.patch.object(t3v, "LAST_REPORT_JSON", state_dir / "last-report.json"),
+                mock.patch.object(t3v, "LAST_HARNESS_NOTIFY_FILE", state_dir / "last-harness-notify.json"),
+                mock.patch.object(t3v, "read_probe_env_assignments", return_value=[]),
+                mock.patch.object(t3v, "read_runtime_probe_env", return_value=({}, "env_config")),
+                mock.patch.object(t3v, "is_patches_lock_held", return_value=False),
+                mock.patch.object(t3v, "_fallback_harness_notify"),
+                mock.patch.object(
+                    t3v,
+                    "run_cmd",
+                    side_effect=AssertionError("unexpected real subprocess call in unit test"),
+                ),
+                mock.patch.object(t3v, "get_installed_packages", side_effect=_fake_pkgs),
+                mock.patch.object(t3v, "get_server_runtime", return_value=rt_init),
+                mock.patch.object(t3v, "is_server_running", side_effect=_fake_running),
+                mock.patch.object(t3v, "is_server_predating_package", side_effect=_fake_predating),
+                mock.patch.object(t3v, "fetch_patches_status", side_effect=_fake_fetch),
+                mock.patch.object(t3v, "maybe_wait_for_startup", side_effect=_fake_wait),
+                mock.patch.object(t3v, "check_package", side_effect=_fake_check_package),
+                mock.patch.object(t3v, "check_cli", return_value=t3v.CheckResult("cli", "PASS", "ok")),
+                mock.patch.object(t3v, "check_server", return_value=t3v.CheckResult("server", "PASS", "ok")),
+                mock.patch.object(t3v, "check_database", return_value=t3v.CheckResult("database", "PASS", "ok")),
+                mock.patch.object(t3v, "check_settings", return_value=t3v.CheckResult("settings", "PASS", "ok")),
+                mock.patch.object(t3v, "check_providers", side_effect=_fake_providers),
+                mock.patch.object(t3v, "check_traces", side_effect=_fake_traces),
+                mock.patch.object(t3v, "check_integrations", return_value=t3v.CheckResult("integrations", "PASS", "ok")),
+                mock.patch.object(t3v, "check_skills", return_value=t3v.CheckResult("skills", "PASS", "ok")),
+                mock.patch.object(t3v, "check_patches", side_effect=_fake_patches),
+                mock.patch.object(t3v, "send_notification"),
+            ]
+            with contextlib.ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                rc = t3v.main()
+        return rc, seen
+
+    def test_single_deferred_patches_fetch_across_modes_and_early_exits(self) -> None:
+        # 1. --on-update (default wait), --on-update --wait-startup 0, and --wait-startup 5 --no-state:
+        #    fetch_patches_status runs ONCE, strictly AFTER maybe_wait_for_startup (zero real subprocesses).
+        for argv in (
+            ["t3-verify", "--on-update"],
+            ["t3-verify", "--on-update", "--wait-startup", "0"],
+            ["t3-verify", "--wait-startup", "5", "--no-state"],
+        ):
+            rc, seen = self._run_main(argv)
+            self.assertEqual(rc, 0, f"Unexpected rc for {argv}: {rc}")
+            self.assertEqual(seen["events"], ["wait", "fetch"], f"Expected wait->fetch for {argv}, got {seen['events']}")
+            self.assertEqual(seen["providers_applied"], {"pr-50251"})
+            self.assertEqual(seen["traces_applied"], {"pr-50251"})
+            self.assertIsNone(seen["patches_status"][1]["active_sync"])
+
+        # 2. Plain, --fix, and --no-state: single fetch_patches_status, no wait.
+        for argv in (["t3-verify"], ["t3-verify", "--fix"], ["t3-verify", "--no-state"]):
+            rc, seen = self._run_main(argv)
+            self.assertEqual(rc, 0, f"Unexpected rc for {argv}: {rc}")
+            self.assertEqual(seen["events"], ["fetch"], f"Expected single fetch for {argv}, got {seen['events']}")
+
+        # 3. --on-update early exits (stopped server, LAST_CHECKED PASS, post-wait stop) make ZERO fetch calls.
+        rc_stop, seen_stop = self._run_main(["t3-verify", "--on-update"], server_running=False)
+        self.assertEqual(rc_stop, 0)
+        self.assertEqual(seen_stop["events"], [])
+
+        rc_cached, seen_cached = self._run_main(
+            ["t3-verify", "--on-update"],
+            last_checked={
+                "pkg_ver": "0.1.18-nightly.20261222.6600",
+                "raw_ver": "0.1.18_nightly.20261222.6600-1",
+                "server_ver": "0.1.18-nightly.20261222.6600",
+                "overall": "PASS",
+            },
+        )
+        self.assertEqual(rc_cached, 0)
+        self.assertEqual(seen_cached["events"], [])
+
+        rc_post_stop, seen_post_stop = self._run_main(
+            ["t3-verify", "--on-update"], server_running=[True, False]
+        )
+        self.assertEqual(rc_post_stop, 0)
+        self.assertEqual(seen_post_stop["events"], ["wait"])
+
+    def test_wait_startup_refreshes_pkg_and_fails_closed_on_predating_or_missing_versions(self) -> None:
+        # 1. Package upgrade during --wait-startup while older server PID stays alive:
+        #    check_providers and check_traces MUST receive applied_patches=None; check_patches still gets patches_status.
+        rc, seen = self._run_main(
+            ["t3-verify", "--wait-startup", "5", "--no-state"],
+            packages_seq=[
+                {"t3code-nightly-bin": "0.1.18_nightly.20261222.6600-1"},
+                {"t3code-nightly-bin": "0.1.18_nightly.20261222.6600-2"},
+            ],
+            predating=True,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen["events"], ["wait", "fetch"])
+        self.assertIsNone(seen["providers_applied"])
+        self.assertIsNone(seen["traces_applied"])
+        self.assertIsNotNone(seen["patches_status"][1])
+        self.assertIn(("t3code-nightly-bin", "0.1.18_nightly.20261222.6600-2"), seen["predating_calls"])
+
+        # 2. Missing serverVersion or missing/ambiguous pkg_ver MUST fail closed (applied_patches=None)!
+        rc_nosv, seen_nosv = self._run_main(
+            ["t3-verify", "--no-state"],
+            runtime_initial={"pid": 4082, "startedAt": "2026-12-22T01:46:27.206Z"},
+        )
+        self.assertEqual(rc_nosv, 0)
+        self.assertIsNone(seen_nosv["providers_applied"])
+        self.assertIsNone(seen_nosv["traces_applied"])
+
+        rc_nopkg, seen_nopkg = self._run_main(
+            ["t3-verify", "--no-state"],
+            check_package_ver_override=None,
+        )
+        self.assertEqual(rc_nopkg, 2)
+        self.assertIsNone(seen_nopkg["providers_applied"])
+        self.assertIsNone(seen_nopkg["traces_applied"])
 
 
 if __name__ == "__main__":

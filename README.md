@@ -7,8 +7,8 @@ Curated snapshot of the local host scripts, patch stack, packaging helpers, syst
 | Branch | Purpose |
 | --- | --- |
 | `main` | Clean fast-forward mirror of `pingdotgg/t3code` `main`. |
-| `fix/cold-start-probe-timeouts` | Clean 5-commit atomic stack of the active local cold-start probe patches rebased onto `v0.1.18-nightly.20261219.6491` (`fcd16695803e`): `antigravity-probe-cache`, `pi-cold-start`, `opencode-cold-start`, `relay-cold-start`, `github-cold-start`. |
-| `local/patched-nightly` | Rolling ref tracking the exact deployed patched nightly build (`fcd16695803e` + upstream PR #50250 + upstream PR #50251 + the 5 active local patches). |
+| `fix/cold-start-probe-timeouts` | Clean 5-commit atomic stack of the active local cold-start probe patches rebased onto `v0.1.18-nightly.20261222.6600` (`a382090f2ed0`): `antigravity-probe-cache`, `pi-cold-start`, `opencode-cold-start`, `relay-cold-start`, `github-cold-start`. |
+| `local/patched-nightly` | Rolling ref tracking the exact deployed patched nightly build (`a382090f2ed0` + upstream PR #50250 + upstream PR #50251 + the 5 active local patches). |
 | `local/host-tooling` | Orphan branch (this branch) archiving the curated host automation, patch configs, local `.patch` files, packaging helpers, systemd units, and pacman hooks. |
 | `fix/provider-initial-check-retry` | Open upstream PR #50250 (kept untouched). |
 | `fix/antigravity-probe-timeout-overrides` | Open upstream PR #50251 (kept untouched). |

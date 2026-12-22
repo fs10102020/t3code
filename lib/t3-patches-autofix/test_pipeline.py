@@ -8637,5 +8637,1201 @@ class TestInspectorTransientAndPolishes(unittest.TestCase):
             self.assertIn("CONFLICT", out_bad)
 
 
+class TestHookBInfraPreflightAndCmdUpdateEffectiveKind(unittest.TestCase):
+    @staticmethod
+    def _clone_wt(base_repo: Path, wt: Path) -> None:
+        subprocess.run(["git", "clone", "-q", str(base_repo), str(wt)], check=True)
+        subprocess.run(["git", "-C", str(wt), "config", "user.email", "t@example.com"], check=True)
+        subprocess.run(["git", "-C", str(wt), "config", "user.name", "Test"], check=True)
+
+    def test_hook_b_broken_ineligible_infra_raises_sync_error_and_writes_last_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base_repo = root / "base-repo"
+            tag_sha = _git_init_commit(base_repo, {"apps/server/src/a.ts": "export const a = 1;\n"}, "tag")
+            wt = root / "wt"
+            self._clone_wt(base_repo, wt)
+
+            pkg_dir = root / "pkg"
+            pkg_dir.mkdir()
+            ebc = pkg_dir / "extract-build-config.mjs"
+            ebc.write_text("export {};\n", encoding="utf-8")
+
+            p_ok = root / "p-ok.patch"
+            p_ok.write_text(
+                "diff --git a/apps/server/src/a.ts b/apps/server/src/a.ts\n"
+                "--- a/apps/server/src/a.ts\n"
+                "+++ a/apps/server/src/a.ts\n"
+                "@@ -1 +1 @@\n-export const a = 1;\n+export const a = 2;\n",
+                encoding="utf-8",
+            )
+            fake_asar = root / "app.asar"
+            fake_asar.write_bytes(b"asar")
+            state_dir = root / "state"
+            state_dir.mkdir()
+            manifest = {
+                "repo": "example/t3",
+                "base_repo_dir": str(base_repo),
+                "worktree_dir": str(wt),
+                "pkg_dir": str(pkg_dir),
+                "package_name": "t3code-nightly-bin",
+                "patches": [
+                    {
+                        "id": "p-ok",
+                        "kind": "patch",
+                        "path": str(p_ok),
+                        "title": "ok",
+                        "enabled": True,
+                        "verify_needles": [],
+                        "test_cmds": [{"cwd": "apps/server", "files": ["src/a.test.ts"]}],
+                    }
+                ],
+            }
+            hashes = ledger_lib.compute_infra_hashes(pkg_dir)
+            secret_tok = "sk-1234567890abcdef1234567890abcdef"
+            broken_infra = [
+                tp._make_infra_target(
+                    pkg_dir,
+                    "extract-build-config.mjs",
+                    "infra_build_script_failure",
+                    error_tail=f"\x1b]52;c;cHduZWQ=\x07\x1b[31mbroken extractor key={secret_tok}\x1b[0m",
+                    infra_hashes=hashes,
+                )
+            ]
+            # Seed ledger with terminal `timeout` for infra:extract-build-config.mjs -> ineligible!
+            cfg = ledger_lib.validate_autofix_config({})
+            (state_dir / "autofix.json").write_text(json.dumps(cfg), encoding="utf-8")
+            led = ledger_lib.AutofixLedger(state_dir / "autofix-ledger.json", cfg)
+            led.record_outcome(
+                tag_sha,
+                "infra:extract-build-config.mjs",
+                hashes["extract-build-config.mjs"],
+                "timeout",
+                target_kind="infra",
+                summary="prior timeout",
+            )
+
+            tfe = tp.TestFailureError(
+                "unit test failed in apps/server",
+                cwd="apps/server",
+                failing_files=["src/a.test.ts"],
+                suspect_patch_ids=["p-ok"],
+                file_to_patches={"apps/server/src/a.test.ts": ["p-ok"]},
+                output_tail="vitest failed",
+            )
+
+            args_direct = argparse.Namespace(
+                on_update=False, force=False, skip_tests=False, no_notify=True,
+                auto_install=False, no_heal=False, wait=False,
+            )
+            with ExitStack() as es:
+                _patch_state_dir(es, state_dir)
+                es.enter_context(mock.patch.object(tp, "PACMAN_DB_LOCK", root / "pacman.lck"))
+                es.enter_context(mock.patch.object(tp, "AUTOFIX_CONFIG_PATH", state_dir / "autofix.json"))
+                es.enter_context(mock.patch.object(tp, "load_manifest", return_value=manifest))
+                es.enter_context(mock.patch.object(tp, "get_installed_pkg", return_value=("0.1.18_nightly.20261222.6600-1", "0.1.18-nightly.20261222.6600", 1)))
+                es.enter_context(mock.patch.object(tp, "pkg_paths", return_value=(root / "opt", fake_asar, root / "bin")))
+                es.enter_context(mock.patch.object(tp, "inspect_installed_asar", return_value={"commitHash": tag_sha[:12], "checks": {"p-ok": {"applied": False}}}))
+                es.enter_context(mock.patch.object(tp, "ensure_tag_fetched", return_value=tag_sha))
+                es.enter_context(mock.patch.object(tp, "reset_worktree_to_tag", return_value="local/patched-0.1.18"))
+                es.enter_context(mock.patch.object(tp, "ensure_server_deps", return_value=None))
+                es.enter_context(mock.patch.object(tp, "autofix_enabled", return_value=True))
+                es.enter_context(mock.patch.object(tp, "run_patch_tests", side_effect=tfe))
+                es.enter_context(mock.patch.object(tp, "run_infra_preflight_checks", return_value=broken_infra))
+
+                with redirect_stdout(io.StringIO()), self.assertRaises(tp.SyncError) as ctx:
+                    tp._run_sync_locked(args_direct)
+
+            self.assertNotIsInstance(ctx.exception, tp.AutofixHandoff)
+            self.assertEqual(ctx.exception.target_kind, "infra")
+            self.assertEqual(ctx.exception.script, "extract-build-config.mjs")
+            exc_msg = str(ctx.exception)
+            self.assertNotIn(secret_tok, exc_msg, "SyncError must scrub secrets from error_tail")
+            self.assertNotIn("\x1b", exc_msg, "SyncError must strip ANSI/OSC escapes")
+            self.assertNotIn("\x07", exc_msg)
+            self.assertNotIn("52;c;", exc_msg)
+            self.assertIn("broken extractor", exc_msg)
+            self.assertFalse(
+                (state_dir / "autofix-request.json").exists(),
+                "Hook B with ineligible broken infra must NOT emit autofix-request.json",
+            )
+
+            # Verify cmd_sync(--on-update) writes last-error.json (6h backoff), NEVER spawns autofix service,
+            # and causes the subsequent --on-update tick to back off cleanly with exit 0!
+            subprocess.run(["git", "-C", str(wt), "reset", "--hard", tag_sha], check=True, stdout=subprocess.DEVNULL)
+            args_on_upd = argparse.Namespace(
+                on_update=True, force=False, skip_tests=False, no_notify=True,
+                auto_install=False, no_heal=False, wait=False,
+            )
+            with ExitStack() as es:
+                _patch_state_dir(es, state_dir)
+                es.enter_context(mock.patch.object(tp, "PACMAN_DB_LOCK", root / "pacman.lck"))
+                es.enter_context(mock.patch.object(tp, "AUTOFIX_CONFIG_PATH", state_dir / "autofix.json"))
+                es.enter_context(mock.patch.object(tp, "load_manifest", return_value=manifest))
+                es.enter_context(mock.patch.object(tp, "get_installed_pkg", return_value=("0.1.18_nightly.20261222.6600-1", "0.1.18-nightly.20261222.6600", 1)))
+                es.enter_context(mock.patch.object(tp, "pkg_paths", return_value=(root / "opt", fake_asar, root / "bin")))
+                es.enter_context(mock.patch.object(tp, "inspect_installed_asar", return_value={"commitHash": tag_sha[:12], "checks": {"p-ok": {"applied": False}}}))
+                es.enter_context(mock.patch.object(tp, "ensure_tag_fetched", return_value=tag_sha))
+                es.enter_context(mock.patch.object(tp, "reset_worktree_to_tag", return_value="local/patched-0.1.18"))
+                es.enter_context(mock.patch.object(tp, "ensure_server_deps", return_value=None))
+                es.enter_context(mock.patch.object(tp, "autofix_enabled", return_value=True))
+                es.enter_context(mock.patch.object(tp, "run_patch_tests", side_effect=tfe))
+                es.enter_context(mock.patch.object(tp, "run_infra_preflight_checks", return_value=broken_infra))
+                m_launch = es.enter_context(mock.patch.object(tp, "launch_autofix_service"))
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx_exit:
+                    tp.cmd_sync(args_on_upd, already_locked=True)
+
+            self.assertEqual(ctx_exit.exception.code, 2)
+            m_launch.assert_not_called()
+            self.assertFalse((state_dir / "autofix-request.json").exists())
+            le = json.loads((state_dir / "last-error.json").read_text(encoding="utf-8"))
+            self.assertEqual(le["target_kind"], "infra")
+            self.assertEqual(le["script"], "extract-build-config.mjs")
+            self.assertNotIn(secret_tok, le["error"])
+            self.assertNotIn("\x1b", le["error"])
+
+            # Subsequent reconcile tick sees matching last-error.json -> 6h backoff, returns 0 cleanly without running tests or autofix!
+            with ExitStack() as es:
+                _patch_state_dir(es, state_dir)
+                es.enter_context(mock.patch.object(tp, "PACMAN_DB_LOCK", root / "pacman.lck"))
+                es.enter_context(mock.patch.object(tp, "AUTOFIX_CONFIG_PATH", state_dir / "autofix.json"))
+                es.enter_context(mock.patch.object(tp, "load_manifest", return_value=manifest))
+                es.enter_context(mock.patch.object(tp, "get_installed_pkg", return_value=("0.1.18_nightly.20261222.6600-1", "0.1.18-nightly.20261222.6600", 1)))
+                es.enter_context(mock.patch.object(tp, "pkg_paths", return_value=(root / "opt", fake_asar, root / "bin")))
+                es.enter_context(mock.patch.object(tp, "inspect_installed_asar", return_value={"commitHash": tag_sha[:12], "checks": {"p-ok": {"applied": False}}}))
+                es.enter_context(mock.patch.object(tp, "ensure_tag_fetched", return_value=tag_sha))
+                es.enter_context(mock.patch.object(tp, "reset_worktree_to_tag", side_effect=AssertionError("must back off cleanly")))
+                es.enter_context(mock.patch.object(tp, "run_patch_tests", side_effect=AssertionError("must back off cleanly")))
+                es.enter_context(mock.patch.object(tp, "autofix_enabled", return_value=True))
+                backoff_out = io.StringIO()
+                with redirect_stdout(backoff_out):
+                    rc_backoff = tp._run_sync_locked(args_on_upd)
+            self.assertEqual(rc_backoff, 0)
+            self.assertIn("Backing off after recent failure", backoff_out.getvalue())
+
+    def test_hook_b_broken_eligible_infra_emits_mixed_request_and_healthy_infra_stays_patch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base_repo = root / "base-repo"
+            tag_sha = _git_init_commit(base_repo, {"apps/server/src/a.ts": "export const a = 1;\n"}, "tag")
+            wt = root / "wt"
+            self._clone_wt(base_repo, wt)
+
+            pkg_dir = root / "pkg"
+            pkg_dir.mkdir()
+            (pkg_dir / "extract-build-config.mjs").write_text("export {};\n", encoding="utf-8")
+
+            p_ok = root / "p-ok.patch"
+            p_ok.write_text(
+                "diff --git a/apps/server/src/a.ts b/apps/server/src/a.ts\n"
+                "--- a/apps/server/src/a.ts\n"
+                "+++ a/apps/server/src/a.ts\n"
+                "@@ -1 +1 @@\n-export const a = 1;\n+export const a = 2;\n",
+                encoding="utf-8",
+            )
+            fake_asar = root / "app.asar"
+            fake_asar.write_bytes(b"asar")
+            state_dir = root / "state"
+            state_dir.mkdir()
+            manifest = {
+                "repo": "example/t3",
+                "base_repo_dir": str(base_repo),
+                "worktree_dir": str(wt),
+                "pkg_dir": str(pkg_dir),
+                "package_name": "t3code-nightly-bin",
+                "patches": [
+                    {
+                        "id": "p-ok",
+                        "kind": "patch",
+                        "path": str(p_ok),
+                        "title": "ok",
+                        "enabled": True,
+                        "verify_needles": [],
+                        "test_cmds": [{"cwd": "apps/server", "files": ["src/a.test.ts"]}],
+                    }
+                ],
+            }
+            hashes = ledger_lib.compute_infra_hashes(pkg_dir)
+            broken_infra = [
+                tp._make_infra_target(
+                    pkg_dir,
+                    "extract-build-config.mjs",
+                    "infra_build_script_failure",
+                    error_tail="broken extractor",
+                    infra_hashes=hashes,
+                )
+            ]
+            tfe = tp.TestFailureError(
+                "unit test failed in apps/server",
+                cwd="apps/server",
+                failing_files=["src/a.test.ts"],
+                suspect_patch_ids=["p-ok"],
+                file_to_patches={"apps/server/src/a.test.ts": ["p-ok"]},
+                output_tail="vitest failed",
+            )
+            args = argparse.Namespace(
+                on_update=False, force=False, skip_tests=False, no_notify=True,
+                auto_install=False, no_heal=False, wait=False,
+            )
+
+            # 1. Eligible broken infra + test failure -> mixed request (infra first, then patch)
+            with ExitStack() as es:
+                _patch_state_dir(es, state_dir)
+                es.enter_context(mock.patch.object(tp, "PACMAN_DB_LOCK", root / "pacman.lck"))
+                es.enter_context(mock.patch.object(tp, "AUTOFIX_CONFIG_PATH", state_dir / "autofix.json"))
+                es.enter_context(mock.patch.object(tp, "load_manifest", return_value=manifest))
+                es.enter_context(mock.patch.object(tp, "get_installed_pkg", return_value=("0.1.18_nightly.20261222.6600-1", "0.1.18-nightly.20261222.6600", 1)))
+                es.enter_context(mock.patch.object(tp, "pkg_paths", return_value=(root / "opt", fake_asar, root / "bin")))
+                es.enter_context(mock.patch.object(tp, "inspect_installed_asar", return_value={"commitHash": tag_sha[:12], "checks": {"p-ok": {"applied": False}}}))
+                es.enter_context(mock.patch.object(tp, "ensure_tag_fetched", return_value=tag_sha))
+                es.enter_context(mock.patch.object(tp, "reset_worktree_to_tag", return_value="local/patched-0.1.18"))
+                es.enter_context(mock.patch.object(tp, "ensure_server_deps", return_value=None))
+                es.enter_context(mock.patch.object(tp, "autofix_enabled", return_value=True))
+                es.enter_context(mock.patch.object(tp, "run_patch_tests", side_effect=tfe))
+                es.enter_context(mock.patch.object(tp, "run_infra_preflight_checks", return_value=broken_infra))
+
+                with redirect_stdout(io.StringIO()), self.assertRaises(tp.AutofixHandoff) as ctx_mix:
+                    tp._run_sync_locked(args)
+
+            handoff = ctx_mix.exception
+            self.assertEqual(handoff.target_kind, "mixed")
+            self.assertFalse(handoff.defer_half_patched_build)
+            self.assertEqual(handoff.target_ids, ["infra:extract-build-config.mjs", "p-ok"])
+            self.assertEqual(handoff.patch_ids, ["p-ok"])
+            req = json.loads((state_dir / "autofix-request.json").read_text(encoding="utf-8"))
+            self.assertEqual(req["target_kind"], "mixed")
+            self.assertEqual([t["id"] for t in req["targets"]], ["infra:extract-build-config.mjs", "p-ok"])
+
+            # 2. Control: healthy infra + test failure -> patch-only handoff
+            subprocess.run(["git", "-C", str(wt), "reset", "--hard", tag_sha], check=True, stdout=subprocess.DEVNULL)
+            with ExitStack() as es:
+                _patch_state_dir(es, state_dir)
+                es.enter_context(mock.patch.object(tp, "PACMAN_DB_LOCK", root / "pacman.lck"))
+                es.enter_context(mock.patch.object(tp, "AUTOFIX_CONFIG_PATH", state_dir / "autofix.json"))
+                es.enter_context(mock.patch.object(tp, "load_manifest", return_value=manifest))
+                es.enter_context(mock.patch.object(tp, "get_installed_pkg", return_value=("0.1.18_nightly.20261222.6600-1", "0.1.18-nightly.20261222.6600", 1)))
+                es.enter_context(mock.patch.object(tp, "pkg_paths", return_value=(root / "opt", fake_asar, root / "bin")))
+                es.enter_context(mock.patch.object(tp, "inspect_installed_asar", return_value={"commitHash": tag_sha[:12], "checks": {"p-ok": {"applied": False}}}))
+                es.enter_context(mock.patch.object(tp, "ensure_tag_fetched", return_value=tag_sha))
+                es.enter_context(mock.patch.object(tp, "reset_worktree_to_tag", return_value="local/patched-0.1.18"))
+                es.enter_context(mock.patch.object(tp, "ensure_server_deps", return_value=None))
+                es.enter_context(mock.patch.object(tp, "autofix_enabled", return_value=True))
+                es.enter_context(mock.patch.object(tp, "run_patch_tests", side_effect=tfe))
+                es.enter_context(mock.patch.object(tp, "run_infra_preflight_checks", return_value=[]))
+
+                with redirect_stdout(io.StringIO()), self.assertRaises(tp.AutofixHandoff) as ctx_p:
+                    tp._run_sync_locked(args)
+
+            self.assertEqual(ctx_p.exception.target_kind, "patch")
+            self.assertEqual(ctx_p.exception.target_ids, ["p-ok"])
+
+    def test_cmd_update_uses_latest_report_target_kind_when_autofix_upgrades_patch_to_mixed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            req_file = root / "autofix-request.json"
+            latest_file = root / "latest.json"
+            req_file.write_text(
+                json.dumps(
+                    {
+                        "request_id": "req-upgrade-1",
+                        "target_kind": "patch",
+                        "defer_half_patched_build": True,
+                        "targets": [{"target_kind": "patch", "id": "p1", "rev": "r1"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fake_lock = object()
+            upd_args = argparse.Namespace(
+                no_wait=False, no_harnesses=True, no_heal=False, force=False, skip_tests=False,
+                backend=None, healer_chain=None, reviewer_chain=None,
+            )
+
+            def _run_update_case(af_rc: int, latest_payload: dict | None, *, symlink_target: Path | None = None) -> tuple[int, int, str]:
+                if latest_file.exists() or latest_file.is_symlink():
+                    latest_file.unlink()
+                if symlink_target is not None:
+                    latest_file.symlink_to(symlink_target)
+                elif latest_payload is not None:
+                    latest_file.write_text(json.dumps(latest_payload), encoding="utf-8")
+                sync_calls = 0
+
+                def _fake_sync(_s_args, already_locked=False):
+                    nonlocal sync_calls
+                    sync_calls += 1
+                    return tp.EXIT_HEALING if sync_calls == 1 else 0
+
+                err_buf = io.StringIO()
+                with ExitStack() as es:
+                    _patch_state_dir(
+                        es,
+                        root,
+                        AUTOFIX_REQUEST_FILE=req_file,
+                        AUTOFIX_REPORTS_DIR=root,
+                        AUTOFIX_REPORT_LATEST=latest_file,
+                    )
+                    es.enter_context(mock.patch.object(tp, "load_manifest", return_value={"package_name": "t3code-nightly-bin", "patches": []}))
+                    es.enter_context(mock.patch.object(tp, "read_active_autofix_lock", return_value=None))
+                    es.enter_context(mock.patch.object(tp, "acquire_run_lock", return_value=fake_lock))
+                    es.enter_context(mock.patch.object(tp, "release_run_lock", return_value=None))
+                    es.enter_context(mock.patch.object(tp, "get_installed_pkg", return_value=("0.1.18-1", "0.1.18", 1)))
+                    es.enter_context(
+                        mock.patch.object(
+                            tp.urllib.request,
+                            "urlopen",
+                            side_effect=lambda *a, **kw: io.BytesIO(json.dumps({"results": [{"Version": "0.1.18-1"}]}).encode("utf-8")),
+                        )
+                    )
+                    es.enter_context(mock.patch.object(tp, "_check_update_already_synced", return_value=(False, [])))
+                    es.enter_context(mock.patch.object(tp, "wait_for_autofix_lock_release", return_value=None))
+                    es.enter_context(mock.patch.object(tp, "_acquire_run_lock_acyclic", return_value=(fake_lock, 0)))
+                    es.enter_context(mock.patch.object(tp, "cmd_sync", side_effect=_fake_sync))
+                    es.enter_context(mock.patch.object(tp, "_run_foreground_autofix", return_value=af_rc))
+                    with redirect_stdout(io.StringIO()), redirect_stderr(err_buf):
+                        rc_ret = tp.cmd_update(upd_args)
+                return rc_ret, sync_calls, err_buf.getvalue()
+
+            # 1. Foreground autofix upgraded patch -> mixed and exited 1: MUST refuse Pass #2 even with defer_half_patched_build=True!
+            rc1, calls1, err1 = _run_update_case(
+                1,
+                {
+                    "request_id": "req-upgrade-1",
+                    "target_kind": "mixed",
+                    "overall_status": "failed",
+                    "tamper_mutations": [],
+                },
+            )
+            self.assertEqual(rc1, 1)
+            self.assertEqual(calls1, 1, "upgraded mixed failure must block Pass #2")
+            self.assertIn("mixed failure", err1)
+
+            # 2. EXIT_LOCK_BUSY where active autofix upgraded to mixed and finished deferred_infra_blocked -> MUST refuse Pass #2!
+            rc2, calls2, err2 = _run_update_case(
+                tp.EXIT_LOCK_BUSY,
+                {
+                    "request_id": "req-upgrade-1",
+                    "target_kind": "mixed",
+                    "overall_status": "deferred_infra_blocked",
+                    "tamper_mutations": [],
+                },
+            )
+            self.assertEqual(rc2, 1)
+            self.assertEqual(calls2, 1, "EXIT_LOCK_BUSY upgraded mixed failure must block Pass #2")
+            self.assertIn("mixed failure", err2)
+
+            # 3. Mismatched request_id in stale latest.json must NOT falsely block Pass #2 on patch-only defer_subset=True
+            rc3, calls3, _err3 = _run_update_case(
+                1,
+                {
+                    "request_id": "req-different-old",
+                    "target_kind": "mixed",
+                    "overall_status": "failed",
+                    "tamper_mutations": [],
+                },
+            )
+            self.assertEqual(rc3, 0)
+            self.assertEqual(calls3, 2, "stale latest.json from different request_id must fall back to req_kind=patch")
+
+            # 4. Missing request_id in latest.json must NOT upgrade req_kind (strict non-empty equality!)
+            rc4, calls4, _err4 = _run_update_case(
+                1,
+                {
+                    "target_kind": "mixed",
+                    "overall_status": "failed",
+                    "tamper_mutations": [],
+                },
+            )
+            self.assertEqual(rc4, 0)
+            self.assertEqual(calls4, 2, "latest.json missing request_id must NOT upgrade req_kind")
+
+            # 5. Symlinked latest.json must be refused via O_NOFOLLOW (neither reads tamper nor upgrades kind)
+            outside = root / "outside-report.json"
+            outside.write_text(
+                json.dumps(
+                    {
+                        "request_id": "req-upgrade-1",
+                        "target_kind": "mixed",
+                        "overall_status": "failed",
+                        "tamper_mutations": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rc5, calls5, _err5 = _run_update_case(1, None, symlink_target=outside)
+            self.assertEqual(rc5, 0)
+            self.assertEqual(calls5, 2, "symlinked AUTOFIX_REPORT_LATEST must be ignored via O_NOFOLLOW")
+
+    def test_setup_reconcile_and_pure_patch_backoff_prevents_30m_thrash(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base_repo = root / "base-repo"
+            tag_sha = _git_init_commit(base_repo, {"apps/server/src/a.ts": "export const a = 1;\n"}, "tag")
+            wt = root / "wt"
+            self._clone_wt(base_repo, wt)
+
+            pkg_dir = root / "pkg"
+            pkg_dir.mkdir()
+            (pkg_dir / "extract-build-config.mjs").write_text("export {};\n", encoding="utf-8")
+
+            p_ok = root / "p-ok.patch"
+            p_ok.write_text(
+                "diff --git a/apps/server/src/a.ts b/apps/server/src/a.ts\n"
+                "--- a/apps/server/src/a.ts\n"
+                "+++ a/apps/server/src/a.ts\n"
+                "@@ -1 +1 @@\n-export const a = 1;\n+export const a = 2;\n",
+                encoding="utf-8",
+            )
+            fake_asar = root / "app.asar"
+            fake_asar.write_bytes(b"asar")
+            state_dir = root / "state"
+            reports_dir = state_dir / "autofix-reports"
+            reports_dir.mkdir(parents=True)
+            manifest = {
+                "repo": "example/t3",
+                "base_repo_dir": str(base_repo),
+                "worktree_dir": str(wt),
+                "pkg_dir": str(pkg_dir),
+                "package_name": "t3code-nightly-bin",
+                "patches": [
+                    {"id": "p-ok", "kind": "patch", "path": str(p_ok), "title": "ok", "enabled": True, "verify_needles": [], "test_cmds": []}
+                ],
+            }
+            cfg = ledger_lib.validate_autofix_config({})
+            (state_dir / "autofix.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+            # 1. Pure-patch AutofixHandoff in cmd_sync writes last-error.json with target_kind="patch" & patch_ids=["p-ok"]
+            req_path = state_dir / "autofix-request.json"
+            req_path.write_text(
+                json.dumps(
+                    ledger_lib.build_autofix_request(
+                        target_version="0.1.18-nightly.20261222.6600",
+                        target_commit=tag_sha,
+                        targets=[{"target_kind": "patch", "id": "p-ok", "rev": tp.sha256_file(p_ok), "failure_kind": "test_failure"}],
+                    )
+                ),
+                encoding="utf-8",
+            )
+            handoff = tp.AutofixHandoff(
+                target_version="0.1.18-nightly.20261222.6600",
+                target_commit=tag_sha,
+                patch_ids=["p-ok"],
+                target_ids=["p-ok"],
+                target_kind="patch",
+                failure_kind="test_failure",
+                request_path=req_path,
+                defer_half_patched_build=False,
+            )
+            args_upd = argparse.Namespace(
+                on_update=True, force=False, skip_tests=False, no_notify=True,
+                auto_install=False, no_heal=False, wait=False,
+            )
+            with ExitStack() as es:
+                _patch_state_dir(es, state_dir, AUTOFIX_REPORTS_DIR=reports_dir, AUTOFIX_REPORT_LATEST=reports_dir / "latest.json")
+                es.enter_context(mock.patch.object(tp, "PACMAN_DB_LOCK", root / "pacman.lck"))
+                es.enter_context(mock.patch.object(tp, "AUTOFIX_CONFIG_PATH", state_dir / "autofix.json"))
+                es.enter_context(mock.patch.object(tp, "load_manifest", return_value=manifest))
+                es.enter_context(mock.patch.object(tp, "get_installed_pkg", return_value=("0.1.18_nightly.20261222.6600-1", "0.1.18-nightly.20261222.6600", 1)))
+                es.enter_context(mock.patch.object(tp, "_run_sync_locked", side_effect=handoff))
+                es.enter_context(mock.patch.object(tp, "launch_autofix_service", return_value=(True, "")))
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    rc_ho = tp.cmd_sync(args_upd, already_locked=True)
+            self.assertEqual(rc_ho, tp.EXIT_HEALING)
+            le = json.loads((state_dir / "last-error.json").read_text(encoding="utf-8"))
+            self.assertEqual(le["target_kind"], "patch")
+            self.assertEqual(le["patch_ids"], ["p-ok"])
+
+            def _run_reconcile_tick(on_update: bool = True) -> tuple[int | str, str]:
+                tick_args = argparse.Namespace(
+                    on_update=on_update, force=False, skip_tests=True, no_notify=True,
+                    auto_install=False, no_heal=False, wait=False,
+                )
+                buf = io.StringIO()
+                with ExitStack() as es:
+                    _patch_state_dir(es, state_dir, AUTOFIX_REPORTS_DIR=reports_dir, AUTOFIX_REPORT_LATEST=reports_dir / "latest.json")
+                    es.enter_context(mock.patch.object(tp, "PACMAN_DB_LOCK", root / "pacman.lck"))
+                    es.enter_context(mock.patch.object(tp, "AUTOFIX_CONFIG_PATH", state_dir / "autofix.json"))
+                    es.enter_context(mock.patch.object(tp, "load_manifest", return_value=manifest))
+                    es.enter_context(mock.patch.object(tp, "get_installed_pkg", return_value=("0.1.18_nightly.20261222.6600-1", "0.1.18-nightly.20261222.6600", 1)))
+                    es.enter_context(mock.patch.object(tp, "pkg_paths", return_value=(root / "opt", fake_asar, root / "bin")))
+                    es.enter_context(mock.patch.object(tp, "inspect_installed_asar", return_value={"commitHash": tag_sha[:12], "checks": {"p-ok": {"applied": False}}}))
+                    es.enter_context(mock.patch.object(tp, "ensure_tag_fetched", return_value=tag_sha))
+                    es.enter_context(mock.patch.object(tp, "reset_worktree_to_tag", side_effect=RuntimeError("BYPASSED_BACKOFF")))
+                    es.enter_context(mock.patch.object(tp, "autofix_enabled", return_value=True))
+                    with redirect_stdout(buf):
+                        try:
+                            rc_t = tp._run_sync_locked(tick_args)
+                            return rc_t, buf.getvalue()
+                        except RuntimeError as exc:
+                            return str(exc), buf.getvalue()
+
+            # 2. Setup failure (`infra_error` in latest.json) with p-ok STILL `unattempted` -> MUST back off (no 30m thrash!)
+            (reports_dir / "latest.json").write_text(
+                json.dumps(
+                    {
+                        "overall_status": "infra_error",
+                        "target_commit": tag_sha,
+                        "finished_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res_ie, out_ie = _run_reconcile_tick(on_update=True)
+            self.assertEqual(res_ie, 0, "infra_error setup failure must NOT thrash every 30m")
+            self.assertIn("Backing off after recent failure", out_ie)
+
+            # 3. 0-attempt terminated_sigterm (same boot) blocks; new boot with sigterm_shutdown unblocks; sigterm_unit_timeout stays blocked!
+            (reports_dir / "latest.json").write_text(
+                json.dumps(
+                    {
+                        "overall_status": "terminated_sigterm",
+                        "termination_reason": "sigterm_shutdown",
+                        "llm_patch_attempts": 0,
+                        "boot_id": "boot-same",
+                        "target_commit": tag_sha,
+                        "finished_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.object(tp, "_get_boot_id", return_value="boot-same"):
+                res_st1, out_st1 = _run_reconcile_tick(on_update=True)
+            self.assertEqual(res_st1, 0, "0-attempt SIGTERM on same boot must back off")
+            self.assertIn("Backing off after recent failure", out_st1)
+
+            with mock.patch.object(tp, "_get_boot_id", return_value="boot-new"):
+                res_st2, _ = _run_reconcile_tick(on_update=True)
+            self.assertEqual(res_st2, "BYPASSED_BACKOFF", "0-attempt sigterm_shutdown on NEW boot must allow reboot recovery")
+
+            (reports_dir / "latest.json").write_text(
+                json.dumps(
+                    {
+                        "overall_status": "terminated_sigterm",
+                        "termination_reason": "sigterm_unit_timeout",
+                        "llm_patch_attempts": 0,
+                        "boot_id": "boot-old",
+                        "target_commit": tag_sha,
+                        "finished_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.object(tp, "_get_boot_id", return_value="boot-new"):
+                res_st3, _ = _run_reconcile_tick(on_update=True)
+            self.assertEqual(res_st3, 0, "0-attempt sigterm_unit_timeout must stay blocked even across reboot")
+
+            # 3b. 0-attempt interrupted & tamper_abort block; future-skewed timestamps (2099) fail closed in-window!
+            for st_blk in ("interrupted", "tamper_abort"):
+                (reports_dir / "latest.json").write_text(
+                    json.dumps(
+                        {
+                            "overall_status": st_blk,
+                            "llm_patch_attempts": 0,
+                            "target_commit": tag_sha,
+                            "finished_at": "2099-01-01T00:00:00+00:00",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                res_blk, _ = _run_reconcile_tick(on_update=True)
+                self.assertEqual(res_blk, 0, f"0-attempt {st_blk} (incl. future skew) must back off fail-closed")
+
+            # 3c. Future-skewed last-error.json `at` (year 2099) also fails closed in backoff window!
+            le_fut = json.loads((state_dir / "last-error.json").read_text(encoding="utf-8"))
+            le_fut["at"] = "2099-01-01T00:00:00+00:00"
+            (state_dir / "last-error.json").write_text(json.dumps(le_fut), encoding="utf-8")
+            (reports_dir / "latest.json").write_text(
+                json.dumps({"overall_status": "infra_error", "target_commit": tag_sha, "finished_at": datetime.now(timezone.utc).isoformat()}),
+                encoding="utf-8",
+            )
+            res_fut, _ = _run_reconcile_tick(on_update=True)
+            self.assertEqual(res_fut, 0, "future-skewed last-error.json timestamp must fail closed inside backoff window")
+            le_fut["at"] = datetime.now(timezone.utc).isoformat()
+            (state_dir / "last-error.json").write_text(json.dumps(le_fut), encoding="utf-8")
+
+            # 4. Contrast: manual `t3-patches sync` (on_update=False) immediately bypasses backoff!
+            res_man, _ = _run_reconcile_tick(on_update=False)
+            self.assertEqual(res_man, "BYPASSED_BACKOFF")
+
+            # 5. Contrast: eligible retryable status (`deferred_deadline` in latest.json + ledger) bypasses backoff cleanly!
+            (reports_dir / "latest.json").write_text(
+                json.dumps(
+                    {
+                        "overall_status": "deferred_deadline",
+                        "target_commit": tag_sha,
+                        "finished_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            req_path.unlink(missing_ok=True)
+            led = ledger_lib.AutofixLedger(state_dir / "autofix-ledger.json", cfg)
+            led.record_outcome(tag_sha, "p-ok", tp.sha256_file(p_ok), "deferred_deadline", target_kind="patch")
+            res_dl, _ = _run_reconcile_tick(on_update=True)
+            self.assertEqual(res_dl, "BYPASSED_BACKOFF", "eligible deferred_deadline patch must retry cleanly")
+
+            # 6. Terminal failure (`failed`) in ledger -> backs off cleanly for 6h!
+            led.record_outcome(tag_sha, "p-ok", tp.sha256_file(p_ok), "failed", target_kind="patch")
+            res_f, out_f = _run_reconcile_tick(on_update=True)
+            self.assertEqual(res_f, 0, "terminal failed pure-patch must back off for 6h")
+            self.assertIn("Backing off after recent failure", out_f)
+
+            # 7. Editing p-ok.patch changes local_patch_hashes -> immediately expires backoff even with infra_error!
+            (reports_dir / "latest.json").write_text(
+                json.dumps(
+                    {
+                        "overall_status": "infra_error",
+                        "target_commit": tag_sha,
+                        "finished_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            p_ok.write_text(p_ok.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+            res_edit, _ = _run_reconcile_tick(on_update=True)
+            self.assertEqual(res_edit, "BYPASSED_BACKOFF", "hash change must expire backoff immediately")
+
+    def test_hook_a_failed_heal_pass2_and_reconcile_catchup_and_parent_symlink_and_split_secret(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base_repo = root / "base-repo"
+            tag_sha = _git_init_commit(
+                base_repo,
+                {"apps/server/src/clean.ts": "export const c = 1;\n", "apps/server/src/conf.ts": "export const x = 999;\n"},
+                "tag",
+            )
+            wt = root / "wt"
+            self._clone_wt(base_repo, wt)
+            pkg_dir = root / "pkg"
+            pkg_dir.mkdir()
+            (pkg_dir / "extract-build-config.mjs").write_text("export {};\n", encoding="utf-8")
+
+            p_clean = root / "p-clean.patch"
+            p_clean.write_text(
+                "diff --git a/apps/server/src/clean.ts b/apps/server/src/clean.ts\n"
+                "--- a/apps/server/src/clean.ts\n+++ a/apps/server/src/clean.ts\n"
+                "@@ -1 +1 @@\n-export const c = 1;\n+export const c = 2;\n",
+                encoding="utf-8",
+            )
+            p_conf = root / "p-conf.patch"
+            p_conf.write_text(
+                "diff --git a/apps/server/src/conf.ts b/apps/server/src/conf.ts\n"
+                "--- a/apps/server/src/conf.ts\n+++ a/apps/server/src/conf.ts\n"
+                "@@ -1 +1 @@\n-export const x = 1;\n+export const x = 2;\n",
+                encoding="utf-8",
+            )
+            fake_asar = root / "app.asar"
+            fake_asar.write_bytes(b"asar")
+            state_dir = root / "state"
+            reports_dir = state_dir / "autofix-reports"
+            parked_dir = state_dir / "parked"
+            reports_dir.mkdir(parents=True)
+            parked_dir.mkdir(parents=True)
+            cfg = ledger_lib.validate_autofix_config({})
+            (state_dir / "autofix.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+            manifest = {
+                "repo": "example/t3",
+                "base_repo_dir": str(base_repo),
+                "worktree_dir": str(wt),
+                "pkg_dir": str(pkg_dir),
+                "package_name": "t3code-nightly-bin",
+                "patches": [
+                    {"id": "p-clean", "kind": "patch", "path": str(p_clean), "title": "clean", "enabled": True, "verify_needles": [], "test_cmds": []},
+                    {"id": "p-conf", "kind": "patch", "path": str(p_conf), "title": "conf", "enabled": True, "verify_needles": [], "test_cmds": []},
+                ],
+            }
+
+            # 1. Hook A (Pass #1) parks p-conf, defers half-patched build, cmd_sync writes last-error.json (source=autofix_handoff)
+            args_p1 = argparse.Namespace(
+                on_update=True, force=False, skip_tests=True, no_notify=True,
+                auto_install=False, no_heal=False, wait=False,
+            )
+            with ExitStack() as es:
+                _patch_state_dir(es, state_dir, AUTOFIX_REPORTS_DIR=reports_dir, AUTOFIX_REPORT_LATEST=reports_dir / "latest.json", PARKED_DIR=parked_dir)
+                es.enter_context(mock.patch.object(tp, "PACMAN_DB_LOCK", root / "pacman.lck"))
+                es.enter_context(mock.patch.object(tp, "AUTOFIX_CONFIG_PATH", state_dir / "autofix.json"))
+                es.enter_context(mock.patch.object(tp, "load_manifest", return_value=manifest))
+                es.enter_context(mock.patch.object(tp, "get_installed_pkg", return_value=("0.1.18_nightly.20261222.6600-1", "0.1.18-nightly.20261222.6600", 1)))
+                es.enter_context(mock.patch.object(tp, "pkg_paths", return_value=(root / "opt", fake_asar, root / "bin")))
+                es.enter_context(mock.patch.object(tp, "inspect_installed_asar", return_value={"commitHash": tag_sha[:12], "checks": {"p-clean": {"applied": False}, "p-conf": {"applied": False}}}))
+                es.enter_context(mock.patch.object(tp, "ensure_tag_fetched", return_value=tag_sha))
+                es.enter_context(mock.patch.object(tp, "reset_worktree_to_tag", return_value="local/patched-0.1.18"))
+                es.enter_context(mock.patch.object(tp, "autofix_enabled", return_value=True))
+                es.enter_context(mock.patch.object(tp, "run_infra_preflight_checks", return_value=[]))
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    rc_p1 = tp.cmd_sync(args_p1, already_locked=True)
+            self.assertEqual(rc_p1, tp.EXIT_HEALING)
+            le_ha = json.loads((state_dir / "last-error.json").read_text(encoding="utf-8"))
+            self.assertEqual(le_ha.get("source"), "autofix_handoff")
+            self.assertTrue(le_ha.get("defer_half_patched_build"))
+
+            # 2. Autofix FAILS on p-conf -> Pass #2 (--on-update --no-heal) MUST NOT back off; proceeds to build p-clean!
+            led = ledger_lib.AutofixLedger(state_dir / "autofix-ledger.json", cfg)
+            led.record_outcome(tag_sha, "p-conf", tp.sha256_file(p_conf), "failed", target_kind="patch")
+            (reports_dir / "latest.json").write_text(
+                json.dumps({"overall_status": "failed", "llm_patch_attempts": 1, "target_commit": tag_sha, "finished_at": datetime.now(timezone.utc).isoformat()}),
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(wt), "reset", "--hard", tag_sha], check=True, stdout=subprocess.DEVNULL)
+            args_p2 = argparse.Namespace(
+                on_update=True, force=False, skip_tests=True, no_notify=True,
+                auto_install=False, no_heal=True, wait=False,
+            )
+            with ExitStack() as es:
+                _patch_state_dir(es, state_dir, AUTOFIX_REPORTS_DIR=reports_dir, AUTOFIX_REPORT_LATEST=reports_dir / "latest.json", PARKED_DIR=parked_dir)
+                es.enter_context(mock.patch.object(tp, "PACMAN_DB_LOCK", root / "pacman.lck"))
+                es.enter_context(mock.patch.object(tp, "AUTOFIX_CONFIG_PATH", state_dir / "autofix.json"))
+                es.enter_context(mock.patch.object(tp, "load_manifest", return_value=manifest))
+                es.enter_context(mock.patch.object(tp, "get_installed_pkg", return_value=("0.1.18_nightly.20261222.6600-1", "0.1.18-nightly.20261222.6600", 1)))
+                es.enter_context(mock.patch.object(tp, "pkg_paths", return_value=(root / "opt", fake_asar, root / "bin")))
+                es.enter_context(mock.patch.object(tp, "inspect_installed_asar", return_value={"commitHash": tag_sha[:12], "checks": {"p-clean": {"applied": False}, "p-conf": {"applied": False}}}))
+                es.enter_context(mock.patch.object(tp, "ensure_tag_fetched", return_value=tag_sha))
+                es.enter_context(mock.patch.object(tp, "reset_worktree_to_tag", return_value="local/patched-0.1.18"))
+                es.enter_context(mock.patch.object(tp, "ensure_server_deps", side_effect=RuntimeError("REACHED_BUILD_HEALTHY_SUBSET")))
+                es.enter_context(mock.patch.object(tp, "autofix_enabled", return_value=True))
+                with redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "REACHED_BUILD_HEALTHY_SUBSET"):
+                    tp._run_sync_locked(args_p2)
+
+            # 3. Next 30m tick (on_update=True, no_heal=False) after normal failed heal ALSO builds healthy subset (no 6h starvation)!
+            subprocess.run(["git", "-C", str(wt), "reset", "--hard", tag_sha], check=True, stdout=subprocess.DEVNULL)
+            with ExitStack() as es:
+                _patch_state_dir(es, state_dir, AUTOFIX_REPORTS_DIR=reports_dir, AUTOFIX_REPORT_LATEST=reports_dir / "latest.json", PARKED_DIR=parked_dir)
+                es.enter_context(mock.patch.object(tp, "PACMAN_DB_LOCK", root / "pacman.lck"))
+                es.enter_context(mock.patch.object(tp, "AUTOFIX_CONFIG_PATH", state_dir / "autofix.json"))
+                es.enter_context(mock.patch.object(tp, "load_manifest", return_value=manifest))
+                es.enter_context(mock.patch.object(tp, "get_installed_pkg", return_value=("0.1.18_nightly.20261222.6600-1", "0.1.18-nightly.20261222.6600", 1)))
+                es.enter_context(mock.patch.object(tp, "pkg_paths", return_value=(root / "opt", fake_asar, root / "bin")))
+                es.enter_context(mock.patch.object(tp, "inspect_installed_asar", return_value={"commitHash": tag_sha[:12], "checks": {"p-clean": {"applied": False}, "p-conf": {"applied": False}}}))
+                es.enter_context(mock.patch.object(tp, "ensure_tag_fetched", return_value=tag_sha))
+                es.enter_context(mock.patch.object(tp, "reset_worktree_to_tag", return_value="local/patched-0.1.18"))
+                es.enter_context(mock.patch.object(tp, "ensure_server_deps", side_effect=RuntimeError("REACHED_BUILD_ON_30M_TICK")))
+                es.enter_context(mock.patch.object(tp, "autofix_enabled", return_value=True))
+                es.enter_context(mock.patch.object(tp, "run_infra_preflight_checks", return_value=[]))
+                with redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "REACHED_BUILD_ON_30M_TICK"):
+                    tp._run_sync_locked(args_p1)
+
+            # 4. reconcile_catchup with parked p-conf (unattempted in ledger!) + recent infra_error -> MUST NOT emit autofix-request.json!
+            (state_dir / "autofix-ledger.json").unlink(missing_ok=True)
+            (state_dir / "autofix-ledger.json.bak").unlink(missing_ok=True)
+            (state_dir / "autofix-request.json").unlink(missing_ok=True)
+            (reports_dir / "latest.json").write_text(
+                json.dumps({"overall_status": "infra_error", "target_commit": tag_sha, "finished_at": datetime.now(timezone.utc).isoformat()}),
+                encoding="utf-8",
+            )
+            with ExitStack() as es:
+                _patch_state_dir(es, state_dir, AUTOFIX_REPORTS_DIR=reports_dir, AUTOFIX_REPORT_LATEST=reports_dir / "latest.json", PARKED_DIR=parked_dir)
+                es.enter_context(mock.patch.object(tp, "PACMAN_DB_LOCK", root / "pacman.lck"))
+                es.enter_context(mock.patch.object(tp, "AUTOFIX_CONFIG_PATH", state_dir / "autofix.json"))
+                es.enter_context(mock.patch.object(tp, "load_manifest", return_value=manifest))
+                es.enter_context(mock.patch.object(tp, "get_installed_pkg", return_value=("0.1.18_nightly.20261222.6600-1", "0.1.18-nightly.20261222.6600", 1)))
+                es.enter_context(mock.patch.object(tp, "pkg_paths", return_value=(root / "opt", fake_asar, root / "bin")))
+                es.enter_context(mock.patch.object(tp, "inspect_installed_asar", return_value={"commitHash": tag_sha[:12], "checks": {"p-clean": {"applied": True}, "p-conf": {"applied": False}}}))
+                es.enter_context(mock.patch.object(tp, "ensure_tag_fetched", return_value=tag_sha))
+                es.enter_context(mock.patch.object(tp, "autofix_enabled", return_value=True))
+                rc_out = io.StringIO()
+                with redirect_stdout(rc_out):
+                    rc_rc = tp._run_sync_locked(args_p1)
+            self.assertEqual(rc_rc, 0)
+            self.assertFalse((state_dir / "autofix-request.json").exists(), "reconcile_catchup must respect setup_blocked and NOT thrash")
+            self.assertTrue((state_dir / "last-error.json").is_file(), "reconcile_catchup must not unlink last-error.json while setup_blocked")
+            self.assertIn("Skipping autofix reconcile_catchup", rc_out.getvalue())
+
+            # 5. Strip-BEFORE-scrub (split SGR secret, unterminated OSC/DCS + newline, lone CR) + parent-dir symlink O_NOFOLLOW!
+            split_secret = "\x1b[33msk-ant-api03-123456\x1b[0m7890abcdef1234567890abcdef"
+            san_split = tp._sanitize_error_tail_line(split_secret)
+            self.assertNotIn("123456", san_split)
+            self.assertNotIn("7890abcdef", san_split)
+            self.assertNotIn("\x1b", san_split)
+
+            unterm = "\x1b]52;c;evil-osc\nkeep-after-osc\r\n\x1bP123-dcs\nkeep-after-dcs\rFAKE"
+            stripped = ledger_lib.strip_terminal_controls(unterm)
+            self.assertIn("keep-after-osc\n", stripped)
+            self.assertIn("keep-after-dcs\nFAKE", stripped)
+            self.assertNotIn("\r", stripped)
+            self.assertNotIn("evil-osc", stripped)
+            self.assertNotIn("123-dcs", stripped)
+
+            # Parent-dir symlink refused by _read_json_dict_nofollow!
+            real_dir = root / "real-state"
+            real_dir.mkdir()
+            (real_dir / "last-error.json").write_text(json.dumps({"error": "secret"}), encoding="utf-8")
+            sym_dir = root / "sym-state"
+            sym_dir.symlink_to(real_dir)
+            self.assertEqual(tp._read_json_dict_nofollow(sym_dir / "last-error.json"), {})
+            self.assertEqual(tp._read_json_dict_nofollow(real_dir / "last-error.json"), {"error": "secret"})
+
+    def test_round3_final_polish_ecma48_request_sanitization_and_setup_blocks(self) -> None:
+        from contextlib import ExitStack, redirect_stdout
+        from datetime import datetime, timezone
+
+        # 1. Lone CR -> LF preserves word boundary + full ECMA-48 ESC sequences + split secret + distinctive vs generic sk-
+        cr_secret = "Fetching\rsk-ant-api03-SECRET12345678"
+        self.assertEqual(ledger_lib.strip_terminal_controls(cr_secret), "Fetching\nsk-ant-api03-SECRET12345678")
+        scrubbed_cr = ledger_lib.scrub_secret_patterns(cr_secret)
+        self.assertEqual(scrubbed_cr, "Fetching\n[REDACTED]")
+
+        # Distinctive prefixes without leading \b still redact when fused; generic sk- preserves leading \b (no false positives)
+        self.assertEqual(ledger_lib.scrub_secret_patterns("Fetchingsk-ant-api03-SECRET12345678"), "Fetching[REDACTED]")
+        self.assertEqual(ledger_lib.scrub_secret_patterns("fooAIzaSySECRET123456789012"), "foo[REDACTED]")
+        self.assertEqual(ledger_lib.scrub_secret_patterns("disk-1234567890abcdef"), "disk-1234567890abcdef")
+
+        # Full ECMA-48 sequences: tput sgr0 (\x1b(B\x1b[m), charset (\x1b%G, \x1b)0), DECSC/DECRC/DECKPAM/RIS (\x1b7\x1b8\x1b=\x1bc)
+        ecma = "\x1b(B\x1b[mhello\x1b%G \x1b)0\x1b7\x1b8\x1b=\x1bcworld"
+        self.assertEqual(ledger_lib.strip_terminal_controls(ecma), "hello world")
+
+        # Split generic sk- secret across \x1b(B is reunited BEFORE pattern redaction!
+        split_nf = "token=sk-abcde\x1b(Bfghijklm123456 end"
+        scrubbed_nf = ledger_lib.scrub_secret_patterns(split_nf)
+        self.assertEqual(scrubbed_nf, "token=[REDACTED] end")
+        self.assertNotIn("abcde", scrubbed_nf)
+        self.assertNotIn("fghijklm", scrubbed_nf)
+        self.assertNotIn("\x1b", scrubbed_nf)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            reports_dir = state_dir / "autofix-reports"
+            parked_dir = state_dir / "parked"
+            pkg_dir = root / "pkg"
+            base_repo = root / "base"
+            wt = root / "wt"
+            local_dir = root / "local"
+            for d in (state_dir, reports_dir, parked_dir, pkg_dir, base_repo, wt, local_dir):
+                d.mkdir(parents=True, exist_ok=True)
+            for name in tp.INFRA_ALLOWLIST_FILES:
+                (pkg_dir / name).write_text("// ok\n", encoding="utf-8")
+
+            # 2. _make_infra_target & emit_autofix_request sanitize error_tail before writing autofix-request.json
+            raw_tail = "\x1b]52;c;pwned\x07\x1b(Bboom Fetching\rsk-ant-api03-LEAKED99999999"
+            it = tp._make_infra_target(
+                pkg_dir,
+                "inspect-asar-patches.mjs",
+                "infra_asar_inspect_failure",
+                error_tail=raw_tail,
+                infra_hashes=tp.compute_infra_hashes(pkg_dir),
+            )
+            self.assertNotIn("\x1b", it["error_tail"])
+            self.assertNotIn("LEAKED99999999", it["error_tail"])
+            self.assertIn("[REDACTED]", it["error_tail"])
+
+            with ExitStack() as es:
+                _patch_state_dir(es, state_dir, AUTOFIX_REPORTS_DIR=reports_dir, AUTOFIX_REPORT_LATEST=reports_dir / "latest.json")
+                req_p = tp.emit_autofix_request(
+                    target_version="0.1.18",
+                    target_commit="a" * 40,
+                    targets=[{"target_kind": "infra", "id": "infra:build-server.mjs", "rev": "r1", "error_tail": raw_tail}],
+                    target_patches=[{"id": "p1", "patch_rev": "r2", "error_tail": "err sk-proj-\x1b(BLEAKED88888888"}],
+                )
+            req_data = json.loads(req_p.read_text(encoding="utf-8"))
+            req_text = req_p.read_text(encoding="utf-8")
+            self.assertNotIn("LEAKED99999999", req_text)
+            self.assertNotIn("LEAKED88888888", req_text)
+            self.assertNotIn("\\u001b", req_text)
+            self.assertNotIn("\x1b", req_text)
+            self.assertEqual(len(req_data["targets"]), 2)
+
+            # 3. _is_autofix_setup_blocked: infra_error with llm_patch_attempts=1 is NOT blocked; 0 or missing IS blocked
+            tag_sha = "b" * 40
+            now_ts = datetime.now(timezone.utc).isoformat()
+            with ExitStack() as es:
+                _patch_state_dir(es, state_dir, AUTOFIX_REPORTS_DIR=reports_dir, AUTOFIX_REPORT_LATEST=reports_dir / "latest.json")
+                (reports_dir / "latest.json").write_text(
+                    json.dumps({"overall_status": "infra_error", "llm_patch_attempts": 1, "target_commit": tag_sha, "finished_at": now_ts}),
+                    encoding="utf-8",
+                )
+                self.assertFalse(tp._is_autofix_setup_blocked(tag_sha), "mid-heal infra_error with >=1 attempts must NOT block healthy builds")
+                (reports_dir / "latest.json").write_text(
+                    json.dumps({"overall_status": "infra_error", "llm_patch_attempts": 0, "target_commit": tag_sha, "finished_at": now_ts}),
+                    encoding="utf-8",
+                )
+                self.assertTrue(tp._is_autofix_setup_blocked(tag_sha), "0-attempt infra_error MUST block")
+                (reports_dir / "latest.json").write_text(
+                    json.dumps({"overall_status": "infra_error", "target_commit": tag_sha, "finished_at": now_ts}),
+                    encoding="utf-8",
+                )
+                self.assertTrue(tp._is_autofix_setup_blocked(tag_sha), "infra_error with missing llm_patch_attempts MUST fail-closed block")
+
+            # 4. ASAR-inspect failure under setup_blocked in --on-update mode backs off cleanly (no autofix-request.json, no handoff)
+            (state_dir / "autofix-request.json").unlink(missing_ok=True)
+            fake_asar = root / "app.asar"
+            fake_asar.write_bytes(b"asar")
+            manifest = {
+                "repo": "example/t3",
+                "base_repo_dir": str(base_repo),
+                "worktree_dir": str(wt),
+                "pkg_dir": str(pkg_dir),
+                "package_name": "t3code-nightly-bin",
+                "patches": [],
+            }
+            args_upd = argparse.Namespace(
+                on_update=True, force=False, skip_tests=True, no_notify=True,
+                auto_install=False, no_heal=False, wait=False,
+            )
+            with ExitStack() as es:
+                _patch_state_dir(es, state_dir, AUTOFIX_REPORTS_DIR=reports_dir, AUTOFIX_REPORT_LATEST=reports_dir / "latest.json", PARKED_DIR=parked_dir)
+                es.enter_context(mock.patch.object(tp, "PACMAN_DB_LOCK", root / "pacman.lck"))
+                es.enter_context(mock.patch.object(tp, "AUTOFIX_CONFIG_PATH", state_dir / "autofix.json"))
+                es.enter_context(mock.patch.object(tp, "load_manifest", return_value=manifest))
+                es.enter_context(mock.patch.object(tp, "get_installed_pkg", return_value=("0.1.18_nightly.20261222.6600-1", "0.1.18-nightly.20261222.6600", 1)))
+                es.enter_context(mock.patch.object(tp, "pkg_paths", return_value=(root / "cache", root / "opt", fake_asar)))
+                es.enter_context(mock.patch.object(tp, "inspect_installed_asar", return_value={"error": "syntax error", "rc": 1, "transient": False}))
+                es.enter_context(mock.patch.object(tp, "ensure_tag_fetched", return_value=tag_sha))
+                es.enter_context(mock.patch.object(tp, "autofix_enabled", return_value=True))
+                asar_out = io.StringIO()
+                with redirect_stdout(asar_out):
+                    rc_asar = tp._run_sync_locked(args_upd)
+            self.assertEqual(rc_asar, 0)
+            self.assertFalse((state_dir / "autofix-request.json").exists(), "setup_blocked ASAR-inspect must NOT emit autofix-request.json")
+            self.assertIn("Skipping autofix ASAR-inspect handoff", asar_out.getvalue())
+
+            # 5. Disabled autofix after Hook A handoff marker (source="autofix_handoff") MUST be exempt from 6h backoff!
+            p_clean = local_dir / "p-clean.patch"
+            p_clean.write_text("diff --git a/a b/a\n", encoding="utf-8")
+            manifest_p = {
+                **manifest,
+                "patches": [{"id": "p-clean", "kind": "patch", "path": str(p_clean), "title": "clean", "enabled": True, "verify_needles": [], "test_cmds": []}],
+            }
+            cur_infra_h = tp.compute_infra_hashes(pkg_dir)
+            (state_dir / "last-error.json").write_text(
+                json.dumps(
+                    {
+                        "source": "autofix_handoff",
+                        "defer_half_patched_build": True,
+                        "base_pkg": "0.1.18_nightly.20261222.6600-1",
+                        "enabled_ids": ["p-clean"],
+                        "local_patch_hashes": {"p-clean": tp.sha256_file(p_clean)},
+                        "override_hashes": {},
+                        "infra_hashes": cur_infra_h,
+                        "at": now_ts,
+                        "target_kind": "patch",
+                        "patch_ids": ["p-conf"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with ExitStack() as es:
+                _patch_state_dir(es, state_dir, AUTOFIX_REPORTS_DIR=reports_dir, AUTOFIX_REPORT_LATEST=reports_dir / "latest.json", PARKED_DIR=parked_dir)
+                es.enter_context(mock.patch.object(tp, "PACMAN_DB_LOCK", root / "pacman.lck"))
+                es.enter_context(mock.patch.object(tp, "AUTOFIX_CONFIG_PATH", state_dir / "autofix.json"))
+                es.enter_context(mock.patch.object(tp, "load_manifest", return_value=manifest_p))
+                es.enter_context(mock.patch.object(tp, "get_installed_pkg", return_value=("0.1.18_nightly.20261222.6600-1", "0.1.18-nightly.20261222.6600", 1)))
+                es.enter_context(mock.patch.object(tp, "pkg_paths", return_value=(root / "opt", fake_asar, root / "bin")))
+                es.enter_context(mock.patch.object(tp, "inspect_installed_asar", return_value={"commitHash": tag_sha[:12], "checks": {"p-clean": {"applied": False}}}))
+                es.enter_context(mock.patch.object(tp, "ensure_tag_fetched", return_value=tag_sha))
+                es.enter_context(mock.patch.object(tp, "reset_worktree_to_tag", side_effect=RuntimeError("REACHED_BUILD_WITH_AUTOFIX_DISABLED")))
+                es.enter_context(mock.patch.object(tp, "autofix_enabled", return_value=False))
+                with redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "REACHED_BUILD_WITH_AUTOFIX_DISABLED"):
+                    tp._run_sync_locked(args_upd)
+
+            # 6. t3-patches cmd_status() recursively sanitizes poisoned latest.json & last-error.json in BOTH human & JSON output!
+            (reports_dir / "latest.json").write_text(
+                json.dumps(
+                    {
+                        "overall_status": "\x1b[31mPWN\x1b[0m\nFAKE_STATUS",
+                        "target_kind": "patch\x1b]52;c;evil\x07",
+                        "target_version": "0.1.18 sk-ant-a\x1b(Bpi03-STATUSLEAK123456",
+                        "backend": "hermes\x1b(B",
+                        "model": "deepseek\x1b[32m",
+                        "finished_at": now_ts,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (state_dir / "last-error.json").write_text(
+                json.dumps(
+                    {
+                        "base_pkg": "0.1.18_nightly.20261222.6600-1",
+                        "target_kind": "infra",
+                        "script": "build-server.mjs\x1b[31m",
+                        "at": now_ts,
+                        "error": "boom \x1b]52;c;evil\x07\nFAKE_ERR sk-ant-a\x1b(Bpi03-ERRLEAK654321",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with ExitStack() as es:
+                _patch_state_dir(es, state_dir, AUTOFIX_REPORTS_DIR=reports_dir, AUTOFIX_REPORT_LATEST=reports_dir / "latest.json", PARKED_DIR=parked_dir)
+                es.enter_context(mock.patch.object(tp, "AUTOFIX_CONFIG_PATH", state_dir / "autofix.json"))
+                es.enter_context(mock.patch.object(tp, "load_manifest", return_value=manifest))
+                es.enter_context(mock.patch.object(tp, "get_installed_pkg", return_value=("0.1.18_nightly.20261222.6600-1", "0.1.18-nightly.20261222.6600", 1)))
+                es.enter_context(mock.patch.object(tp, "pkg_paths", return_value=(root / "cache", root / "opt", fake_asar)))
+                es.enter_context(mock.patch.object(tp, "inspect_installed_asar", return_value={"commitHash": tag_sha[:12], "checks": {}}))
+                es.enter_context(mock.patch.object(tp, "read_active_lock", return_value=None))
+                es.enter_context(mock.patch.object(tp, "read_active_autofix_lock", return_value=None))
+                es.enter_context(mock.patch.object(tp, "autofix_enabled", return_value=True))
+                buf_st_human = io.StringIO()
+                with redirect_stdout(buf_st_human):
+                    rc_st_h = tp.cmd_status(argparse.Namespace(json=False, check_upstream=False))
+                buf_st_json = io.StringIO()
+                with redirect_stdout(buf_st_json):
+                    rc_st_j = tp.cmd_status(argparse.Namespace(json=True, check_upstream=False))
+            self.assertEqual(rc_st_h, 0)
+            self.assertEqual(rc_st_j, 0)
+            st_human = buf_st_human.getvalue()
+            st_json_raw = buf_st_json.getvalue()
+            for rendered in (st_human, st_json_raw):
+                self.assertNotIn("\x1b", rendered)
+                self.assertNotIn("\\u001b", rendered)
+                self.assertNotIn("52;c;evil", rendered)
+                self.assertNotIn("STATUSLEAK123456", rendered)
+                self.assertNotIn("ERRLEAK654321", rendered)
+                self.assertIn("[REDACTED]", rendered)
+            self.assertIn("last run PWN FAKE_STATUS [patch] on 0.1.18 [REDACTED] via hermes/deepseek", st_human)
+            self.assertIn("Last background infra: build-server.mjs error", st_human)
+            self.assertIn("boom FAKE_ERR [REDACTED]", st_human)
+            st_payload = json.loads(st_json_raw)
+            self.assertEqual(st_payload["latest_autofix_report"]["overall_status"], "PWN\nFAKE_STATUS")
+            self.assertEqual(st_payload["latest_autofix_report"]["target_version"], "0.1.18 [REDACTED]")
+            self.assertEqual(st_payload["last_error"]["script"], "build-server.mjs")
+            self.assertEqual(st_payload["last_error"]["error"], "boom \nFAKE_ERR [REDACTED]")
+
+    def test_astra_r5_scrub_before_truncate_parked_status_and_parent_nofollow(self) -> None:
+        from contextlib import ExitStack, redirect_stdout
+        from datetime import datetime, timezone
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            reports_dir = state_dir / "autofix-reports"
+            parked_dir = state_dir / "parked"
+            pkg_dir = root / "pkg"
+            wt = root / "wt"
+            for d in (state_dir, reports_dir, parked_dir, pkg_dir, wt):
+                d.mkdir(parents=True, exist_ok=True)
+            for name in tp.INFRA_ALLOWLIST_FILES:
+                (pkg_dir / name).write_text("// ok\n", encoding="utf-8")
+            fake_asar = root / "app.asar"
+            fake_asar.write_bytes(b"asar")
+
+            # 1. Scrub BEFORE truncating error_tail: token straddling the -2500 boundary must NOT lose `sk-ant-` prefix!
+            # Raw len = 34 + 2485 = 2519 (>2500), so truncating before scrubbing would drop `sk-ant-api03-BOUN` and leak `DARYSECRET999999`!
+            boundary_err = "sk-ant-api03-BOUNDARYSECRET999999 " + ("x" * 2485)
+            with mock.patch.object(tp, "run_cmd", return_value=(1, "", boundary_err)):
+                fails = tp.run_infra_preflight_checks(pkg_dir, fake_asar, wt)
+            self.assertEqual(len(fails), 1)
+            self.assertNotIn("DARYSECRET999999", fails[0]["error_tail"])
+            self.assertIn("[REDACTED]", fails[0]["error_tail"])
+
+            # 2. park_patch sanitizes err_text BEFORE persisting parked metadata; cmd_status sanitizes poisoned parked files!
+            with ExitStack() as es:
+                _patch_state_dir(es, state_dir, PARKED_DIR=parked_dir)
+                tp.park_patch(
+                    {"id": "p-park", "title": "park test"},
+                    "diff --git a/a b/a\n",
+                    "0.1.18",
+                    "a" * 40,
+                    "error: patch failed: src/a.ts\n\x1b]52;c;evil\x07tok=sk-ant-a\x1b(Bpi03-PARKWRITE123456\n",
+                )
+            raw_pk_txt = (parked_dir / "p-park.json").read_text(encoding="utf-8")
+            self.assertNotIn("PARKWRITE123456", raw_pk_txt)
+            self.assertNotIn("\x1b", raw_pk_txt)
+            self.assertNotIn("\\u001b", raw_pk_txt)
+            self.assertIn("[REDACTED]", raw_pk_txt)
+
+            # Poison an existing parked metadata JSON on disk (simulating pre-existing/untrusted file) and inspect cmd_status
+            pk_obj = json.loads(raw_pk_txt)
+            pk_obj["target_version"] = "0.1.18\x1b[31mPWN\x1b[0m\nFAKEVER"
+            pk_obj["conflicts"] = ["src/a.ts\x1b]52;c;evil\x07 sk-ant-a\x1b(Bpi03-PARKSTAT999999"]
+            pk_obj["error_tail"] = ["line \x1b(Bsk-ant-api03-PARKTAIL888888"]
+            (parked_dir / "p-park.json").write_text(json.dumps(pk_obj), encoding="utf-8")
+            manifest = {
+                "repo": "example/t3",
+                "base_repo_dir": str(root),
+                "worktree_dir": str(wt),
+                "pkg_dir": str(pkg_dir),
+                "package_name": "t3code-nightly-bin",
+                "patches": [],
+            }
+            with ExitStack() as es:
+                _patch_state_dir(es, state_dir, AUTOFIX_REPORTS_DIR=reports_dir, AUTOFIX_REPORT_LATEST=reports_dir / "latest.json", PARKED_DIR=parked_dir)
+                es.enter_context(mock.patch.object(tp, "AUTOFIX_CONFIG_PATH", state_dir / "autofix.json"))
+                es.enter_context(mock.patch.object(tp, "load_manifest", return_value=manifest))
+                es.enter_context(mock.patch.object(tp, "get_installed_pkg", return_value=("0.1.18-1", "0.1.18", 1)))
+                es.enter_context(mock.patch.object(tp, "pkg_paths", return_value=(root / "cache", root / "opt", fake_asar)))
+                es.enter_context(mock.patch.object(tp, "inspect_installed_asar", return_value={"commitHash": "a" * 12, "checks": {}}))
+                es.enter_context(mock.patch.object(tp, "read_active_lock", return_value=None))
+                es.enter_context(mock.patch.object(tp, "read_active_autofix_lock", return_value=None))
+                es.enter_context(mock.patch.object(tp, "autofix_enabled", return_value=True))
+                buf_h = io.StringIO()
+                with redirect_stdout(buf_h):
+                    self.assertEqual(tp.cmd_status(argparse.Namespace(json=False, check_upstream=False)), 0)
+                buf_j = io.StringIO()
+                with redirect_stdout(buf_j):
+                    self.assertEqual(tp.cmd_status(argparse.Namespace(json=True, check_upstream=False)), 0)
+            for out_s in (buf_h.getvalue(), buf_j.getvalue()):
+                self.assertNotIn("\x1b", out_s)
+                self.assertNotIn("\\u001b", out_s)
+                self.assertNotIn("52;c;evil", out_s)
+                self.assertNotIn("PARKSTAT999999", out_s)
+                self.assertNotIn("PARKTAIL888888", out_s)
+                self.assertIn("[REDACTED]", out_s)
+            self.assertIn("0.1.18PWN FAKEVER", buf_h.getvalue())
+
+            # 3. Symlinked parent directory on parked-file reader MUST be refused (parent+leaf O_NOFOLLOW)
+            sym_parked = root / "sym-parked"
+            sym_parked.symlink_to(parked_dir)
+            with mock.patch.object(tp, "PARKED_DIR", sym_parked):
+                self.assertIsNone(tp.read_valid_parked_meta("p-park"))
+                self.assertEqual(tp.list_valid_parked_entries(), [])
+            self.assertIsNone(tp._read_regular_file_nofollow(sym_parked / "p-park.json"))
+            with mock.patch.object(tp, "PARKED_DIR", parked_dir):
+                self.assertIsNotNone(tp.read_valid_parked_meta("p-park"))
+                self.assertEqual(len(tp.list_valid_parked_entries()), 1)
+
+            # 4. ASAR inspector diagnostics scrub BEFORE [:200] truncation (both rc!=0 error & invalid JSON preview)
+            asar_manifest = {"package_name": "t3code-nightly-bin", "pkg_dir": str(pkg_dir)}
+            # Raw len = 186 + 34 = 220 (>200), so truncating before scrubbing would chop inside the token & leave raw prefix/ESC!
+            err_200 = ("a" * 185) + " sk-ant-a\x1b(Bpi03-ASAR200LEAK999999"
+            with mock.patch.object(tp, "run_cmd", return_value=(1, "", err_200)):
+                res_asar_err = tp.inspect_installed_asar(asar_manifest, asar_path=fake_asar)
+            self.assertNotIn("ASAR200LEAK", res_asar_err["error"])
+            self.assertNotIn("sk-ant-", res_asar_err["error"])
+            self.assertNotIn("\x1b", res_asar_err["error"])
+            self.assertIn("[REDACTED]", res_asar_err["error"])
+
+            out_bad_json = ("b" * 185) + " sk-ant-a\x1b(Bpi03-JSON200LEAK888888"
+            with mock.patch.object(tp, "run_cmd", return_value=(0, out_bad_json, "")):
+                with self.assertRaises(tp.SyncError) as cm_json:
+                    tp.inspect_installed_asar(asar_manifest, asar_path=fake_asar)
+            json_err_msg = str(cm_json.exception)
+            self.assertNotIn("JSON200LEAK", json_err_msg)
+            self.assertNotIn("sk-ant-", json_err_msg)
+            self.assertNotIn("\x1b", json_err_msg)
+            self.assertNotIn("\\x1b", json_err_msg)
+            self.assertIn("[REDACTED]", json_err_msg)
+
+            # 5. print_parked_banner() and cmd_parked() sanitize poisoned parked metadata
+            banner_buf = io.StringIO()
+            with redirect_stdout(banner_buf):
+                tp.print_parked_banner(
+                    [
+                        {
+                            "id": "p-park\x1b[31m",
+                            "target_version": "0.1.18\x1b]52;c;evil\x07\nFAKEVER",
+                            "pr_head_oid": "abcdef1234\x1b(B999",
+                            "conflicts": ["src/a.ts sk-ant-a\x1b(Bpi03-BANNERLEAK123456"],
+                        }
+                    ],
+                    context="sync",
+                )
+            banner_txt = banner_buf.getvalue()
+            self.assertNotIn("\x1b", banner_txt)
+            self.assertNotIn("52;c;evil", banner_txt)
+            self.assertNotIn("BANNERLEAK123456", banner_txt)
+            self.assertIn("[REDACTED]", banner_txt)
+            self.assertIn("* p-park @ abcdef1234 (vs 0.1.18 FAKEVER): src/a.ts [REDACTED]", banner_txt)
+
+            parked_cmd_buf = io.StringIO()
+            with mock.patch.object(tp, "PARKED_DIR", parked_dir), redirect_stdout(parked_cmd_buf):
+                rc_pk = tp.cmd_parked(argparse.Namespace())
+            self.assertEqual(rc_pk, 0)
+            pk_cmd_txt = parked_cmd_buf.getvalue()
+            self.assertNotIn("\x1b", pk_cmd_txt)
+            self.assertNotIn("52;c;evil", pk_cmd_txt)
+            self.assertNotIn("PARKSTAT999999", pk_cmd_txt)
+            self.assertIn("[REDACTED]", pk_cmd_txt)
+            self.assertIn("0.1.18PWN FAKEVER", pk_cmd_txt)
+
+
 if __name__ == "__main__":
     unittest.main()
