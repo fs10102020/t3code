@@ -1,14 +1,17 @@
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import {
+  DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL,
   ProviderDriverKind,
   settingsSecretLiteral,
   type ServerProviderModel,
 } from "@t3tools/contracts";
 import { OpenCodeSettings } from "../settings.ts";
 import * as Cause from "effect/Cause";
+import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as DateTime from "effect/DateTime";
 import * as Equal from "effect/Equal";
@@ -21,6 +24,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
+import * as Tracer from "effect/Tracer";
 import * as HttpClient from "effect/http/HttpClient";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
@@ -34,6 +38,7 @@ import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderL
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import type * as OpenCodeAdapter from "./adapter.ts";
@@ -44,6 +49,7 @@ import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import { openCodeUsageReader, type OpenCodeUsageReaderEnv } from "./usage.ts";
 import { withUsageAccess, workspaceUsage } from "@t3tools/provider-core/server/usageLimits";
 import { readOpenCodeGoUsageLimits } from "./usageLimits.ts";
+import { isServerUsageTimeout } from "./v2/usageLimits.ts";
 import { loadOpenCode2Catalog, loadOpenCode2DirectoryCatalog } from "./openCode2Catalog.ts";
 import {
   checkOpenCodeProviderStatus,
@@ -443,7 +449,7 @@ export const OpenCodeDriver: ProviderDriver<
       catalogWatch.follow(
         connection.url,
         connection.events,
-        loadOpenCode2DirectoryCatalog(connection.client, machineDirectory(connection)),
+        loadOpenCode2DirectoryCatalog(connection.client, machineDirectory(connection), processEnv),
       );
     // Locations whose scan T3 saw end on the current server; a scan is announced only once.
     let scans = { url: "", scanned: new Set<string>() };
@@ -512,7 +518,9 @@ export const OpenCodeDriver: ProviderDriver<
     const loadOpenCode2Models = yield* makeOpenCode2ModelLoader(
       openCode2Server.withConnection((connection) =>
         followMachineCatalog(connection).pipe(
-          Effect.andThen(loadOpenCode2Catalog(connection.client, machineDirectory(connection))),
+          Effect.andThen(
+            loadOpenCode2Catalog(connection.client, machineDirectory(connection), processEnv),
+          ),
         ),
       ),
       processEnv,
@@ -616,18 +624,77 @@ export const OpenCodeDriver: ProviderDriver<
       Effect.provideService(Digest.Digest, digest),
     );
     let unsupportedUsageVersion: string | undefined;
+    let hasPublishedWorkspaceLimits = false;
+    let pendingWorkspaceUsageRetry = false;
+    const workspaceUsageRetrySignal = yield* Queue.sliding<void>(1);
     const checkUsageLimits = Effect.gen(function* () {
-      if (!effectiveConfig.enabled) return yield* legacyUsageLimits;
-      const runtime = yield* runtimeProbe.get;
-      if (runtime.generation === "v1" || runtime.version === unsupportedUsageVersion)
+      if (!effectiveConfig.enabled) {
+        hasPublishedWorkspaceLimits = false;
+        pendingWorkspaceUsageRetry = false;
         return yield* legacyUsageLimits;
+      }
+      const runtime = yield* runtimeProbe.get;
+      if (runtime.generation === "v1" || runtime.version === unsupportedUsageVersion) {
+        hasPublishedWorkspaceLimits = false;
+        pendingWorkspaceUsageRetry = false;
+        return yield* legacyUsageLimits;
+      }
       const limits = yield* openCode2Server.withConnection((connection) =>
-        connection.usageLimits(machineDirectory(connection)),
+        connection.usageLimits(machineDirectory(connection), processEnv),
       );
-      if (limits === undefined) unsupportedUsageVersion = runtime.version;
-      if (limits !== undefined && limits.unavailable?.reason !== "unsupported") return limits;
-      // Without a Console workspace the server reports nothing, but a local Go key still has usage.
+      if (limits === undefined) {
+        unsupportedUsageVersion = runtime.version;
+        hasPublishedWorkspaceLimits = false;
+      }
+      if (limits?.unavailable?.reason === "unsupported") {
+        hasPublishedWorkspaceLimits = false;
+      }
+      if (
+        limits !== undefined &&
+        !limits.needsUsageAccess &&
+        limits.unavailable === undefined &&
+        limits.windows.length > 0
+      ) {
+        hasPublishedWorkspaceLimits = true;
+      }
+      const serverTimedOut = isServerUsageTimeout(limits);
+      if (limits !== undefined && limits.unavailable?.reason !== "unsupported" && !serverTimedOut) {
+        if (limits.unavailable?.reason === "probeFailed") {
+          // A retry after local Go fallback retains the healthy Go snapshot via
+          // resolveUsageLimitsAfterProbe, so managedProvider's needsUsageRecovery will not run.
+          // Preserve pendingWorkspaceUsageRetry until Console gives an authoritative response.
+          if (pendingWorkspaceUsageRetry) {
+            yield* Queue.offer(workspaceUsageRetrySignal, undefined);
+          }
+        } else {
+          pendingWorkspaceUsageRetry = false;
+        }
+        return limits;
+      }
+      // If valid workspace limits were already published, retain them instead of overwriting with
+      // the local Go key on a transient timeout.
+      if (serverTimedOut && hasPublishedWorkspaceLimits) {
+        pendingWorkspaceUsageRetry = false;
+        return limits;
+      }
+      // Without a Console workspace (or if the initial server usage read timed out), a local Go key
+      // still has usage. Preserve non-2xx Console error messages and never turn a timeout into an
+      // access prompt.
       const legacy = yield* legacyUsageLimits;
+      if (serverTimedOut) {
+        const useLocalFallback =
+          !legacy.needsUsageAccess && legacy.unavailable === undefined && legacy.windows.length > 0;
+        if (useLocalFallback) {
+          pendingWorkspaceUsageRetry = true;
+          yield* Queue.offer(workspaceUsageRetrySignal, undefined);
+          return legacy;
+        }
+        if (pendingWorkspaceUsageRetry) {
+          yield* Queue.offer(workspaceUsageRetrySignal, undefined);
+        }
+        return limits;
+      }
+      pendingWorkspaceUsageRetry = false;
       if (limits?.credentialFingerprint && legacy.windows.length)
         workspaceUsage.set(legacy, limits);
       if (limits?.credentialFingerprint && legacy.needsUsageAccess)
@@ -637,14 +704,20 @@ export const OpenCodeDriver: ProviderDriver<
       // Each inner stage (version probe, server startup/verify, usage HTTP reads) bounds itself,
       // so cold starts and T3CODE_OPENCODE_PROBE_TIMEOUT_MS overrides are not cut off at 10s.
       Effect.catch(() =>
-        Effect.map(DateTime.now, (now) => ({
-          checkedAt: DateTime.formatIso(now),
-          windows: [],
-          unavailable: {
-            reason: "probeFailed" as const,
-            message: "OpenCode could not read workspace usage.",
-          },
-        })),
+        Effect.gen(function* () {
+          if (pendingWorkspaceUsageRetry) {
+            yield* Queue.offer(workspaceUsageRetrySignal, undefined);
+          }
+          const now = yield* DateTime.now;
+          return {
+            checkedAt: DateTime.formatIso(now),
+            windows: [],
+            unavailable: {
+              reason: "probeFailed" as const,
+              message: "OpenCode could not read workspace usage.",
+            },
+          };
+        }),
       ),
     );
     const checkProvider = Effect.all(
@@ -888,6 +961,49 @@ export const OpenCodeDriver: ProviderDriver<
       ),
     );
 
+    const getWorkspaceUsageRetryInterval = host.settings.get.pipe(
+      Effect.map(
+        (settings) =>
+          resolveServerBackgroundActivitySettings(settings).providerHealthRefreshInterval,
+      ),
+      Effect.orElseSucceed(() => DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL),
+    );
+    // When an initial cold-start workspace usage timeout falls back to the healthy local Go key,
+    // managedProvider's needsUsageRecovery does not run (unavailable is undefined). Keep an
+    // independent ~5m retry signal until Console responds authoritatively or the provider stops.
+    yield* Effect.forever(
+      Effect.gen(function* () {
+        if (!pendingWorkspaceUsageRetry) {
+          yield* Queue.take(workspaceUsageRetrySignal);
+          if (!pendingWorkspaceUsageRetry) return;
+        }
+        const configuredInterval = yield* getWorkspaceUsageRetryInterval;
+        const configuredMs = Duration.toMillis(configuredInterval);
+        yield* Effect.sleep(configuredMs <= 0 ? "60 seconds" : configuredInterval);
+        if (!pendingWorkspaceUsageRetry || configuredMs <= 0) return;
+        const current = yield* snapshot.getSnapshot;
+        if (!current.enabled) {
+          pendingWorkspaceUsageRetry = false;
+          return;
+        }
+        if (
+          !current.installed ||
+          current.status !== "ready" ||
+          current.auth.status !== "authenticated"
+        ) {
+          return;
+        }
+        const [genericDemand, instanceDemand] = yield* Effect.all([
+          host.shouldRunBackgroundWork({ type: "provider-status" }),
+          host.shouldRunBackgroundWork({ type: "provider-status", instanceId }),
+        ]);
+        if (!genericDemand && !instanceDemand) return;
+        if (snapshot.refreshUsage) {
+          yield* snapshot.refreshUsage();
+        }
+      }).pipe(Effect.ignoreCause({ log: true })),
+    ).pipe(Effect.updateContext(Context.omit(Tracer.ParentSpan)<never>), Effect.forkScoped);
+
     return {
       instanceId,
       driverKind: DRIVER_KIND,
@@ -919,7 +1035,7 @@ export const OpenCodeDriver: ProviderDriver<
                       // A project's opencode.jsonc can define its own providers.
                       openCode2Server
                         .withConnection(({ client, events, url }) => {
-                          const read = loadOpenCode2DirectoryCatalog(client, cwd);
+                          const read = loadOpenCode2DirectoryCatalog(client, cwd, processEnv);
                           return readSettledOpenCode2Catalog(read, processEnv).pipe(
                             Effect.tap((settled) =>
                               catalogWatch.follow(url, events, read, {

@@ -226,8 +226,8 @@ export const make: Effect.Effect<OpenCode2Client["Service"], never, HttpClient.H
           Effect.provideService(HttpClient.HttpClient, fillCompactionRecents(authenticated)),
           Effect.map((client) => ({
             client,
-            usageLimits: (directory) =>
-              readServerUsageLimits(directory).pipe(
+            usageLimits: (directory, environment) =>
+              readServerUsageLimits(directory, environment).pipe(
                 Effect.provideService(
                   HttpClient.HttpClient,
                   HttpClient.mapRequest(authenticated, HttpClientRequest.prependUrl(baseUrl)),
