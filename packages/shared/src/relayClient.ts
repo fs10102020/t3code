@@ -141,9 +141,20 @@ const INSTALL_LOCK_RETRY_COUNT = 100;
 const INSTALL_LOCK_RETRY_DELAY = "100 millis";
 // Legacy locks have no owner; allow both ten-minute download stages and the install tail.
 const INSTALL_LOCK_LEGACY_STALE_MS = 30 * 60 * 1_000;
-const VERSION_PROBE_TIMEOUT = "10 seconds";
+const RELAY_PROBE_TIMEOUT_ENV_NAME = "T3CODE_RELAY_PROBE_TIMEOUT_MS";
+const VERSION_PROBE_TIMEOUT_MS = 10_000;
 // Antivirus scans can hold the first launch of a freshly downloaded binary for 20-30 s.
-const INSTALL_VALIDATION_TIMEOUT = "2 minutes";
+const INSTALL_VALIDATION_TIMEOUT_MS = 2 * 60_000;
+
+export function resolveRelayProbeTimeoutMs(
+  defaultTimeoutMs: number,
+  environment: NodeJS.ProcessEnv = {},
+): number {
+  const timeoutMs = Number(environment[RELAY_PROBE_TIMEOUT_ENV_NAME]);
+  return Number.isInteger(timeoutMs) && timeoutMs > defaultTimeoutMs && timeoutMs <= 2_147_483_647
+    ? timeoutMs
+    : defaultTimeoutMs;
+}
 
 const ACTIVATE_RETRY_COUNT = 40;
 const ACTIVATE_RETRY_DELAY = "250 millis";
@@ -305,8 +316,10 @@ export const makeCloudflaredRelayClient = Effect.fn("cloudflared.make")(function
 
   const runVersionProbe = Effect.fn("cloudflared.runVersionProbe")(function* (
     executablePath: string,
-    timeout: Duration.Input,
+    defaultTimeoutMs: number,
   ) {
+    const environment = yield* HostProcess.Environment;
+    const timeout = Duration.millis(resolveRelayProbeTimeoutMs(defaultTimeoutMs, environment));
     return yield* spawner
       .string(ChildProcess.make(executablePath, ["version"], { stdin: "ignore", stderr: "ignore" }))
       .pipe(
@@ -319,7 +332,7 @@ export const makeCloudflaredRelayClient = Effect.fn("cloudflared.make")(function
 
   // Cache successful version probes per file revision; do not let transient failures hide valid binaries.
   const versionCache = yield* Cache.makeWith(
-    (key: VersionProbeKey) => runVersionProbe(key.executablePath, VERSION_PROBE_TIMEOUT),
+    (key: VersionProbeKey) => runVersionProbe(key.executablePath, VERSION_PROBE_TIMEOUT_MS),
     {
       capacity: 16,
       timeToLive: (exit) =>
@@ -674,7 +687,10 @@ export const makeCloudflaredRelayClient = Effect.fn("cloudflared.make")(function
       }
       yield* report("validating");
       // Verify the pin so mislabeled assets cannot cause repeated redownloads.
-      const installedVersion = yield* runVersionProbe(executablePath, INSTALL_VALIDATION_TIMEOUT);
+      const installedVersion = yield* runVersionProbe(
+        executablePath,
+        INSTALL_VALIDATION_TIMEOUT_MS,
+      );
       if (installedVersion !== CLOUDFLARED_VERSION) {
         return yield* new RelayClientInstallError({
           reason: "validation_failed",
