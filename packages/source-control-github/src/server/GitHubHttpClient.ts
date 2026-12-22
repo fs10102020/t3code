@@ -1,4 +1,5 @@
 import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient";
+import { resolveSourceControlProbeTimeoutMs } from "@t3tools/source-control-core/server/discovery";
 import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
@@ -15,6 +16,7 @@ export const layer = Layer.effect(
     const fallback = yield* HttpClient.HttpClient;
     const host = yield* SourceControlHost.SourceControlHost;
     const cwd = yield* HostProcess.WorkingDirectory;
+    const environment = yield* HostProcess.Environment;
     const socketPath = yield* host.process
       .run({
         operation: "GitHubHttpClient.config",
@@ -22,7 +24,7 @@ export const layer = Layer.effect(
         args: ["config", "get", "http_unix_socket"],
         cwd,
         env: { GH_DEBUG: "", GH_PROMPT_DISABLED: "1" },
-        timeoutMs: 10_000,
+        timeoutMs: resolveSourceControlProbeTimeoutMs(10_000, environment),
         concurrency: GH_PROCESS_CONCURRENCY,
       })
       .pipe(

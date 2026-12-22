@@ -1,3 +1,4 @@
+import { resolveSourceControlProbeTimeoutMs } from "@t3tools/source-control-core/server/discovery";
 import { normalizeHost } from "@t3tools/source-control-core/server/pullRequestUtils";
 import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
@@ -232,7 +233,7 @@ export const make = Effect.gen(function* () {
           GH_ENTERPRISE_TOKEN: "",
           GITHUB_ENTERPRISE_TOKEN: "",
         },
-        timeoutMs: 10_000,
+        timeoutMs: resolveSourceControlProbeTimeoutMs(10_000, environment),
         concurrency: GH_PROCESS_CONCURRENCY,
       })
       .pipe(
@@ -264,7 +265,7 @@ export const make = Effect.gen(function* () {
         args: ["config", "get", "user", "--host", host],
         cwd: workingDirectory,
         env: { GH_DEBUG: "", GH_PROMPT_DISABLED: "1" },
-        timeoutMs: 3_000,
+        timeoutMs: resolveSourceControlProbeTimeoutMs(3_000, environment),
         concurrency: GH_PROCESS_CONCURRENCY,
       })
       .pipe(
